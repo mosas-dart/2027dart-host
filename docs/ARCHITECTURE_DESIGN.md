@@ -1,8 +1,8 @@
 # MOSAS Guidance 架构设计
 
-> 状态：设计草案，等待逐阶段实现验收。本文是长期维护的架构契约，不代表源码已经按目标架构改造。
+> 状态：本文保留早期架构设计和渐进验收路线，第 2 节是历史基线评估，不代表当前源码状态。第 4、5、7 节中的制导请求、输出映射和诊断职责已按当前源码同步；具体类型及运行契约见 [`INTERFACE_CONTRACTS.md`](INTERFACE_CONTRACTS.md)。
 >
-> 基线：`HEAD 93db8b4`。编写时工作树存在未提交修改；这些改动不作为本文行为基线，也不应被本设计覆盖或清理。
+> 历史基线：`93db8b4`。早期设计编写时的未提交修改不纳入该基线；此基线不代表当前接口或当前版本的完整行为。
 
 ## 1. 目标与约束
 
@@ -24,7 +24,7 @@
 | IMU | 29 字节上行帧含 uint32 `imu_index`，按配置固定周期采样（默认 1000 Hz），不含 MCU 绝对采样时间 |
 | 控制 | 过载由上位机制导，下位机闭环驱动舵机 |
 | 进程模型 | 单进程、多线程；模块在启动时组装，不做运行中热切换 |
-| 坐标 | 镖体系过载；局部导航系原点为发射点，+X 沿初始发射方向的水平投影，+Y 向上，+Z 向右 |
+| 坐标 | 计算阶段为弹道系过载请求，输出映射后为镖体系执行命令；局部导航系原点为发射点，+X 沿初始发射方向的水平投影，+Y 向上，+Z 向右 |
 | 图像时间 | 使用 SDK `Frame_Time`；控制链统一到 `CLOCK_MONOTONIC` |
 | 日志时间 | 面向人的日志显示 `CLOCK_REALTIME`；内部耗时和排序仍用单调时钟 |
 
@@ -34,11 +34,13 @@
 
 第一阶段只调整模块边界、依赖方向和测试接缝，不改视觉判定、姿态估计、起飞检测、滤波、PNG 参数、坐标换算或串口字节协议。任何行为变化单独提出、单独测试和验收。
 
-`HEAD 93db8b4` 是行为基线。当前工作树的未提交修改不纳入基线；尤其不得把其中对无效制导量的处理变化悄悄混入结构重构。下位机在没有新命令时保持旧指令还是进入其他状态，也必须先做协议/硬件确认，不能推断为安全。
+早期架构重构以 `93db8b4` 为行为基线，当时工作树的未提交修改不纳入基线；该约束不用于否定后续独立验收的行为变化，也不能据此推断当前接口。下位机在没有新命令时保持旧指令还是进入其他状态，也必须先做协议/硬件确认，不能推断为安全。
 
-## 2. 当前架构评估
+## 2. 历史基线架构评估
 
-项目已经有实用的模块基础，不需要推倒重写：
+以下评估保留为早期重构的背景，不描述当前实现或完成状态；当前命令类型和输出流程以接口契约第 4、7 节为准。
+
+基线项目已经有实用的模块基础，不需要推倒重写：
 
 - CMake 已将 `serial_package`、`mosas_vision`、`mosas_guidance`、`mosas_runtime`、`mosas_output`、`mosas_app` 和可选 `mosas_wireless` 分成静态库。
 - 已有 `ImuSource`、`CameraSource`、`CommandSink`、`FrameSink` 等边界；串口控制输出使用异步提交，日志也有异步队列。
@@ -50,7 +52,7 @@
 2. runtime 数据类型和接口穿透 `cv::Mat`、`VisionResult` 等视觉实现类型；指导算法目标也直接依赖视觉库类型。
 3. `AttitudeEstimator` 同时维护姿态和实际起飞状态；替换其中一个算法时，容易牵动另一个状态。
 4. `FrameSink` / `OutputController` 汇集可视化、RTSP、视频、CSV 和 IMU 记录；单一 sink 的错误语义容易让可选输出影响运行时。
-5. 当前 CMake 没有注册 CTest 测试目标。构建目录中的旧测试产物不作为可重复验收证据。
+5. 基线 CMake 没有注册 CTest 测试目标。构建目录中的旧测试产物不作为可重复验收证据。
 6. SDK 头文件将 `Frame_Time` 标为采集时间戳，但未声明其时钟域。当前配置中的时钟域、相机偏置和 IMU 延迟都要实机标定。
 
 ## 3. 目标架构
@@ -105,8 +107,9 @@ Domain/Ports 不依赖 Nori SDK、串口类、FFmpeg、OpenCV UI 类型或具体
 | `AttitudeEstimator` / `LaunchDetector` | 可独立替换的姿态和起飞判据子模块 | 在行为回归通过后拆开组合；起飞判据先保持不变 |
 | `LosEstimator` | 像素观测、相机内参和固定外参转换为镖体系 LOS | 纯逻辑单测 |
 | `LosRateFilter` | 使用带时间戳 LOS 与同步角速度估计 LOS 角速度 | 当前 Kalman / 其他滤波器 |
-| `GuidanceLaw` | 接收完整状态快照，计算镖体系过载与诊断量 | 当前 PNG / 替代制导律 |
-| `CommandSink` | 非阻塞接收最新有效命令；串口写只在自己的发送线程执行 | 串口 / 日志 / Fake |
+| `GuidanceLaw` | 使用曝光同步速度及导航系 LOS 状态，计算未选轴、未限幅的弹道系请求与计算诊断 | 当前 PNG / 替代制导律 |
+| `ICommandOutputMapper` | 在输出边界使用最新状态，将弹道系请求映射为镖体系命令，执行选轴、限幅及按需量化并产生映射诊断 | 纯逻辑单测 / 各输出端复用 |
+| `CommandSink` | 接收 `GuidanceCommand` 请求，协调输出映射及 I/O 处置；串口写只在自己的发送线程执行 | 串口 / 日志 / Fake |
 | `RecordingSink` | 录制视频、IMU 和逐帧制导遥测 | 本地文件 / Fake |
 | `VisualizationSink` | RTSP 或其他可视化；不能反压控制链 | RTSP / Fake / 禁用 |
 | `AsyncLogger` | 收集结构化日志并异步格式化/写出 | 控制台 / 文件 / Fake |
@@ -126,7 +129,7 @@ Camera capture/prepare worker
 FramePipeline（单线程，维持跟踪器/滤波器调用顺序）
   ├─ 按采集时间查找 IMU/姿态快照
   ├─ Vision → LOS → LOS rate/filter → GuidanceLaw
-  ├─ 非阻塞提交最新有效命令
+  ├─ 非阻塞提交 GuidanceCommand（弹道系请求）
   └─ 非阻塞提交不可变观测事件
 
 UART receive thread
@@ -137,8 +140,11 @@ IMU decode/state worker（200 Hz 输入）
   ├─ FlightStateEstimator（首版适配现有 AttitudeEstimator）
   └─ 更新固定容量时间历史
 
-Command mailbox (capacity 1, latest wins)
-  └─ Command worker → 编码现有冻结帧 → UART write
+Command mailbox (capacity 1, latest wins; GuidanceCommand 弹道系请求)
+  └─ Command worker
+       ├─ 取得输出时刻与最新 IMU 状态
+       ├─ 输出映射：roll 转换 → body 选轴 → 两级限幅 → 协议量化
+       └─ MappedGuidanceCommand（镖体系命令）→ 协议编码 → UART write
 
 Observation queues (bounded, independent)
   ├─ Video/RTSP worker
@@ -152,7 +158,7 @@ Observation queues (bounded, independent)
 - `process/update/try_submit/try_record` 必须有界且不可等待慢消费者；组件构造、配置、`start/stop` 只由 supervisor 调用，允许阻塞。
 - 状态型视觉跟踪器、滤波器和制导实现由单一 FramePipeline 线程调用；IMU 姿态估计由唯一 IMU worker 调用。
 - IMU 历史由 IMU worker 写、FramePipeline 读；使用已有单写多读快照/历史实现或明确的无锁/锁策略，不跨模块共享可变内部对象。
-- 相机帧和处理结果用有界队列；控制命令用 latest-value mailbox，不排队发送过期控制量。
+- 相机帧和处理结果用有界队列；串口待发送的弹道系请求用 latest-value mailbox，不排队发送过期控制量。周期发送及重发均使用最新状态重新映射请求，不缓存旧 body 指令作为重发值。
 - 视频/无线/普通遥测是 best-effort 独立 sink；满队列时丢弃并累计诊断，不阻塞控制。录像失败是否影响制导的目标策略按可选观测输出处理，但第一阶段先通过回归测试保留 HEAD 行为，再单独切换故障策略。
 
 ## 6. 时间同步与硬触发扩展
@@ -178,6 +184,8 @@ Nori SDK 有外部硬件触发模式入口。保留 `ISyncProvider`/`ITriggerEve
 - roll 正方向按绕 `+X` 的右手规则；坐标变换用带方向的 `R_target_from_source`，满足 `v_target = R_target_from_source * v_source`。
 - `CameraFrame C` 到 `D` 保留静态旋转外参，默认单位矩阵；`D_from_C` 是唯一外参方向命名。坐标轴相同不等同于未经标定的内参正确。
 - LOS 角/角速度统一用 rad、rad/s；加速度用 m/s²；过载用以 `g` 为单位的无量纲数值。结构字段名中携带单位和坐标系。
+- `GuidanceCommand::overload_g` 是 `BallisticOverloadG` 弹道系原始请求，尚未 body 选轴、限幅或量化；`MappedGuidanceCommand::overload_g` 才是 `DartOverloadG` 镖体系执行命令，只有后者可进入串口协议适配器。两者单位相同，但坐标和处理阶段不同，不能互换。
+- `GuidanceDiagnostics` 仅保存计算阶段的原始请求和可选补偿速率；发送时刻姿态、body 指令及限幅结果属于 `CommandMappingTrace`。`CommandEmissionSnapshot` 记录该次映射和本地输出处置，不代表执行端已物理执行；录像、CSV 和显示关联同源请求的首次实际输出快照。
 - 当前下行控制帧布局与 `main` 对齐：原双字节 roll 槽拆为 byte 2 的发射标志和 byte 3 的识别位（正常制导取有效期内最近发射后视觉命令的识别结果，独立于制导有效性；固定模式按触发契约）。发射标志按 `launch_detection_mode` 所选判据置 1：默认 `acceleration` 持续加速确认即触发，可选 `two_stage` 还须低比力离架确认；复位后为 0。所有制导模式的周期发射位均跟随当前代际最新 IMU，正常 PNG 不再等待视觉命令提交才置位；正常模式的识别位和非零过载仍由发射后视觉请求驱动。body-z 映射 yaw、body-y 映射 pitch，过载按 0.01 g 量化。14-byte 帧长和 CRC 覆盖范围不变，具体判据及布局见 `INTERFACE_CONTRACTS.md`；下位机须同步采用此布局。
 
 ## 8. 故障与兼容边界
@@ -188,7 +196,9 @@ Nori SDK 有外部硬件触发模式入口。保留 `ISyncProvider`/`ITriggerEve
 - 可选观测 sink 的故障有独立 health 状态；控制串口发送失败属于控制链故障，须留出清晰 fault code 与诊断快照。
 - 队列丢弃、CRC 错误、时间回退、时间不确定度、帧龄、命令替代/过期、录制丢帧都必须可观测。
 
-## 9. 渐进实施与验收路线
+## 9. 渐进实施与验收路线（历史设计）
+
+以下阶段及验收门保留原设计语境，不作为当前版本的待办清单或完成证明。
 
 
 ### 阶段 1 — 测试基础与领域契约

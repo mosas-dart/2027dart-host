@@ -2,7 +2,9 @@
 
 > 对应架构：[`ARCHITECTURE_DESIGN.md`](ARCHITECTURE_DESIGN.md)。
 >
-> 本文定义目标接口形状和语义，不是可直接编译的头文件。所有接口默认由 App 在启动时创建并注入；不引入运行期热插拔。第一阶段必须以 `HEAD 93db8b4` 的行为为回归基准。
+> 本文保留早期接口草图，并记录当前实现的运行契约；未明确标为“当前”的代码块是设计示意，不可替代源码头文件。第 4.1、4.2 节的制导请求、输出映射及诊断类型已按当前源码同步，第 7 节说明实际输出流程。所有接口由 App 在启动时创建并注入，不引入运行期热插拔。
+>
+> `93db8b4` 仅为早期架构重构的历史行为基线，不代表当前接口或行为；历史设计和验收路线见架构文档。
 
 ## 1. 公共约定
 
@@ -147,11 +149,13 @@ using OverloadDartG = Vec3<DartFrameTag>; // 每分量以 g 为单位的无量�
 - roll 单位 rad，正方向绕 `+X` 右手规则。
 - LOS q 单位 rad，LOS rate 单位 rad/s，加速度/比力 m/s²，过载 g。
 - `DartLineOfSight::direction` 使用无量纲的镖体系单位向量 `DirectionDartUnit`，不经过镖体系视线角。滤波器使用曝光姿态直接旋转到导航系，输出 `DirectionNavigationUnit` 和 `DirectionRateNavigationPerSec`；导数单位为 1/s，不是相机测得的相对导数。
-- 指令过载是下发的横向比力/g，不是净运动学加速度/g。PNG 与矢量 PN 均在 LOS 速率域扣除自然抛物线基准，不在输出端另加重力；矢量 PN 的基准方向经完整姿态转换到镖体系。
+- 指令过载表示横向比力/g，不是净运动学加速度/g。当前默认 PNG 在 LOS 速率域扣除自然抛物线基准，不在输出端另加重力。计算阶段产生 `BallisticOverloadG` 弹道系请求，输出阶段才映射为 `DartOverloadG` 镖体系执行命令；两者不能因单位相同而互换。
 
 任何 `Vec3` 跨模块传递必须通过坐标标签/字段名表达坐标系。禁止把“navigation_acceleration”“body_overload”等不同含义复用同一个无标签数组。
 
 ## 4. 领域数据
+
+以下传感器与观测结构保留为早期设计示意；当前制导计算及输出映射类型单列于第 4.1、4.2 节。
 
 ```cpp
 enum class PixelFormat { bgr8, rgb8, yuyv, mjpeg };
@@ -279,19 +283,23 @@ struct LineOfSightRateSample {
     double lever_arm_distance_m;   // 本帧实际用于杆臂补偿的距离，m
 };
 
+```
+
+### 4.1 当前制导计算类型
+
+以下声明省略默认初始化，字段与当前源码一致：`GuidanceCommand` 定义于 [`include/mosas/domain/contracts.hpp`](../include/mosas/domain/contracts.hpp)，其余计算类型定义于 [`include/mosas/domain/algorithm_results.hpp`](../include/mosas/domain/algorithm_results.hpp)。坐标和单位别名以 [`include/mosas/domain/geometry.hpp`](../include/mosas/domain/geometry.hpp) 为准。
+
+```cpp
 struct GuidanceInput {
     std::uint64_t source_frame_id;
     SensorTime time;
-    Quantity<MetersPerSecond> speed_mps;
-    VectorLosEstimate vector_los;
+    Quantity<MetersPerSecond> speed_mps; // 曝光时刻的动态纵向速度
+    VectorLosEstimate vector_los;       // 导航系单位 LOS 及惯性导数
 };
 
 struct GuidanceDiagnostics {
-    AccelerationBallisticMps2 navigation_acceleration; // 历史名，弹道系指令比力
-    AccelerationDartMps2 body_acceleration; // 按所选制导律的补偿模型生成并限幅的镖体系指令比力
-    DartOverloadG body_overload;
-    Quantity<GravityG> command_overload;
-    Quantity<Radian> command_phase; // 弹道系 Y/Z 指令相位
+    BallisticOverloadG requested_overload; // 未选轴、未限幅的弹道系请求
+    std::optional<Quantity<RadiansPerSecond>> compensated_pitch_rate;
 };
 
 struct GuidanceCommand {
@@ -300,7 +308,7 @@ struct GuidanceCommand {
     SensorTime source_time;
     bool valid;
     GuidanceInvalidReason invalid_reason;
-    DartOverloadG overload_g;
+    BallisticOverloadG overload_g; // 未选轴、未限幅；不能直接交给设备编码器
     bool launched; // 当前周期是否已按所选发射判据触发，独立于制导有效性
     bool target_found; // 当前帧视觉识别结果，独立于制导有效性
 };
@@ -313,7 +321,57 @@ struct GuidanceOutput {
 };
 ```
 
-这些类型应为简单值类型，不依赖 UI、SDK 或日志格式；图像像素缓冲采用拥有型句柄，`ImageView` 只在 owner 生命周期内借用。
+`GuidanceOutput::valid` 和 `GuidanceCommand::valid` 表示计算请求有效，不代表已完成输出映射或设备发送。`FramePipeline` 在提交前补齐代际、来源帧、曝光时间及发射/识别标志。`GuidanceDiagnostics` 只保存计算阶段的原始请求和可选补偿后俯仰速率，后者未计算时为空；最终 body 指令、输出姿态和限幅结果不属于该结构。
+
+### 4.2 当前输出映射类型
+
+以下声明省略默认初始化，字段与 [`include/mosas/domain/command_output.hpp`](../include/mosas/domain/command_output.hpp) 一致。
+
+```cpp
+struct MappedGuidanceCommand {
+    std::uint64_t source_frame_id;
+    std::uint64_t generation;
+    SensorTime source_time;
+    bool valid;
+    bool launched;
+    bool target_found;
+    GuidanceInvalidReason invalid_reason;
+    DartOverloadG overload_g; // 已映射、选轴、限幅，并按输出端要求量化
+};
+
+struct CommandMappingTrace {
+    bool valid;
+    bool overload_limited;
+    bool acceleration_limited;
+    AttitudeState attitude;
+    std::int64_t emit_time_ns;
+    BallisticOverloadG raw_navigation_overload; // 历史字段名，实际为弹道系原始请求
+    BallisticOverloadG after_overload_limit;   // 选轴和过载限幅后的弹道系表达
+    std::optional<DartOverloadG> unlimited_body_overload;
+    AccelerationBallisticMps2 ballistic_acceleration;
+    DartOverloadG body_overload;
+    AccelerationDartMps2 body_acceleration;
+    Quantity<GravityG> command_overload;
+    Quantity<Radian> command_phase;
+};
+
+struct CommandMappingResult {
+    MappedGuidanceCommand command;
+    CommandMappingTrace trace;
+};
+
+struct CommandEmissionSnapshot {
+    std::uint64_t attempt_id;
+    CommandMappingResult mapping;
+    CommandEmissionDisposition disposition;
+};
+```
+
+`ICommandOutputMapper::map()` 接收弹道系请求及 `CommandOutputContext`，返回同一次映射的镖体系命令和诊断。正常 PNG 使用输出时刻最新有效姿态，而不是曝光姿态完成 roll 转换；固定过载模式直接从配置生成镖体系请求，再共用选轴、限幅及量化处理。
+
+只有 `MappedGuidanceCommand` 可以进入串口协议适配器。其 `valid` 表示映射有效，不代表 I/O 成功；`CommandEmissionSnapshot::disposition` 记录映射拒绝、日志接受、串口写入、传输接受或 I/O 拒绝等本地处置，不代表下位机或仿真对端已物理执行。观测输出使用同一来源请求的首次实际输出快照，不从计算阶段诊断推算最终 body 指令。
+
+这些类型不依赖 UI、SDK 或日志格式；图像像素缓冲采用拥有型句柄，`ImageView` 只在 owner 生命周期内借用。
 
 ## 5. 输入和同步接口
 
@@ -441,7 +499,7 @@ public:
 - 识别只输出 observation，不更新全局状态、不提交命令。
 - Attitude 与 Launch 作为不同概念供下游使用。运行时先依赖 `IFlightStateEstimator`，由现有 `AttitudeEstimator` 适配器一次更新并返回姿态、起飞状态和纵向速度，避免重复消费 IMU；在行为回归通过后，内部实现才可组合独立 `IAttitudeEstimator` 和 `ILaunchDetector`。
 - LOS/filter/guidance 的有状态实例固定由 FramePipeline 单线程调用；新会话显式 reset 清除全部状态，新起飞 generation 由 update 重新初始化。丢目标、长丢帧或时间异常只中断 LOS 角状态，不清除独立的距离积分状态。所选发射判据触发前可识别目标和计算 LOS，但不更新飞行 LOS 速率滤波器、不计算制导或下发制导指令；触发后的首个有效图像仅建立新的速率基准。
-- `GuidanceCommand` 的过载坐标固定为 Dart；输出与串口编码分离。
+- `IGuidanceLaw::calculate()` 返回含弹道系请求的 `GuidanceOutput`；`GuidanceCommand::overload_g` 固定为 `BallisticOverloadG`，不在计算阶段做 body 选轴、限幅或协议量化。`ICommandOutputMapper::map()` 在输出边界生成含 `DartOverloadG` 的 `MappedGuidanceCommand`，设备编码器只消费映射后的命令。
 - 对无效状态返回原因，不用“零向量”代表 invalid。由 Runtime 的基线兼容策略决定是否提交/不提交；不得由单个算法隐式发安全命令。
 
 ### 6.1 同步纵向速度估计
@@ -537,7 +595,7 @@ q_z = atan2(z_N.z, z_N.x)
 
 处理顺序为：原制导律及抛物线补偿 → 镖体系指令 → 清零关闭通道 → 过载/加速度限幅。PNG 必须在 roll 转换之后选择镖体系通道，不能直接清零弹道系分量。单通道模式只限制启用轴的绝对指令，关闭轴不消耗额度；上限数值仍沿用所选制导律的现有配置，不增加增益或提高上限。通道选择不是从串口发送前简单裁剪已经合成限幅的双通道结果。
 
-姿态、LOS/滤波和输入有效性检查仍共用完整三维状态；单通道不意味着改成二维几何，也不忽略关闭方向上的非法输入。命令、body 诊断、叠加显示和遥测反映选择后的实际指令；弹道系诊断是同一指令的坐标转换，可能仍有两个非零分量。PNG trace 的 raw 字段保留选择前的原始弹道系结果，`after_overload_limit` 表示选择和过载限幅后、加速度限幅前的弹道系表达，最终 body/navigation 字段与命令一致。
+姿态、LOS/滤波和输入有效性检查仍共用完整三维状态；单通道不意味着改成二维几何，也不忽略关闭方向上的非法输入。映射后的命令、body 诊断、叠加显示和遥测反映选择后的实际指令；弹道系诊断是同一指令的坐标转换，可能仍有两个非零分量。`PngCalculationTrace::requested_overload` 和 `GuidanceDiagnostics::requested_overload` 只保存计算阶段的原始弹道系请求，不含发送时刻的选轴或限幅结果。输出阶段由 `CommandMappingTrace::raw_navigation_overload` 保存原始弹道系请求（字段名中的 navigation 是历史命名，不表示导航系），`after_overload_limit` 保存选择和过载限幅后、加速度限幅前的弹道系表达；最终 `body_overload`、`body_acceleration` 和 `ballistic_acceleration` 对应同一映射命令。
 
 `CommandMappingTrace::unlimited_body_overload` 保存同次发送映射完成机体系转换和 `control_channel` 选择后、两级物理限幅及协议量化前的 P/Y 请求，正常 PNG 与固定指令模式均提供。它只用于诊断，不参与编码；无有效映射时为空，有效零请求与缺失记录明确区分。逐帧 CSV 追加 `body_overload_y_unlimited_g,body_overload_z_unlimited_g` 两列，直接采用该快照，保留 double 往返精度；无快照或诊断未提供时两列同时留空。它们与已有的最终 `body_overload_y_g,body_overload_z_g` 共用 `output_mapping_timestamp_ns`，读取方不得混入弹道系量或从限幅后值反推。
 
@@ -545,7 +603,21 @@ q_z = atan2(z_N.z, z_N.x)
 
 ## 7. 控制和观测输出接口
 
-制导命令仍由独立的 `CommandSink` 提交；观测输出使用 `RuntimeOutputPorts` 中的窄接口，帧输出消费不可变的 `ProcessedFrame`（包含共享图像所有权、时间戳和 `source_frame_id`）：
+`FramePipeline` 通过独立的 `CommandSink::try_submit()` 提交 `GuidanceCommand` 弹道系请求，不提交预先映射好的 body 指令。当前正常 PNG 输出流程为：
+
+```text
+GuidanceLaw::calculate() → GuidanceOutput / GuidanceCommand（曝光时刻的弹道系请求）
+  → CommandSink::try_submit()（串口端仅发布最新请求到 mailbox）
+  → CommandOutputProcessor::prepare()（取得输出时刻、最新 IMU 状态及有效性上下文）
+  → ICommandOutputMapper::map()（roll 转换 → body 选轴 → 两级限幅 → 按需量化）
+  → CommandMappingResult（MappedGuidanceCommand + CommandMappingTrace）
+  → 输出适配器执行编码/写入或提交
+  → CommandOutputProcessor::complete()（发布 CommandEmissionSnapshot 并完成同帧凭据）
+```
+
+串口端每次周期发送及重发都重新映射最新请求，不重发缓存的旧 body 指令；日志和仿真端在收到新请求时执行映射。输出映射不得执行 I/O，协议适配器不得重新执行制导律、坐标转换或物理限幅。
+
+观测输出使用 `RuntimeOutputPorts` 中的窄接口，帧输出消费不可变的 `ProcessedFrame`（包含共享图像所有权、时间戳和 `source_frame_id`）：
 
 - `IVideoRecorder`：`start/reset/record/take_rearm_request/cancel/stop/last_error`。
 - `ITelemetryRecorder`：与视频 recorder 相同的生命周期和逐帧记录接口。
@@ -652,7 +724,7 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 - `SimulationImuSource`/`SimulationCameraSource` 实现原 runtime ports；RGB8 拥有型帧只转 BGR，不更改几何。Gazebo (+X 前,+Y 左,+Z 上) 转 Dart 为 `(x,z,-y)`，安装旋转为 `A*R*Aᵀ`。
 - `SimulationClock` 仅返回 session 仿真时间。采集元数据使用 `ClockDomain::simulation`、`TimestampSource::simulation`、`TimestampQuality::simulation`；`monotonic_ns` 在此 session 内是仿真 ns，不是主机单调时钟。
 - 相机等待 `latest_state()` 的已处理水位，默认预算为 10 ms 仿真时间。预算不足丢帧；主机短时等待超时保留待处理帧。水位不代替原历史插值和 generation 验证。
-- `SimulationCommandSink` 将 `left_g=-overload_g.z`、`up_g=overload_g.y`，保留来源图像时间及 frame ID。Socket session 与 MOSAS generation 分别检查；generation 切换清除未发送旧命令。
+- `SimulationCommandSink` 先通过共享 `CommandOutputProcessor` 完成输出映射，再从 `MappedGuidanceCommand::overload_g` 取镖体系分量，按 `left_g=-overload_g.z`、`up_g=overload_g.y` 提交，保留来源图像时间及 frame ID。Socket session 与 MOSAS generation 分别检查；generation 切换清除未发送旧命令。
 - `validate_simulation_metadata` 按已加载原配置核对握手尺寸/RGB8、相机/IMU rate、fx/fy/cx/cy、安装旋转、世界重力和 g0；保持 1e-6 相对/绝对容差。实际渲染须使用原非中心 K，Gazebo 侧恢复已知 XML 序列化精度后校验完整投影才报告 camera_ready，不只修改握手标定。
 - `SimulationRunner` 为每个 ready 新 session 创建 RuntimeSupervisor，复用原算法、输出工厂并注入仿真 clock。启动/请求速度使用原配置，不从物理真值更新；不匹配则拒绝。配置的输出 sink 在报告 ready 前及运行中须健康；这是仿真应用层策略，不改变硬件 Runtime 的非致命 IMU/logger 故障策略。
 - `SimulationRunner::timing()` / `output_diagnostics()` 只读封装原诊断。`timing()` 通过监督器所有权互斥锁与创建、销毁同步，可由其他线程查询，但运行器对象须保持存活；它不是无等待接口。其他公开方法、输出诊断和析构均由同一生命周期线程调用。finish 先 stop/join、编码/刷新，再报告各 sink 的 accepted/dropped/failures/last_error，最后清水位并销毁 session。配置 Hz 与主机实测吞吐分别报告；SimulationCameraSource 不把握手标称 Hz 冒充实际 capture FPS。
