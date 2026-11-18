@@ -37,7 +37,7 @@ struct CameraAppConfig {
     int width = 640;
     int height = 480;
     int fps = 30;
-    /** @brief Fixed acquisition period uses timing.frequency_hz, independently of SDK mode FPS. */
+    /** @brief 固定采集周期由 timing.frequency_hz 决定，与 SDK 模式帧率无关。 */
     domain::SequenceTimeConfig timing{30.0};
     // 摄像头像素格式；支持 MJPEG（SDK 映射为 MJPG）、YUYV 和 auto。
     std::string pixel_format = "MJPEG";
@@ -64,7 +64,7 @@ enum class ImuMode {
 
 struct ImuAppConfig {
     ImuMode mode = ImuMode::simulated;
-    /** @brief Calibrated physical sample frequency and startup synchronization criteria. */
+    /** @brief 标定后的物理采样频率及启动同步判据。 */
     domain::SequenceTimeConfig timing{200.0};
     // 下位机测量时刻相对串口帧时间的固定延迟，单位纳秒；需由硬件实测。
     runtime::TimestampNs measurement_latency_ns = 0;

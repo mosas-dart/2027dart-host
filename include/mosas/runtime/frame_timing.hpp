@@ -26,31 +26,31 @@ struct CameraClockMapping {
     TimestampNs monotonic_now_ns = -1;
 };
 
-/** @brief Apply a fixed camera bias without wrapping, clamping or admitting negative timestamps.
- * @param timestamp_ns Nonnegative, uncompensated monotonic timestamp.
- * @param bias_ns Signed fixed compensation; applied exactly once.
- * @return Compensated timestamp, or no value if either time is invalid/unrepresentable.
+/** @brief 应用固定相机时间补偿，不允许回绕、钳位或负时间戳。
+ * @param timestamp_ns 非负且未经补偿的单调时间戳。
+ * @param bias_ns 有符号的固定补偿量，仅应用一次。
+ * @return 补偿后的时间戳；输入时间无效或结果无法表示时返回空值。
  */
 std::optional<TimestampNs> apply_camera_timestamp_bias(TimestampNs timestamp_ns,
                                                      TimestampNs bias_ns) noexcept;
 
-/** @brief Convert an SDK timeval into the camera's compensated monotonic domain.
- * @param seconds SDK timestamp seconds. @param microseconds SDK fractional microseconds.
- * @param domain Explicit SDK clock domain. @param mapping Realtime-to-monotonic mapping.
- * @param bias_ns Fixed compensation; zero requests the uncompensated SDK evidence.
- * @return Nonnegative converted timestamp, or no value for invalid time, domain or arithmetic.
+/** @brief 将 SDK 的 timeval 转换到相机补偿后的单调时钟域。
+ * @param seconds SDK 时间戳的秒部分。 @param microseconds SDK 时间戳的小数微秒部分。
+ * @param domain 显式指定的 SDK 时钟域。 @param mapping 实时时钟到单调时钟的映射。
+ * @param bias_ns 固定补偿量；为零时获取未补偿的 SDK 原始时间。
+ * @return 转换后的非负时间戳；时间、时钟域或算术运算无效时返回空值。
  */
 std::optional<TimestampNs> convert_camera_timeval(
     std::int64_t seconds, std::int64_t microseconds,
     CameraTimestampDomain domain, const CameraClockMapping& mapping,
     TimestampNs bias_ns) noexcept;
 
-/** @brief Validate published capture time against the original, uncompensated host reception.
- * @param timestamp_ns Published capture time, including camera bias.
- * @param received_timestamp_ns Original host callback time; never shift this safety boundary.
- * @param previous_timestamp_ns Previous capture time, or negative if unavailable.
- * @param max_future_ns Maximum allowed future lead. @param max_age_ns Maximum allowed age.
- * @return True for nonnegative, increasing timestamps within both configured bounds.
+/** @brief 以主机原始且未补偿的接收时间校验已发布的采集时间。
+ * @param timestamp_ns 已发布的采集时间，包含相机时间补偿。
+ * @param received_timestamp_ns 主机原始回调时间；不得平移此安全边界。
+ * @param previous_timestamp_ns 上一次采集时间；不可用时为负值。
+ * @param max_future_ns 允许的最大未来超前量。 @param max_age_ns 允许的最大数据年龄。
+ * @return 时间戳非负、递增且同时满足两项配置边界时返回 true。
  */
 bool validate_camera_timestamp(TimestampNs timestamp_ns,
                                TimestampNs received_timestamp_ns,

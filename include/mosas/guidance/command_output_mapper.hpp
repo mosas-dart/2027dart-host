@@ -60,7 +60,7 @@ public:
     static bool valid_config(const CommandMappingConfig& config) noexcept;
 
     bool valid() const noexcept override { return valid_config(config_); }
-    /** @brief Clear target-trigger timing and cached generation; retains all configured limits. */
+    /** @brief 清除目标触发计时及缓存代际，保留全部配置限制。 */
     void reset() noexcept override;
 
     /**
@@ -77,7 +77,7 @@ public:
         const domain::CommandOutputContext& context) const noexcept override;
 
 private:
-    /** @brief Clear shared session/generation state; debug_mutex_ must already be held. */
+    /** @brief 清除共享的会话及代际状态；调用前必须持有 debug_mutex_。 */
     void reset_debug_state_locked() const noexcept;
     CommandMappingConfig config_;
     mutable std::mutex debug_mutex_;

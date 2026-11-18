@@ -36,7 +36,7 @@ runtime::SourceResult SimulationCameraSource::capture(runtime::CameraFrame* fram
                 }
             }
         }
-        session_->wait_change(1ms); // Short polling lets the processed watermark advance independently.
+        session_->wait_change(1ms); // 短周期轮询使已处理水位能够独立推进。
     }while(std::chrono::steady_clock::now()<deadline);
     return {runtime::SourceStatus::timeout,{}};
 }

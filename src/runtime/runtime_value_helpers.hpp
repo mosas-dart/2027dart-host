@@ -31,8 +31,8 @@ inline domain::SensorTime make_monotonic_time(TimestampNs timestamp_ns) {
     return time;
 }
 
-/** @brief Preserve supplied acquisition metadata, rejecting inconsistent or disguised time.
- * @throws std::invalid_argument On timestamp mismatch or mixed simulation/hardware labels.
+/** @brief 保留传入的采集元数据，拒绝不一致或伪装的时间信息。
+ * @throws std::invalid_argument 时间戳不匹配或混用仿真与硬件标签时抛出。
  */
 inline domain::SensorTime resolve_sensor_time(
     TimestampNs timestamp_ns, const std::optional<domain::SensorTime>& supplied) {
@@ -52,12 +52,12 @@ inline domain::SensorTime resolve_sensor_time(
 }
 
 /**
- * @brief Build an invalid zero-overload command without clearing status flags.
- * @param source_time Acquisition metadata to retain.
- * @param generation Active launch cycle.
- * @param launched Current launch state, independent of guidance validity.
- * @param target_found Current frame detection result; false on faults or skipped detection.
- * @return Neutral command retaining the supplied metadata and status flags.
+ * @brief 构造无效的零过载命令，同时保留状态标志。
+ * @param source_time 需要保留的采集元数据。
+ * @param generation 当前起飞代际。
+ * @param launched 当前起飞状态，与制导有效性无关。
+ * @param target_found 当前帧检测结果；故障或跳过检测时为 false。
+ * @return 保留传入元数据和状态标志的中性命令。
  */
 inline GuidanceCommand make_neutral_command(const domain::SensorTime& source_time,
                                             std::uint64_t generation,
@@ -72,7 +72,7 @@ inline GuidanceCommand make_neutral_command(const domain::SensorTime& source_tim
 }
 
 /** @overload
- * @param timestamp_ns Host monotonic timestamp for a command without acquisition metadata.
+ * @param timestamp_ns 不含采集元数据的命令所使用的主机单调时间戳。
  */
 inline GuidanceCommand make_neutral_command(TimestampNs timestamp_ns,
                                             std::uint64_t generation,

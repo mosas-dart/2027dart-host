@@ -8,7 +8,7 @@ std::optional<TimestampNs> apply_camera_timestamp_bias(TimestampNs timestamp_ns,
                                                      TimestampNs bias_ns) noexcept {
     if (timestamp_ns < 0 ||
         (bias_ns > 0 && timestamp_ns > std::numeric_limits<TimestampNs>::max() - bias_ns) ||
-        // timestamp_ns is nonnegative, so negating it is safe even when bias_ns is INT64_MIN.
+        // timestamp_ns 非负，因此即使 bias_ns 为 INT64_MIN，对前者取负也安全。
         bias_ns < -timestamp_ns) {
         return std::nullopt;
     }

@@ -4,10 +4,10 @@
 
 namespace mosas::app {
 /**
- * @brief Reject a simulation handshake inconsistent with the original application configuration.
- * @param app Validated original configuration, without hardware device activation.
- * @param metadata Actual session/sensor metadata from the Gazebo transport.
- * @throws std::runtime_error On mismatched geometry, rates, calibration or gravity units.
+ * @brief 拒绝与原始应用配置不一致的仿真握手信息。
+ * @param app 已校验的原始配置，不激活硬件设备。
+ * @param metadata 来自 Gazebo 传输层的实际会话及传感器元数据。
+ * @throws std::runtime_error 几何参数、频率、标定或重力单位不匹配时抛出。
  */
 void validate_simulation_metadata(const AppConfig& app,
                                   const dart_sim_transport::ServerSnapshot& metadata);

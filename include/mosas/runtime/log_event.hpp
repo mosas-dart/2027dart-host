@@ -12,7 +12,7 @@ enum class RuntimeLogEventKind {
     text,
 };
 
-// Fixed-size payload shared by producers and asynchronous logger adapters.
+// 生产者与异步日志适配器共享的固定大小载荷。
 struct RuntimeLogEvent {
     RuntimeLogEventKind kind = RuntimeLogEventKind::diagnostic;
     std::int64_t timestamp_ns = -1;

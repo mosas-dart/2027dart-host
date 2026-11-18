@@ -26,7 +26,7 @@ struct NoriCameraTiming {
     runtime::TimingDistributionSummary callback_queue_delay;
     runtime::TimingDistributionSummary decode_convert;
     std::uint64_t callback_queue_dropped = 0;
-    /** @brief Rejected timestamps; healthy warmup/synchronization waiting is counted separately. */
+    /** @brief 被拒绝的时间戳计数；正常预热及同步等待单独计数。 */
     std::uint64_t timestamp_dropped = 0;
 };
 
@@ -83,13 +83,13 @@ public:
      */
     double capture_fps() const noexcept override;
     bool uses_sequence_time() const noexcept override { return true; }
-    /** @param sync Shared prelaunch barrier; bind before configure. */
+    /** @param sync 共享的起飞前同步屏障；须在配置前绑定。 */
     void bind_acquisition_sync(std::shared_ptr<domain::AcquisitionSync> sync) override {
         acquisition_sync_ = sync;
         timeline_.bind(std::move(sync), 1);
     }
-    /** @return Fixed-clock observations in the bias-shifted domain; preserved after stop.
-     * @note Receive residual = (raw host receive + bias) - fixed sample time; fixed bias cancels out.
+    /** @return 补偿平移后时钟域中的固定时钟观测；停止后仍保留。
+     * @note 接收残差 =（主机原始接收时间 + 补偿量）- 固定采样时间；固定补偿在差值中抵消。
      */
     domain::SequenceTimeDiagnostics time_diagnostics() const noexcept {
         auto result = timeline_.diagnostics();
@@ -137,7 +137,7 @@ private:
         uint32_t width = 0;
         uint32_t height = 0;
         runtime::TimestampNs timestamp_ns = 0;
-        runtime::TimestampNs raw_timestamp_ns = -1; ///< Uncompensated SDK time mapped to monotonic ns.
+        runtime::TimestampNs raw_timestamp_ns = -1; ///< 映射到单调时钟纳秒值的未补偿 SDK 时间。
         std::uint64_t sequence = 0;
         std::uint64_t acquisition_epoch = 0;
         runtime::TimestampNs received_timestamp_ns = 0;
@@ -198,7 +198,7 @@ private:
     CameraAppConfig config_;
     domain::SequenceTime timeline_;
     std::shared_ptr<domain::AcquisitionSync> acquisition_sync_;
-    // Serializes concurrent SDK callbacks and their sequence-clock state.
+    // 串行化并发 SDK 回调及其序号时钟状态访问。
     std::mutex timestamp_mutex_;
     domain::AcquisitionSequence acquisition_sequence_;
     std::uint64_t sequence_epoch_ = 0;

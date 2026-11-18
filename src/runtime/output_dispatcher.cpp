@@ -390,8 +390,8 @@ void OutputDispatcher::reset() noexcept {
 
 void OutputDispatcher::start() {
     if (imu_recorder_ != nullptr) {
-        // Preserve the existing first-sample fault behavior on recorder startup
-        // failure; ImuPipeline observes the failed non-blocking submission.
+        // 保留记录器启动失败时由首个样本触发故障的既有行为；
+        // ImuPipeline 会观测到非阻塞提交失败。
         imu_recorder_->start();
     }
     for (const auto& worker : frame_workers_) {

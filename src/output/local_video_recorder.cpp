@@ -225,8 +225,8 @@ bool LocalVideoRecorder::write_recording_frame(const cv::Mat& image) {
         set_error("recording output is not open");
         return false;
     }
-    // MJPEG backends truncate odd sizes. Pad only the encoded copy, preserving
-    // native sensor pixels, algorithm geometry and launch-window buffer accounting.
+    // MJPEG 后端会截断奇数尺寸；仅对编码副本补边，保留传感器原始像素、
+    // 算法几何关系及起飞窗口缓冲区的容量统计。
     cv::Mat padded;
     const cv::Mat* encoded = &image;
     if (image.cols % 2 || image.rows % 2) {

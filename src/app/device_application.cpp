@@ -171,7 +171,7 @@ void DeviceApplicationComponents::report_acquisition_time() noexcept {
     acquisition_time_reported = true;
     try {
         std::ostringstream report;
-        // A failed ownership-transfer constructor may already have destroyed the sources.
+        // 转移所有权的构造函数失败时，数据源可能已经被销毁。
         if (camera_source_status && (runtime || camera_source)) {
             write_acquisition_time_report(report, "camera", camera_source_status->time_diagnostics());
             const auto camera = camera_source_status->camera_timing();

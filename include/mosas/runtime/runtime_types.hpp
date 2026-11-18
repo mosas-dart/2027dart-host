@@ -18,9 +18,9 @@ struct CameraFrame {
     TimestampNs received_timestamp_ns = -1;
     CameraTimestampSource timestamp_source = CameraTimestampSource::unknown;
     domain::ImageFrame image;
-    // Optional metadata preserves non-host time sources without changing hardware defaults.
+    // 可选元数据保留非主机时间来源，不改变硬件默认行为。
     std::optional<domain::SensorTime> sensor_time = std::nullopt;
-    /** @brief Acquisition synchronization segment; prevents processing pre-resync queued frames. */
+    /** @brief 采集同步代际，防止处理重新同步前的排队帧。 */
     std::uint64_t acquisition_epoch = 0;
     std::uint64_t acquisition_sequence = 0;
 };

@@ -747,7 +747,7 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
         frame->buff_Length > buffer_length - frame->buff_Offset) {
         return NORI_OK;
     }
-    // Sequence state and queue insertion must have the same ordering even if the SDK uses concurrent callbacks.
+    // 即使 SDK 并发调用回调，序号状态更新与入队也必须保持相同顺序。
     std::lock_guard<std::mutex> timestamp_lock(timestamp_mutex_);
     callback_capture_fps_meter_.record();
 
@@ -765,7 +765,7 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
         dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
         return NORI_OK;
     }
-    // Preserve original SDK/host evidence; only the sequence-clock observations share the bias.
+    // 保留 SDK 及主机的原始诊断依据；仅序号时钟观测使用相同的补偿量。
     const runtime::CameraTimestampDomain domain = config_.frame_timestamp_domain;
     const auto raw_timestamp = runtime::convert_camera_timeval(
         frame->Frame_Time.tv_sec, frame->Frame_Time.tv_usec, domain, camera_clock_mapping_, 0);
@@ -792,18 +792,18 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
     }
     if (*sequence > previous_sequence_ + 1) timeline_.missing(*sequence - previous_sequence_ - 1);
     previous_sequence_ = *sequence;
-    // Reject stale SDK frames only while establishing synchronization. Once flying, raw SDK
-    // time anomalies are diagnostic evidence, never a reason to re-anchor the fixed clock.
+    // 仅在建立同步时拒绝过期的 SDK 帧；起飞后 SDK 原始时间异常只作为诊断依据，
+    // 不得据此重新确定固定时钟的锚点。
     const bool fresh_capture = timestamp && std::abs(static_cast<long double>(*timestamp) -
         *compensated_receive) <= config_.timing.tolerance_ns;
     const auto candidate = fresh_capture || state.launched ? timestamp.value_or(-1) : -1;
     const auto warmup_before = timeline_.diagnostics().warmup_discarded;
-    // Shift start/receive/now together: fixed bias changes neither warmup nor clock residuals.
+    // 同时平移启动、接收及当前时间：固定补偿不改变预热过程或时钟残差。
     const auto fixed = timeline_.observe(*sequence, candidate, *compensated_receive,
                                         *compensated_receive);
     if (!fixed) {
-        // Healthy synchronization waiting is not a timestamp error. Invalid SDK time or
-        // a rejection outside warmup must still invalidate a calibration capture.
+        // 正常同步等待不属于时间戳错误；SDK 时间无效或预热之外的拒绝
+        // 仍必须使标定采集失效。
         const bool warming_up = timeline_.diagnostics().warmup_discarded != warmup_before;
         if (!warming_up || !fresh_capture) {
             dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);

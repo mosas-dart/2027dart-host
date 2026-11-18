@@ -102,6 +102,16 @@ private:
     std::string last_error_;
 };
 
+/**
+ * @brief 组装运行时组件，绑定共享采集同步、起飞代际和跨流水线回调。
+ * @param imu_source 由 IMU 流水线接管的样本源。
+ * @param camera_source 由帧流水线接管的相机源。
+ * @param command_sink 由监督器接管的命令输出端口。
+ * @param config 队列容量、时间有效性和相机配置。
+ * @param dependencies 移交给各组件的算法及单调时钟实现。
+ * @param output_ports 由输出分发器和监督器接管的可选输出端口。
+ * @note 命令映射在此绑定；数据源和工作线程由 start() 启动。
+ */
 RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
                               std::unique_ptr<CameraSource> camera_source,
                               std::unique_ptr<CommandSink> command_sink,
@@ -204,6 +214,12 @@ bool RuntimeSupervisor::Impl::validate_dependencies() const {
            command_sink_ != nullptr && monotonic_clock_ != nullptr && output_bound_;
 }
 
+/**
+ * @brief 在生命周期锁内按依赖顺序启动组件，部分启动失败或取消时统一回滚。
+ * @return 成功进入运行态时为 true；重复启动、依赖缺失、启动失败或取消时为 false。
+ * @note 启动阶段通过检查点响应无锁取消，最终以原子状态转换提交运行态，
+ *       避免并发取消被启动完成覆盖；不得从工作线程调用。
+ */
 bool RuntimeSupervisor::Impl::start() {
     std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
     const LifecycleState current = lifecycle_state_.load();
@@ -241,7 +257,7 @@ bool RuntimeSupervisor::Impl::start() {
         return false;
     }
 
-    // Camera configure can start SDK callbacks and publish readiness before it returns.
+    // 相机配置可能在返回前启动 SDK 回调并发布就绪状态。
     acquisition_sync_->restart();
     const SourceResult configure_result = frame_pipeline_->configure_source();
     if (configure_result.status != SourceStatus::ok) {
@@ -310,8 +326,17 @@ bool RuntimeSupervisor::Impl::start() {
     return true;
 }
 
+/**
+ * @brief 请求取消而不等待线程退出，运行阶段同时取消命令发送。
+ * @note 启动阶段仅标记取消，由 start() 执行回滚；资源回收仍需调用 stop()。
+ */
 void RuntimeSupervisor::Impl::cancel() noexcept { request_cancellation(true); }
 
+/**
+ * @brief 请求退出，并串行完成线程回收及输出端口刷新。
+ * @note 先请求取消再等待生命周期锁，使并发 start() 能在检查点退出；
+ *       本函数会等待工作线程，不得由工作线程自身调用。
+ */
 void RuntimeSupervisor::Impl::stop() noexcept {
     request_cancellation(false);
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
@@ -322,6 +347,12 @@ bool RuntimeSupervisor::Impl::startup_cancelled() const noexcept {
     return lifecycle_state_.load() != LifecycleState::starting;
 }
 
+/**
+ * @brief 按生产者到消费者的顺序停止组件，同时用于部分启动的回滚。
+ * @pre 调用方持有 lifecycle_mutex_。
+ * @note 已停止时不重复清理；先等待在途取消调用结束，再回收工作线程，
+ *       确保源和输出资源停止时已无对应线程访问，日志最后刷新。
+ */
 void RuntimeSupervisor::Impl::stop_locked() noexcept {
     if (lifecycle_state_.load() == LifecycleState::stopped) {
         return;
@@ -359,6 +390,12 @@ void RuntimeSupervisor::Impl::stop_locked() noexcept {
     lifecycle_state_.store(LifecycleState::stopped);
 }
 
+/**
+ * @brief 不获取生命周期锁地标记取消，并唤醒运行阶段的阻塞组件。
+ * @param cancel_command_sink 是否额外取消运行中的命令发送；否则留给 stop() 收尾。
+ * @note 启动阶段仅标记取消，避免与组件初始化并发；运行阶段对组件取消去重，
+ *       命令取消独立去重。在途调用计数供 stop_locked() 等待，避免取消与停止重叠。
+ */
 void RuntimeSupervisor::Impl::request_cancellation(
     bool cancel_command_sink) noexcept {
     active_cancel_calls_.fetch_add(1);
@@ -434,6 +471,11 @@ RuntimeOutputDiagnostics RuntimeSupervisor::Impl::output_diagnostics() const {
     return diagnostics;
 }
 
+/**
+ * @brief 合并帧流水线时序与受锁保护的输出阶段耗时分布。
+ * @return 以毫秒表示的耗时统计及采集、输出队列丢帧计数。
+ * @note 各组件分别采样，不保证所有统计对应同一时刻。
+ */
 RuntimeTiming RuntimeSupervisor::Impl::timing() const {
     RuntimeTiming result = frame_pipeline_->timing();
     std::lock_guard<std::mutex> lock(timing_mutex_);
@@ -456,6 +498,11 @@ RuntimeTiming RuntimeSupervisor::Impl::timing() const {
     return result;
 }
 
+/**
+ * @brief 串行累积输出工作线程上报的阶段耗时，供 timing() 汇总。
+ * @param stage 输出排队等待、队列驻留或发布阶段。
+ * @param duration 单次耗时；负值不计入分布，非负值转换为纳秒记录。
+ */
 void RuntimeSupervisor::Impl::record_timing(
     TimingStage stage, std::chrono::steady_clock::duration duration) noexcept {
     const auto duration_ns =
@@ -481,9 +528,13 @@ void RuntimeSupervisor::Impl::record_timing(
         static_cast<std::uint64_t>(duration_ns));
 }
 
+/**
+ * @brief 将带运行时前缀和时间戳的文本提交给异步日志端口。
+ * @param message 日志正文；超出事件固定文本容量的部分会被截断。
+ * @note 日志未配置或未运行时直接返回，不回退到同步 I/O；
+ *       启动错误仍可由应用层通过 last_error() 获取。
+ */
 void RuntimeSupervisor::Impl::log(const std::string& message) {
-    // Disabled, stopped, or failed logging must never introduce synchronous I/O.
-    // Startup errors remain available through last_error() to the App layer.
     if (logger_ == nullptr ||
         !logger_running_.load(std::memory_order_acquire)) {
         return;
@@ -511,6 +562,12 @@ void RuntimeSupervisor::Impl::set_error(const std::string& message) {
     log("错误: " + message);
 }
 
+/**
+ * @brief 首次故障时记录原因并尽力提交零指令，每次调用均请求取消并关闭帧队列。
+ * @param message 故障原因；后续故障不覆盖首次记录。
+ * @note 仅在已起飞且快照代际仍有效时提交零指令，代际锁避免与重新布防交错。
+ *       可由工作线程调用，此处不等待线程退出，最终清理由 stop() 完成。
+ */
 void RuntimeSupervisor::Impl::set_fault(const std::string& message) {
     if (!faulted_.exchange(true)) {
         set_error(message);

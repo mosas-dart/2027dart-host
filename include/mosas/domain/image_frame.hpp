@@ -41,8 +41,8 @@ struct ImageView {
     }
 };
 
-// Owns the pixel storage without exposing the storage implementation type.
-// The pointer and metadata describe the same view for the lifetime of owner.
+// 持有像素存储，不暴露存储实现类型。
+// 在 owner 的整个生命周期内，指针与元数据始终描述同一视图。
 struct ImageFrame {
     std::shared_ptr<void> owner;
     std::uint8_t* data = nullptr;

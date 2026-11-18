@@ -45,8 +45,8 @@ domain::VisionDetection OpenCvVisionDetector::detect(
     }
 
     try {
-        // This header borrows the frame's storage. detect() is synchronous and
-        // the caller retains the owning frame for the duration of this call.
+        // 此矩阵头借用帧存储；detect() 同步执行，
+        // 调用方在整个调用期间保留拥有存储的帧。
         cv::Mat frame(image.height, image.width, CV_8UC3,
                       const_cast<std::uint8_t*>(image.data), image.stride_bytes);
         const VisionResult result = recognizer_.process(frame);

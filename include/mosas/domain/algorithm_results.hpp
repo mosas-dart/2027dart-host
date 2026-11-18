@@ -22,7 +22,7 @@ struct PixelRect {
     int height = 0;
 };
 
-// Rendering/tracker metadata is kept separate from the control observation.
+// 渲染及跟踪元数据与控制观测分离。
 struct VisionDiagnostics {
     PixelRect bounding_box{};
     PixelRect next_search_region{};

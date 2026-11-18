@@ -169,7 +169,7 @@ std::optional<SequenceTimestamp> SequenceTime::observe(
             reset_segment(now, sync_ ? sync_->state().epoch : epoch_ + 1);
             return std::nullopt;
         } else {
-            // Launch can latch between the snapshot and invalidation; it wins over resynchronization.
+            // 起飞可能在读取快照与同步失效操作之间锁存；起飞优先于重新同步。
             ++stats_.post_launch_anomalies;
         }
     }

@@ -4,7 +4,7 @@
 #include <atomic>
 
 namespace mosas::adapters {
-/** @brief Session simulation time, never the host receive clock. */
+/** @brief 会话仿真时间，不使用主机接收时钟。 */
 class SimulationClock final:public ports::IMonotonicClock {
 public:
     explicit SimulationClock(std::shared_ptr<SimulationSession> session):session_(std::move(session)){}
@@ -12,7 +12,7 @@ public:
     domain::ClockDomain clock_domain() const noexcept override { return domain::ClockDomain::simulation; }
 private:std::shared_ptr<SimulationSession> session_;
 };
-/** @brief Cancelable FIFO of coordinate-converted, paired IMU samples. */
+/** @brief 支持取消的先进先出队列，保存完成坐标转换并配对的 IMU 样本。 */
 class SimulationImuSource final:public runtime::ImuSource {
 public:
     explicit SimulationImuSource(std::shared_ptr<SimulationSession> session):session_(std::move(session)){}
@@ -24,11 +24,11 @@ public:
     runtime::ImuSourceDiagnostics diagnostics()const noexcept override;
 private:std::shared_ptr<SimulationSession> session_;
 };
-/** @brief Latest owning RGB capture; prepare converts RGB to BGR without geometry changes.
- * Capture waits for a valid processed-IMU watermark, not arrival/dequeue counts. A host
- * timeout retains the pending frame; only advancing simulation time spends sync budget.
- * Uses CameraSource's neutral capture_fps(): Runtime measures accepted host-frame
- * throughput rather than reporting the nominal handshake rate as an observation.
+/** @brief 采集持有像素所有权的最新 RGB 图像；预处理仅转换为 BGR，不改变几何关系。
+ * 采集等待有效的已处理 IMU 水位，而非到达或出队计数。主机等待超时会保留待处理帧；
+ * 仅仿真时间推进才消耗同步预算。
+ * 沿用 CameraSource 的中性 capture_fps()：运行时测量主机接受帧的实际吞吐率，
+ * 不将握手中的标称频率当作观测值。
  */
 class SimulationCameraSource final:public runtime::CameraSource {
 public:

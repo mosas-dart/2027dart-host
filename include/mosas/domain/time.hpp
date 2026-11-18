@@ -34,9 +34,9 @@ struct SensorTime {
     bool is_valid() const noexcept { return monotonic_ns >= 0; }
 };
 
-/** @brief Unconverted session-local simulation acquisition time; never hardware synchronization.
- * @param timestamp_ns Simulation nanoseconds; a negative value remains invalid.
- * @return Explicit simulation source/domain/quality metadata with zero conversion uncertainty.
+/** @brief 未经转换的会话本地仿真采集时间，不代表硬件同步。
+ * @param timestamp_ns 仿真纳秒时间；负值仍视为无效。
+ * @return 显式标记为仿真来源、时钟域及质量的元数据，转换不确定度为零。
  */
 inline SensorTime make_simulation_time(std::int64_t timestamp_ns) noexcept {
     return {timestamp_ns, timestamp_ns, 0, ClockDomain::simulation,

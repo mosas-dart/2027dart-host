@@ -11,7 +11,7 @@ namespace mosas::runtime {
 
 class CommandEmissionReceipt;
 
-// Each sink receives its own snapshot; image storage remains shared and immutable.
+// 每个输出端接收独立快照；图像存储保持共享且不可变。
 struct ProcessedFrame {
     CameraFrame frame;
     domain::VisionDetection vision_detection{};

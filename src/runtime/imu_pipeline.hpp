@@ -86,7 +86,7 @@ public:
     std::size_t angular_velocity_history_size() const noexcept;
     /** @brief 返回底层 IMU 源的诊断快照。 @return 接收和解码诊断。 */
     ImuSourceDiagnostics diagnostics() const noexcept;
-    /** @return Shared acquisition readiness and latched launch state; simulation is always ready. */
+    /** @return 共享采集就绪状态及锁存的起飞状态；仿真始终就绪。 */
     domain::AcquisitionSync::State acquisition_state() const noexcept;
 
 private:
