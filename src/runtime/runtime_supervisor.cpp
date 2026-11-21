@@ -37,54 +37,117 @@ public:
 
     void on_imu_packet(const hard_sync::ImuSyncPacket& packet) noexcept override {
         if (!estimator_) return;
+        std::lock_guard<std::mutex> lock(mutex_);
         if (packet.raw_sample != nullptr) {
             last_snapshot_ = estimator_->update(*packet.raw_sample);
-            return;
+            if (last_snapshot_.has_value()) {
+                last_snapshot_->time = packet.raw_sample->time;
+                last_snapshot_->imu_sample = *packet.raw_sample;
+            }
+        } else {
+            domain::ImuKinematicSample sample{};
+            sample.time.monotonic_ns = static_cast<TimestampNs>(std::llround(packet.host_rx_ms * 1e6));
+            sample.acceleration = {packet.acc_mps2[0], packet.acc_mps2[1], packet.acc_mps2[2]};
+            sample.angular_velocity = {packet.gyro_rad_s[0], packet.gyro_rad_s[1], packet.gyro_rad_s[2]};
+            sample.imu_index = packet.imu_seq;
+            sample.trigger_flag = packet.last_trig_seq;
+            last_snapshot_ = estimator_->update(sample);
+            if (last_snapshot_.has_value()) {
+                last_snapshot_->time = sample.time;
+                last_snapshot_->imu_sample = sample;
+            }
         }
-        domain::ImuKinematicSample sample{};
-        sample.time.monotonic_ns = static_cast<TimestampNs>(packet.host_rx_ms * 1e6);
-        sample.acceleration = {packet.acc_mps2[0], packet.acc_mps2[1], packet.acc_mps2[2]};
-        sample.angular_velocity = {packet.gyro_rad_s[0], packet.gyro_rad_s[1], packet.gyro_rad_s[2]};
-        sample.imu_index = packet.imu_seq;
-        sample.trigger_flag = packet.last_trig_seq;
-        last_snapshot_ = estimator_->update(sample);
+        if (last_snapshot_.has_value()) {
+            history_.push_back(*last_snapshot_);
+            if (history_.size() > 512) {
+                history_.erase(history_.begin(), history_.begin() + 128);
+            }
+        }
     }
 
     hard_sync::SyncAlignedPose align_camera_frame(
-        const hard_sync::CameraTriggerEvent&) noexcept override {
-        const auto pose = latest_imu_pose();
-        return pose.value_or(hard_sync::SyncAlignedPose{});
+        const hard_sync::CameraTriggerEvent& event) noexcept override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (history_.empty()) {
+            hard_sync::SyncAlignedPose pose{};
+            if (last_snapshot_.has_value() && last_snapshot_->attitude.valid) {
+                pose = snapshot_to_pose(*last_snapshot_);
+            } else {
+                pose.status = hard_sync::AlignStatus::attitude_not_initialized;
+            }
+            return pose;
+        }
+        if (!last_snapshot_.has_value() || !last_snapshot_->attitude.valid) {
+            hard_sync::SyncAlignedPose pose = snapshot_to_pose(history_.back());
+            pose.status = hard_sync::AlignStatus::attitude_not_initialized;
+            return pose;
+        }
+        const auto target_ns = static_cast<TimestampNs>(std::llround(event.host_rx_ms * 1e6));
+        if (target_ns < history_.front().time.monotonic_ns ||
+            target_ns > history_.back().time.monotonic_ns) {
+            hard_sync::SyncAlignedPose pose{};
+            pose.status = hard_sync::AlignStatus::imu_ring_out_of_range_or_timeout;
+            return pose;
+        }
+        auto it = std::lower_bound(
+            history_.begin(), history_.end(), target_ns,
+            [](const auto& s, TimestampNs t) { return s.time.monotonic_ns < t; });
+        if (it->time.monotonic_ns == target_ns) {
+            auto pose = snapshot_to_pose(*it);
+            if (!it->attitude.valid) {
+                pose.status = hard_sync::AlignStatus::attitude_not_initialized;
+            }
+            const bool is_launched =
+                (it->launch.phase == domain::LaunchPhase::launched) &&
+                (it->launch.transition_time.monotonic_ns >= 0) &&
+                (target_ns >= it->launch.transition_time.monotonic_ns);
+            pose.mode = is_launched ? hard_sync::AttitudeMode::dynamic_integration
+                                    : hard_sync::AttitudeMode::static_calib;
+            return pose;
+        }
+        const auto& prev = *(it - 1);
+        const auto& curr = *it;
+        if (!prev.attitude.valid || !curr.attitude.valid ||
+            prev.launch.phase != curr.launch.phase) {
+            hard_sync::SyncAlignedPose pose = snapshot_to_pose(curr);
+            pose.status = hard_sync::AlignStatus::attitude_not_initialized;
+            return pose;
+        }
+        const double dt = static_cast<double>(curr.time.monotonic_ns - prev.time.monotonic_ns);
+        const double alpha = dt > 0.0 ? std::clamp(static_cast<double>(target_ns - prev.time.monotonic_ns) / dt, 0.0, 1.0) : 0.0;
+        auto pose = snapshot_to_pose(curr);
+        const bool is_launched =
+            (curr.launch.phase == domain::LaunchPhase::launched) &&
+            (curr.launch.transition_time.monotonic_ns >= 0) &&
+            (target_ns >= curr.launch.transition_time.monotonic_ns);
+        pose.mode = is_launched ? hard_sync::AttitudeMode::dynamic_integration
+                                : hard_sync::AttitudeMode::static_calib;
+        pose.speed_mps = prev.speed_mps.value + alpha * (curr.speed_mps.value - prev.speed_mps.value);
+        pose.gyro_unbiased_rad_s = {
+            prev.attitude.corrected_angular_velocity.x + alpha * (curr.attitude.corrected_angular_velocity.x - prev.attitude.corrected_angular_velocity.x),
+            prev.attitude.corrected_angular_velocity.y + alpha * (curr.attitude.corrected_angular_velocity.y - prev.attitude.corrected_angular_velocity.y),
+            prev.attitude.corrected_angular_velocity.z + alpha * (curr.attitude.corrected_angular_velocity.z - prev.attitude.corrected_angular_velocity.z)};
+        if (alpha < 0.5) {
+            pose.r_w_from_b = prev.attitude.navigation_from_dart.matrix();
+        }
+        return pose;
     }
 
     void reset_to_static_calib() noexcept override {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (estimator_) {
             estimator_->reset();
         }
         last_snapshot_.reset();
+        history_.clear();
     }
 
     std::optional<hard_sync::SyncAlignedPose> latest_imu_pose() const noexcept override {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!last_snapshot_) {
             return std::nullopt;
         }
-        hard_sync::SyncAlignedPose pose;
-        pose.r_w_from_b = last_snapshot_->attitude.navigation_from_dart.matrix();
-        pose.gyro_unbiased_rad_s = {
-            last_snapshot_->attitude.corrected_angular_velocity.x,
-            last_snapshot_->attitude.corrected_angular_velocity.y,
-            last_snapshot_->attitude.corrected_angular_velocity.z};
-        pose.speed_mps = last_snapshot_->speed_mps.value;
-        pose.mode = (last_snapshot_->launch.phase == domain::LaunchPhase::launched)
-                        ? hard_sync::AttitudeMode::dynamic_integration
-                        : hard_sync::AttitudeMode::static_calib;
-        pose.launch_transition_time_ns =
-            last_snapshot_->launch.transition_time.monotonic_ns;
-        pose.status = last_snapshot_->attitude.valid
-                          ? hard_sync::AlignStatus::ok
-                          : hard_sync::AlignStatus::attitude_not_initialized;
-        pose.target_imu_seq_ms =
-            static_cast<double>(last_snapshot_->time.monotonic_ns) / 1e6;
-        return pose;
+        return snapshot_to_pose(*last_snapshot_);
     }
 
     hard_sync::Mat3d r_body_from_cam() const noexcept override {
@@ -92,6 +155,7 @@ public:
     }
 
     hard_sync::HardSyncDiagnostics diagnostics() const noexcept override {
+        std::lock_guard<std::mutex> lock(mutex_);
         hard_sync::HardSyncDiagnostics diag;
         diag.attitude_initialized = last_snapshot_ && last_snapshot_->attitude.valid;
         diag.mode = (last_snapshot_ && last_snapshot_->launch.phase == domain::LaunchPhase::launched)
@@ -101,10 +165,33 @@ public:
     }
 
 private:
+    static hard_sync::SyncAlignedPose snapshot_to_pose(const domain::FlightStateSnapshot& snapshot) noexcept {
+        hard_sync::SyncAlignedPose pose;
+        pose.r_w_from_b = snapshot.attitude.navigation_from_dart.matrix();
+        pose.gyro_unbiased_rad_s = {
+            snapshot.attitude.corrected_angular_velocity.x,
+            snapshot.attitude.corrected_angular_velocity.y,
+            snapshot.attitude.corrected_angular_velocity.z};
+        pose.speed_mps = snapshot.speed_mps.value;
+        pose.mode = (snapshot.launch.phase == domain::LaunchPhase::launched)
+                        ? hard_sync::AttitudeMode::dynamic_integration
+                        : hard_sync::AttitudeMode::static_calib;
+        pose.launch_transition_time_ns =
+            snapshot.launch.transition_time.monotonic_ns;
+        pose.status = snapshot.attitude.valid
+                          ? hard_sync::AlignStatus::ok
+                          : hard_sync::AlignStatus::attitude_not_initialized;
+        pose.target_imu_seq_ms =
+            static_cast<double>(snapshot.time.monotonic_ns) / 1e6;
+        return pose;
+    }
+
     std::unique_ptr<ports::IFlightStateEstimator> estimator_;
     hard_sync::HardSyncConfig config_;
     hard_sync::Mat3d r_body_from_cam_{};
+    mutable std::mutex mutex_;
     std::optional<domain::FlightStateSnapshot> last_snapshot_;
+    std::vector<domain::FlightStateSnapshot> history_;
 };
 
 }  // namespace

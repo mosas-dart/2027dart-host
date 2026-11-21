@@ -1,6 +1,7 @@
 #ifndef MOSAS_RUNTIME_FRAME_PIPELINE_HPP
 #define MOSAS_RUNTIME_FRAME_PIPELINE_HPP
 
+#include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/runtime/frame_rate_meter.hpp>
 #include <mosas/runtime/latest_frame_queue.hpp>
 #include <mosas/runtime/runtime_interfaces.hpp>
@@ -130,6 +131,7 @@ class FramePipeline final {
     std::unique_ptr<ports::IGuidanceLaw> guidance_law_;
     RuntimeSupervisorConfig config_;
     ImuPipeline& imu_pipeline_;
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
     CommandSink& command_sink_;
     LaunchGenerationCoordinator& generation_coordinator_;
     OutputDispatcher& output_dispatcher_;

@@ -6,7 +6,6 @@
 #include "runtime_value_helpers.hpp"
 
 #include <mosas/runtime/clock.hpp>
-#include <mosas/runtime/rotation_matrix3.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -91,13 +90,6 @@ void set_inertial_los_overlay(const domain::DirectionNavigationUnit& direction,
     overlay.line_of_sight_q_z.value = std::atan2(direction.z, direction.x);
 }
 
-domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>
-to_domain_rotation(const RotationMatrix3& rotation) {
-    return domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>(
-        {rotation.m00, rotation.m01, rotation.m02, rotation.m10, rotation.m11,
-         rotation.m12, rotation.m20, rotation.m21, rotation.m22});
-}
-
 } // namespace
 
 FramePipeline::FramePipeline(
@@ -115,7 +107,9 @@ FramePipeline::FramePipeline(
       los_estimator_(std::move(los_estimator)),
       los_rate_filter_(std::move(los_rate_filter)),
       guidance_law_(std::move(guidance_law)), config_(std::move(config)),
-      imu_pipeline_(imu_pipeline), command_sink_(command_sink),
+      imu_pipeline_(imu_pipeline),
+      hard_sync_engine_(imu_pipeline_.hard_sync_engine()),
+      command_sink_(command_sink),
       generation_coordinator_(generation_coordinator),
       output_dispatcher_(output_dispatcher), callbacks_(std::move(callbacks)),
       capture_queue_(config_.capture_queue_capacity) {}
@@ -125,7 +119,7 @@ FramePipeline::~FramePipeline() = default;
 bool FramePipeline::valid() const noexcept {
     return camera_source_ != nullptr && vision_detector_ != nullptr &&
            los_estimator_ != nullptr && los_rate_filter_ != nullptr &&
-           guidance_law_ != nullptr;
+           guidance_law_ != nullptr && hard_sync_engine_ != nullptr;
 }
 
 SourceResult FramePipeline::configure_source() {
@@ -555,16 +549,41 @@ void FramePipeline::processing_worker() noexcept {
                 continue;
             }
 
-            // 首次静止确认前没有姿态历史是预期状态，不计为时间匹配失败。
-            const auto latest_state = imu_pipeline_.latest_state();
-            if (!latest_state.has_value() || !latest_state->attitude.valid) {
-                initialized_generation.reset();
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= next_initialization_log) {
-                    log(latest_state.has_value()
-                            ? "等待 IMU 静止初始化，请保持设备静止；视觉/引导输出暂为 N/A"
-                            : "等待 IMU 静止初始化：尚未收到 IMU 状态，请保持设备静止");
-                    next_initialization_log = now + std::chrono::seconds(1);
+            const auto hw_frame_cnt = static_cast<std::uint32_t>(
+                result.frame.acquisition_sequence != 0
+                    ? result.frame.acquisition_sequence
+                    : result.frame.source_frame_id);
+            constexpr std::uint32_t kDefaultExposureUs = 2000;
+            const double host_rx_ms =
+                result.frame.received_timestamp_ns >= 0
+                    ? static_cast<double>(result.frame.received_timestamp_ns) / 1e6
+                    : static_cast<double>(timestamp_ns) / 1e6;
+
+            const hard_sync::CameraTriggerEvent trigger_event{
+                hw_frame_cnt,
+                true,
+                kDefaultExposureUs,
+                host_rx_ms};
+
+            const hard_sync::SyncAlignedPose aligned =
+                hard_sync_engine_->align_camera_frame(trigger_event);
+
+            if (aligned.status == hard_sync::AlignStatus::discarded_pre_trigger_dirty_frame) {
+                reset_rate_segment();
+                result = ProcessedFrame{};
+                continue;
+            }
+
+            if (aligned.status == hard_sync::AlignStatus::attitude_not_initialized) {
+                if (initialized_generation.has_value()) {
+                    log_output_diagnostic("姿态历史无法匹配相机曝光时刻",
+                                          "camera_timestamp_ns=" + std::to_string(timestamp_ns));
+                } else {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= next_initialization_log) {
+                        log("等待 IMU 静止初始化，请保持设备静止；视觉/引导输出暂为 N/A");
+                        next_initialization_log = now + std::chrono::seconds(1);
+                    }
                 }
                 reset_rate_segment();
                 mark_guidance_invalid(
@@ -578,75 +597,31 @@ void FramePipeline::processing_worker() noexcept {
                 result = ProcessedFrame{};
                 continue;
             }
-            if (!initialized_generation.has_value() ||
-                *initialized_generation != latest_state->launch.generation) {
-                log("IMU 静止初始化完成: imu_timestamp_ns=" +
-                    std::to_string(latest_state->time.monotonic_ns));
-                initialized_generation = latest_state->launch.generation;
-            }
 
-            const auto angular_velocity_lookup =
-                imu_pipeline_.angular_velocity_at(timestamp_ns);
-            const TimestampNs bracket_age_ns =
-                angular_velocity_lookup.has_value()
-                    ? std::max(timestamp_ns -
-                                   angular_velocity_lookup->lower_timestamp_ns,
-                               angular_velocity_lookup->upper_timestamp_ns -
-                                   timestamp_ns)
-                    : 0;
-            const bool lookup_is_too_old =
-                angular_velocity_lookup.has_value() &&
-                bracket_age_ns > config_.max_imu_age_ns;
-            if (!angular_velocity_lookup.has_value() || lookup_is_too_old) {
+            if (aligned.status != hard_sync::AlignStatus::ok) {
                 const auto latest = imu_pipeline_.latest_state();
-                std::string reason;
-                if (!angular_velocity_lookup.has_value()) {
-                    if (!latest.has_value()) {
-                        reason = "IMU 角速度历史为空或没有完整插值区间";
-                    } else if (latest->time.monotonic_ns > timestamp_ns) {
-                        reason = "没有覆盖相机曝光时刻的 IMU 角速度前后样本";
-                    } else {
-                        reason = "IMU 角速度历史中没有可匹配插值区间";
-                    }
-                } else if (lookup_is_too_old) {
-                    reason = "IMU 角速度插值区间过宽";
+                if (latest.has_value() && latest->time.monotonic_ns > timestamp_ns) {
+                    log_output_diagnostic("姿态历史无法匹配相机曝光时刻",
+                                          "camera_timestamp_ns=" + std::to_string(timestamp_ns));
                 } else {
-                    reason = "IMU 角速度插值失败";
-                }
-
-                ++imu_match_failure_count;
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= next_imu_match_log) {
-                    std::ostringstream message;
-                    message << "警告: 相机帧无法匹配可用 IMU 状态(累计 "
-                            << imu_match_failure_count
-                            << " 次): 原因=" << reason
-                            << ", camera_timestamp_ns=" << timestamp_ns;
-                    if (angular_velocity_lookup.has_value()) {
-                        message << ", lower_imu_timestamp_ns="
-                                << angular_velocity_lookup->lower_timestamp_ns
-                                << ", upper_imu_timestamp_ns="
-                                << angular_velocity_lookup->upper_timestamp_ns
-                                << ", imu_bracket_age_ms="
-                                << static_cast<double>(bracket_age_ns) / 1e6;
-                    } else if (latest.has_value()) {
-                        message << ", latest_imu_timestamp_ns="
-                                << latest->time.monotonic_ns;
-                    } else {
-                        message << ", latest_imu_timestamp_ns=N/A";
+                    ++imu_match_failure_count;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= next_imu_match_log) {
+                        std::ostringstream message;
+                        message << "警告: 相机帧无法匹配可用 IMU 状态(累计 "
+                                << imu_match_failure_count
+                                << " 次): 状态=" << static_cast<int>(aligned.status)
+                                << ", camera_timestamp_ns=" << timestamp_ns
+                                << ", matched_trig_seq=" << aligned.matched_trig_seq
+                                << ", "
+                                << format_imu_source_diagnostics(
+                                       imu_pipeline_.diagnostics())
+                                << "；视觉/引导 overlay 将保持 N/A";
+                        log(message.str());
+                        next_imu_match_log = now + std::chrono::seconds(1);
                     }
-                    message << ", max_imu_age_ms="
-                            << static_cast<double>(config_.max_imu_age_ns) / 1e6
-                            << ", history_size="
-                            << imu_pipeline_.angular_velocity_history_size()
-                            << ", "
-                            << format_imu_source_diagnostics(
-                                   imu_pipeline_.diagnostics())
-                            << "；视觉/引导 overlay 将保持 N/A";
-                    log(message.str());
-                    next_imu_match_log = now + std::chrono::seconds(1);
+                    imu_match_failure_active = true;
                 }
-                imu_match_failure_active = true;
                 reset_rate_segment();
                 mark_guidance_invalid(
                     domain::GuidanceInvalidReason::stale_input);
@@ -665,83 +640,72 @@ void FramePipeline::processing_worker() noexcept {
                 if (now >= next_imu_match_log) {
                     std::ostringstream message;
                     message << "IMU 角速度插值匹配已恢复: camera_timestamp_ns="
-                            << timestamp_ns << ", lower_imu_timestamp_ns="
-                            << angular_velocity_lookup->lower_timestamp_ns
-                            << ", upper_imu_timestamp_ns="
-                            << angular_velocity_lookup->upper_timestamp_ns
-                            << ", imu_bracket_age_ms="
-                            << static_cast<double>(bracket_age_ns) / 1e6;
+                            << timestamp_ns
+                            << ", matched_trig_seq=" << aligned.matched_trig_seq
+                            << ", trig_imu_seq=" << aligned.trig_imu_seq;
                     log(message.str());
                     next_imu_match_log = now + std::chrono::seconds(1);
                 }
                 imu_match_failure_active = false;
             }
 
-            const auto attitude_lookup =
-                imu_pipeline_.attitude_at(timestamp_ns);
-            if (!attitude_lookup.has_value()) {
-                reset_rate_segment();
-                mark_guidance_invalid(
-                    domain::GuidanceInvalidReason::invalid_attitude);
-                log_output_diagnostic("姿态历史无法匹配相机曝光时刻",
-                                      "camera_timestamp_ns=" +
-                                          std::to_string(timestamp_ns));
-                if (!submit_neutral_command(timestamp_ns)) {
-                    return;
-                }
-                if (!enqueue_processed_frame()) {
-                    return;
-                }
-                result = ProcessedFrame{};
-                continue;
+            const auto current_generation = generation_coordinator_.current();
+            if (!initialized_generation.has_value() ||
+                *initialized_generation != current_generation) {
+                log("IMU 静止初始化完成: imu_timestamp_ns=" +
+                    std::to_string(timestamp_ns));
+                initialized_generation = current_generation;
             }
 
             if (rate_generation.has_value() &&
-                *rate_generation != attitude_lookup->launch_generation) {
+                *rate_generation != current_generation) {
                 reset_rate_segment();
             }
-            rate_generation = attitude_lookup->launch_generation;
+            rate_generation = current_generation;
+
+            const bool is_launched =
+                (aligned.mode == hard_sync::AttitudeMode::dynamic_integration);
+
+            const auto& m = aligned.r_w_from_b;
+            const double horizontal = std::hypot(m[0], m[6]);
+            const double pitch_rad = std::atan2(m[3], horizontal);
+            const double roll_rad =
+                (horizontal < 1e-12) ? std::atan2(m[7], m[8]) : std::atan2(-m[5], m[4]);
 
             result.flight_state.time = frame_time;
-            result.flight_state.imu_sample = {
-                frame_time,
-                {angular_velocity_lookup->sample.acceleration.x,
-                 angular_velocity_lookup->sample.acceleration.y,
-                 angular_velocity_lookup->sample.acceleration.z},
-                {angular_velocity_lookup->sample.angular_velocity.x,
-                 angular_velocity_lookup->sample.angular_velocity.y,
-                 angular_velocity_lookup->sample.angular_velocity.z},
-                angular_velocity_lookup->sample.servo_control_p_normalized,
-                angular_velocity_lookup->sample.servo_control_y_normalized};
+            result.flight_state.imu_sample.time = frame_time;
+            result.flight_state.imu_sample.angular_velocity = {
+                aligned.gyro_unbiased_rad_s.x,
+                aligned.gyro_unbiased_rad_s.y,
+                aligned.gyro_unbiased_rad_s.z};
             result.flight_state.attitude.time = frame_time;
             result.flight_state.attitude.navigation_from_dart =
-                to_domain_rotation(attitude_lookup->body_to_navigation);
-            result.flight_state.attitude.pitch_rad.value =
-                attitude_lookup->pitch_rad;
-            result.flight_state.attitude.roll_rad.value =
-                attitude_lookup->roll_rad;
+                domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>(
+                    aligned.r_w_from_b);
+            result.flight_state.attitude.pitch_rad.value = pitch_rad;
+            result.flight_state.attitude.roll_rad.value = roll_rad;
             result.flight_state.attitude.corrected_angular_velocity =
                 result.flight_state.imu_sample.angular_velocity;
             result.flight_state.attitude.valid = true;
-            result.flight_state.speed_mps.value = attitude_lookup->speed_mps;
+            result.flight_state.speed_mps.value = aligned.speed_mps;
             result.flight_state.launch.phase =
-                attitude_lookup->launched ? domain::LaunchPhase::launched
-                                          : domain::LaunchPhase::pre_launch;
+                is_launched ? domain::LaunchPhase::launched
+                            : domain::LaunchPhase::pre_launch;
             result.flight_state.launch.transition_time =
-                attitude_lookup->launch_timestamp_ns >= 0
+                aligned.launch_transition_time_ns >= 0
                     ? (frame_time.source == domain::TimestampSource::simulation
-                           ? domain::make_simulation_time(attitude_lookup->launch_timestamp_ns)
-                           : detail::make_monotonic_time(attitude_lookup->launch_timestamp_ns))
+                           ? domain::make_simulation_time(
+                                 aligned.launch_transition_time_ns)
+                           : detail::make_monotonic_time(
+                                 aligned.launch_transition_time_ns))
                     : domain::SensorTime{};
-            result.flight_state.launch.generation =
-                attitude_lookup->launch_generation;
+            result.flight_state.launch.generation = current_generation;
             result.flight_state.launch.reason =
-                attitude_lookup->launched
-                    ? domain::LaunchReason::threshold_confirmed
-                    : domain::LaunchReason::not_started;
+                is_launched ? domain::LaunchReason::threshold_confirmed
+                            : domain::LaunchReason::not_started;
             result.overlay.attitude_valid = true;
-            result.overlay.attitude_pitch.value = attitude_lookup->pitch_rad;
-            result.overlay.attitude_roll.value = attitude_lookup->roll_rad;
+            result.overlay.attitude_pitch.value = pitch_rad;
+            result.overlay.attitude_roll.value = roll_rad;
             result.overlay.launch_phase = result.flight_state.launch.phase;
 
             const auto vision_started = std::chrono::steady_clock::now();
@@ -759,8 +723,8 @@ void FramePipeline::processing_worker() noexcept {
                                               : domain::GuidanceInvalidReason::stale_input);
                 reset_rate_segment();
                 // 健康未检出不刷新邮箱；图像/观测异常仍必须覆盖旧控制量。
-                if (!missing && attitude_lookup->launched &&
-                    !submit_neutral_command(timestamp_ns, attitude_lookup->launch_generation)) return;
+                if (!missing && is_launched &&
+                    !submit_neutral_command(timestamp_ns, current_generation)) return;
                 if (!enqueue_processed_frame()) {
                     return;
                 }
@@ -782,9 +746,9 @@ void FramePipeline::processing_worker() noexcept {
                     "camera_timestamp_ns=" + std::to_string(timestamp_ns);
                 log_output_diagnostic("视线向量计算无效", details);
                 reset_rate_segment();
-                if (attitude_lookup->launched &&
+                if (is_launched &&
                     !submit_neutral_command(
-                        timestamp_ns, attitude_lookup->launch_generation)) {
+                        timestamp_ns, current_generation)) {
                     return;
                 }
                 if (!enqueue_processed_frame()) {
@@ -798,7 +762,7 @@ void FramePipeline::processing_worker() noexcept {
                 result.flight_state.attitude.navigation_from_dart.apply(line_of_sight.direction),
                 result.overlay);
 
-            if (!attitude_lookup->launched) {
+            if (!is_launched) {
                 // 触发前图像仍可识别目标，但不建立飞行滤波状态或计算制导。
                 mark_guidance_invalid(
                     domain::GuidanceInvalidReason::launch_not_confirmed);
@@ -814,7 +778,7 @@ void FramePipeline::processing_worker() noexcept {
                 // 只重建角度基准；距离使用实际曝光时间，跨越丢帧继续积分，不使用占位 dt。
                 const auto initial_rate = los_rate_filter_->update(
                     {line_of_sight, result.flight_state.attitude, 1.0,
-                     attitude_lookup->launch_generation, result.flight_state.speed_mps});
+                     current_generation, result.flight_state.speed_mps});
                 mark_guidance_invalid(
                     domain::GuidanceInvalidReason::invalid_rate);
                 if (!initial_rate.valid) {
@@ -827,7 +791,7 @@ void FramePipeline::processing_worker() noexcept {
                 previous_frame_timestamp_ns = timestamp_ns;
                 has_frame_timestamp = true;
                 if (!submit_neutral_command(
-                        timestamp_ns, attitude_lookup->launch_generation)) {
+                        timestamp_ns, current_generation)) {
                     return;
                 }
                 if (!enqueue_processed_frame()) {
@@ -853,7 +817,7 @@ void FramePipeline::processing_worker() noexcept {
                 log_output_diagnostic("视线角速度时间步长无效", details.str());
                 reset_rate_segment();
                 if (!submit_neutral_command(
-                        timestamp_ns, attitude_lookup->launch_generation)) {
+                        timestamp_ns, current_generation)) {
                     return;
                 }
                 if (!enqueue_processed_frame()) {
@@ -866,7 +830,7 @@ void FramePipeline::processing_worker() noexcept {
 
             const auto rate = los_rate_filter_->update(
                 {line_of_sight, result.flight_state.attitude, dt_seconds,
-                 attitude_lookup->launch_generation, result.flight_state.speed_mps});
+                 current_generation, result.flight_state.speed_mps});
             if (!rate.valid) {
                 mark_guidance_invalid(
                     domain::GuidanceInvalidReason::invalid_rate);
@@ -875,7 +839,7 @@ void FramePipeline::processing_worker() noexcept {
                         << ", dt_seconds=" << dt_seconds;
                 log_output_diagnostic("视线角速度暂不可用", details.str());
                 if (!submit_neutral_command(
-                        timestamp_ns, attitude_lookup->launch_generation)) {
+                        timestamp_ns, current_generation)) {
                     return;
                 }
                 if (!enqueue_processed_frame()) {
@@ -899,12 +863,11 @@ void FramePipeline::processing_worker() noexcept {
             guidance_input.speed_mps = result.flight_state.speed_mps;
             const auto guidance_started = std::chrono::steady_clock::now();
             result.guidance = guidance_law_->calculate(guidance_input);
-            result.guidance.command.generation =
-                attitude_lookup->launch_generation;
+            result.guidance.command.generation = current_generation;
             result.guidance.command.source_frame_id =
                 result.frame.source_frame_id;
             result.guidance.command.source_time = frame_time;
-            result.guidance.command.launched = attitude_lookup->launched;
+            result.guidance.command.launched = is_launched;
             result.guidance.command.target_found =
                 result.vision_detection.observation.valid;
             if (result.guidance.valid) {
@@ -923,17 +886,12 @@ void FramePipeline::processing_worker() noexcept {
             if (!result.guidance.valid) {
                 std::ostringstream details;
                 details << "camera_timestamp_ns=" << timestamp_ns
-                        << ", imu_lower_timestamp_ns="
-                        << angular_velocity_lookup->lower_timestamp_ns
-                        << ", imu_upper_timestamp_ns="
-                        << angular_velocity_lookup->upper_timestamp_ns
-                        << ", imu_bracket_age_ms="
-                        << static_cast<double>(bracket_age_ns) / 1e6;
+                        << ", matched_trig_seq=" << aligned.matched_trig_seq
+                        << ", trig_imu_seq=" << aligned.trig_imu_seq;
                 log_output_diagnostic("制导算法输出无效", details.str());
             }
             if (!result.guidance.valid &&
-                !submit_neutral_command(timestamp_ns,
-                                        attitude_lookup->launch_generation)) {
+                !submit_neutral_command(timestamp_ns, current_generation)) {
                 return;
             }
             if (result.guidance.valid &&
@@ -944,8 +902,7 @@ void FramePipeline::processing_worker() noexcept {
                 generation_coordinator_.with_generation(
                     [&](std::uint64_t active_generation) {
                         generation_is_current =
-                            active_generation ==
-                            attitude_lookup->launch_generation;
+                            active_generation == current_generation;
                         if (generation_is_current &&
                             !callbacks_.stop_requested()) {
                             result.pending_command_emission = command_sink_.track_emission(result.guidance.command);
