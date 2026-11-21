@@ -36,6 +36,12 @@ configure_mosas_target(mosas_contract_core)
 
 find_package(Threads REQUIRED)
 
+add_library(mosas_hard_sync STATIC
+    src/hard_sync/hard_sync_engine.cpp
+)
+configure_mosas_target(mosas_hard_sync)
+target_link_libraries(mosas_hard_sync PUBLIC Threads::Threads)
+
 if(MOSAS_BUILD_APPLICATION OR MOSAS_BUILD_OPENCV_ADAPTERS)
     set(MOSAS_OPENCV_COMPONENTS core imgproc videoio)
     if(MOSAS_BUILD_APPLICATION)
@@ -378,6 +384,11 @@ if(BUILD_TESTING)
     configure_mosas_target(serial_protocol_test)
     target_link_libraries(serial_protocol_test PRIVATE mosas_contract_core)
     add_test(NAME serial_protocol_test COMMAND serial_protocol_test)
+
+    add_executable(test_hard_sync tests/test_hard_sync.cpp)
+    configure_mosas_target(test_hard_sync)
+    target_link_libraries(test_hard_sync PRIVATE mosas_hard_sync)
+    add_test(NAME test_hard_sync COMMAND test_hard_sync)
 
     add_executable(imu_time_model_test
         tests/imu_time_model_test.cpp
