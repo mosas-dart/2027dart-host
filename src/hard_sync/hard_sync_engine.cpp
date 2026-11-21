@@ -593,6 +593,9 @@ public:
         pose.target_imu_seq_ms = sample.imu_seq;
         pose.camera_dropped_frames = diag_.camera_dropped_frames;
         store_attitude(pose, sample.q, sample.gyro, sample.speed_mps, sample.mode);
+        if (!diag_.attitude_initialized) {
+            pose.status = AlignStatus::attitude_not_initialized;
+        }
         return pose;
     }
 

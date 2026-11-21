@@ -1,4 +1,5 @@
 #include <mosas/domain/time.hpp>
+#include <mosas/hard_sync/hard_sync_engine.hpp>
 #include <mosas/runtime/runtime_types.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 #include <mosas/runtime/imu_angular_velocity.hpp>
@@ -115,7 +116,7 @@ int main() {
     runtime::ImuPipelineCallbacks callbacks;
     callbacks.stop_requested=[&]{return stopped.load();};
     callbacks.try_record_sample=[&](const domain::ImuKinematicSample& s){std::lock_guard<std::mutex> lock(mutex); recorded_time=s.time;recorded=true;cv.notify_all();return true;};
-    runtime::ImuPipeline pipeline(std::move(source),std::make_unique<test::FakeFlightStateEstimator>(),8,generation,callbacks);
+    runtime::ImuPipeline pipeline(std::move(source),hard_sync::create_hard_sync_engine({}),8,generation,callbacks);
     CHECK(pipeline.start_source().status==runtime::SourceStatus::ok); pipeline.reset(); pipeline.start_worker(); control->release();
     {std::unique_lock<std::mutex> lock(mutex);CHECK(cv.wait_for(lock,1s,[&]{return recorded;}));}
     auto state=pipeline.latest_state();CHECK(state.has_value());

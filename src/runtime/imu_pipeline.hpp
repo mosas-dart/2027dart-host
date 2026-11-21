@@ -1,7 +1,7 @@
 #ifndef MOSAS_RUNTIME_IMU_PIPELINE_HPP
 #define MOSAS_RUNTIME_IMU_PIPELINE_HPP
 
-#include <mosas/ports/flight_state_estimator.hpp>
+#include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/runtime/attitude_history.hpp>
 #include <mosas/runtime/imu_angular_velocity_history.hpp>
 #include <mosas/runtime/runtime_interfaces.hpp>
@@ -30,15 +30,15 @@ struct ImuPipelineCallbacks {
 class ImuPipeline final {
 public:
     /**
-     * @brief 创建 IMU 接收、状态估计和历史缓存流水线。
+     * @brief 创建 IMU 接收、硬同步与位姿积分流水线。
      * @param source IMU 数据源；本对象接管其所有权。
-     * @param estimator 单次消费样本后同时生成姿态与起飞状态快照的估计器。
+     * @param hard_sync_engine 硬件触发与位姿/速度积分引擎。
      * @param history_capacity 姿态和角速度历史容量。
-     * @param generation_coordinator 运行代际协调器；切代时触发估计器 reset。
+     * @param generation_coordinator 运行代际协调器；切代时触发引擎 reset。
      * @param callbacks 停止检测、IMU 记录提交及故障报告回调。
      */
     ImuPipeline(std::unique_ptr<ImuSource> source,
-                std::unique_ptr<ports::IFlightStateEstimator> estimator,
+                std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine,
                 std::size_t history_capacity,
                 LaunchGenerationCoordinator& generation_coordinator,
                 ImuPipelineCallbacks callbacks);
@@ -47,11 +47,11 @@ public:
     ImuPipeline(const ImuPipeline&) = delete;
     ImuPipeline& operator=(const ImuPipeline&) = delete;
 
-    /** @brief 检查数据源和状态估计器是否可用。 @return 可运行时为 true。 */
+    /** @brief 检查数据源和硬同步引擎是否可用。 @return 可运行时为 true。 */
     bool valid() const noexcept;
     /** @brief 启动底层 IMU 数据源。 @return 数据源启动状态。 */
     SourceResult start_source();
-    /** @brief 清空历史并重置估计器，为新的运行代际作准备。 */
+    /** @brief 清空历史并重置硬同步引擎，为新的运行代际作准备。 */
     void reset() noexcept;
     /** @brief 启动唯一的 IMU 样本消费/状态估计线程。 */
     void start_worker();
@@ -88,6 +88,10 @@ public:
     ImuSourceDiagnostics diagnostics() const noexcept;
     /** @return 共享采集就绪状态及锁存的起飞状态；仿真始终就绪。 */
     domain::AcquisitionSync::State acquisition_state() const noexcept;
+    /** @return 关联的硬件触发与同步引擎。 */
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine() const noexcept {
+        return hard_sync_engine_;
+    }
 
 private:
     /**
@@ -98,7 +102,7 @@ private:
     void report_fault(std::string message) noexcept;
 
     std::unique_ptr<ImuSource> source_;
-    std::unique_ptr<ports::IFlightStateEstimator> estimator_;
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
     LaunchGenerationCoordinator& generation_coordinator_;
     ImuPipelineCallbacks callbacks_;
     ImuAngularVelocityHistory angular_velocity_history_;
@@ -106,6 +110,7 @@ private:
     mutable std::mutex state_mutex_;
     std::optional<ImuStateSnapshot> latest_state_;
     std::atomic<std::uint64_t> acquisition_epoch_{0};
+    std::uint32_t fallback_imu_seq_{0};
     std::thread worker_;
 };
 

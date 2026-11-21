@@ -85,6 +85,7 @@ configure_mosas_target(mosas_runtime)
 target_link_libraries(mosas_runtime
     PUBLIC
         mosas_contract_core
+        mosas_hard_sync
         Threads::Threads
 )
 
@@ -271,6 +272,7 @@ set(MOSAS_INSTALL_TARGETS
     serial_package
     mosas_vision
     mosas_guidance
+    mosas_hard_sync
     mosas_runtime
     mosas_output
     mosas_app_core

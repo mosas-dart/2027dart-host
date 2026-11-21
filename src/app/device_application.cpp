@@ -16,6 +16,7 @@
 namespace mosas::app {
 namespace {
 
+constexpr double kNanosecondsPerMillisecond = 1e6;
 volatile std::sig_atomic_t g_stop_requested = 0;
 
 void handle_signal(int) {
@@ -35,18 +36,18 @@ void print_timing_stage(const char* name, const runtime::RuntimeTimingStage& sta
     std::cout << output.str() << '\n';
 }
 
-void print_timing_stage_ns(const char* name, const runtime::TimingDistributionSummary& stage) {
-    constexpr double kNanosecondsPerMillisecond = 1e6;
-    std::ostringstream output;
-    output << std::fixed << std::setprecision(3)
-           << "[TIMING] " << name << " n=" << stage.samples
-           << " min_ms=" << stage.minimum_ns / kNanosecondsPerMillisecond
-           << " avg_ms=" << stage.average_ns / kNanosecondsPerMillisecond
-           << " p50_ms=" << stage.p50_ns / kNanosecondsPerMillisecond
-           << " p95_ms=" << stage.p95_ns / kNanosecondsPerMillisecond
-           << " p99_ms=" << stage.p99_ns / kNanosecondsPerMillisecond
-           << " max_ms=" << stage.maximum_ns / kNanosecondsPerMillisecond;
-    std::cout << output.str() << '\n';
+void print_timing_stage_ns(const char* name,
+                           const runtime::TimingDistributionSummary& stage) {
+    const runtime::RuntimeTimingStage stage_ms{
+        stage.samples,
+        stage.minimum_ns / kNanosecondsPerMillisecond,
+        stage.average_ns / kNanosecondsPerMillisecond,
+        stage.p50_ns / kNanosecondsPerMillisecond,
+        stage.p95_ns / kNanosecondsPerMillisecond,
+        stage.p99_ns / kNanosecondsPerMillisecond,
+        stage.maximum_ns / kNanosecondsPerMillisecond,
+    };
+    print_timing_stage(name, stage_ms);
 }
 
 /** @brief 输出原运行时的耗时指标。 @param timing 停止生产者后取得的统计快照。 */
@@ -107,11 +108,13 @@ void print_serial_imu_interval_statistics(const SerialImuIntervalStatistics& sta
         std::cout << output.str() << '\n';
         return;
     }
+    const double average_interval_ns =
+        static_cast<double>(statistics.total_interval_ns) /
+        static_cast<double>(statistics.interval_count);
     output << std::fixed << std::setprecision(3)
-           << " avg_ms=" << static_cast<double>(statistics.total_interval_ns) /
-                               static_cast<double>(statistics.interval_count) / 1e6
-           << " min_ms=" << static_cast<double>(statistics.minimum_interval_ns) / 1e6
-           << " max_ms=" << static_cast<double>(statistics.maximum_interval_ns) / 1e6;
+           << " avg_ms=" << average_interval_ns / kNanosecondsPerMillisecond
+           << " min_ms=" << statistics.minimum_interval_ns / kNanosecondsPerMillisecond
+           << " max_ms=" << statistics.maximum_interval_ns / kNanosecondsPerMillisecond;
     std::cout << output.str() << '\n';
 }
 
@@ -167,28 +170,43 @@ DeviceApplicationComponents::~DeviceApplicationComponents() noexcept {
 }
 
 void DeviceApplicationComponents::report_acquisition_time() noexcept {
-    if (acquisition_time_reported) return;
+    if (acquisition_time_reported) {
+        return;
+    }
     acquisition_time_reported = true;
+
     try {
         std::ostringstream report;
-        // 转移所有权的构造函数失败时，数据源可能已经被销毁。
+        // 构造 RuntimeSupervisor 失败时，源可能已销毁，不能仅凭观察指针判断。
         if (camera_source_status && (runtime || camera_source)) {
-            write_acquisition_time_report(report, "camera", camera_source_status->time_diagnostics());
-            const auto camera = camera_source_status->camera_timing();
-            report << "[ACQUISITION_TIME] camera_queue_dropped=" << camera.callback_queue_dropped
-                   << " camera_timestamp_dropped=" << camera.timestamp_dropped << '\n';
-        } else report << "[ACQUISITION_TIME] source=camera unavailable=not_initialized_or_construction_failed\n";
+            write_acquisition_time_report(
+                report, "camera", camera_source_status->time_diagnostics());
+            const auto camera_timing = camera_source_status->camera_timing();
+            report << "[ACQUISITION_TIME] camera_queue_dropped="
+                   << camera_timing.callback_queue_dropped
+                   << " camera_timestamp_dropped=" << camera_timing.timestamp_dropped << '\n';
+        } else {
+            report << "[ACQUISITION_TIME] source=camera "
+                      "unavailable=not_initialized_or_construction_failed\n";
+        }
+
         if (serial_imu_source && (runtime || imu_source)) {
-            const auto imu = serial_imu_source->diagnostics();
-            write_acquisition_time_report(report, "imu", imu.timing);
-            report << "[ACQUISITION_TIME] imu_crc_errors=" << imu.crc_error_count
-                   << " parse_errors=" << imu.parse_error_count << " raw_chunk_gaps=" << imu.sequence_gap_count
-                   << " raw_queue_dropped=" << imu.dropped_chunk_count
-                   << " sample_queue_dropped=" << imu.dropped_sample_count << '\n';
-        } else report << "[ACQUISITION_TIME] source=imu unavailable=not_serial_or_not_initialized\n";
+            const auto imu_diagnostics = serial_imu_source->diagnostics();
+            write_acquisition_time_report(report, "imu", imu_diagnostics.timing);
+            report << "[ACQUISITION_TIME] imu_crc_errors=" << imu_diagnostics.crc_error_count
+                   << " parse_errors=" << imu_diagnostics.parse_error_count
+                   << " raw_chunk_gaps=" << imu_diagnostics.sequence_gap_count
+                   << " raw_queue_dropped=" << imu_diagnostics.dropped_chunk_count
+                   << " sample_queue_dropped=" << imu_diagnostics.dropped_sample_count << '\n';
+        } else {
+            report << "[ACQUISITION_TIME] source=imu unavailable=not_serial_or_not_initialized\n";
+        }
+
         const auto text = report.str();
         std::cerr << text << std::flush;
-        if (!std::cerr) std::fwrite(text.data(), 1, text.size(), stderr);
+        if (!std::cerr) {
+            std::fwrite(text.data(), 1, text.size(), stderr);
+        }
     } catch (...) {
         std::fputs("[ACQUISITION_TIME] report_failed; timing quality unknown\n", stderr);
     }
@@ -237,9 +255,11 @@ int start_device_runtime(const AppConfig& config, DeviceApplicationComponents& c
                          std::unique_ptr<runtime::CommandSink> command_sink) {
     auto algorithms = make_default_guidance_algorithms(config.algorithms);
     auto outputs = make_runtime_output_ports(config, std::cerr);
+    auto guidance_config = config.guidance;
+    guidance_config.hard_sync = config.hard_sync;
     components.runtime = std::make_unique<runtime::RuntimeSupervisor>(
         std::move(components.imu_source), std::move(components.camera_source),
-        std::move(command_sink), config.guidance, std::move(algorithms), std::move(outputs));
+        std::move(command_sink), guidance_config, std::move(algorithms), std::move(outputs));
     if (!components.runtime->start()) {
         std::cerr << "启动制导程序失败: " << components.runtime->last_error() << '\n';
         return 1;

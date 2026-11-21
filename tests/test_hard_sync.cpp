@@ -26,9 +26,7 @@ bool near(double a, double b, double tolerance = 1e-9) {
 
 void imu(IHardSyncEngine& engine, std::uint32_t seq, std::uint16_t trig, double rx,
          Vec3d gyro = {}, Vec3d acc = {0.0, gravity, 0.0}) {
-    const ImuSyncPacket packet{seq, trig,
-        {static_cast<float>(gyro.x), static_cast<float>(gyro.y), static_cast<float>(gyro.z)},
-        {static_cast<float>(acc.x), static_cast<float>(acc.y), static_cast<float>(acc.z)}, rx};
+    const ImuSyncPacket packet{seq, trig, {gyro.x, gyro.y, gyro.z}, {acc.x, acc.y, acc.z}, rx};
     engine.on_imu_packet(packet);
 }
 

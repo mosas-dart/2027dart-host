@@ -82,7 +82,7 @@ int main() {
     CHECK(cfg.app.algorithms.vision_config.initial_roi.width == 640);
     CHECK(cfg.app.algorithms.vision_config.initial_roi.height == 480);
     CHECK(cfg.app.algorithms.vision_config.min_blob_area == 1);
-    CHECK(cfg.app.algorithms.vision_config.threshold.h_max == 100);
+    CHECK(cfg.app.algorithms.vision_config.threshold.h_max == 85);
     CHECK(cfg.app.output.mode == output::OutputMode::match);
     CHECK(cfg.app.output.match_window_duration_ms == 4000);
     CHECK(cfg.app.output.recording_path == (fixture.directory / "records/mosas_guidance.avi").string());

@@ -1,6 +1,7 @@
 #include "imu_pipeline.hpp"
 #include "launch_generation_coordinator.hpp"
 #include "test_support.hpp"
+#include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -40,17 +41,34 @@ private:
     std::deque<runtime::ImuAngularVelocitySample> queue;
     bool stopped = false;
 };
-class Estimator final : public ports::IFlightStateEstimator {
+class Estimator final : public hard_sync::IHardSyncEngine {
 public:
     std::atomic<unsigned> resets{0}, updates{0};
     std::atomic<bool> launch{false};
-    domain::FlightStateSnapshot update(const domain::ImuKinematicSample&) override {
+
+    void on_imu_packet(const hard_sync::ImuSyncPacket&) noexcept override {
         ++updates;
-        domain::FlightStateSnapshot result;
-        result.launch.phase = launch ? domain::LaunchPhase::launched : domain::LaunchPhase::unknown;
-        return result;
     }
-    void reset() noexcept override { ++resets; }
+    hard_sync::SyncAlignedPose align_camera_frame(const hard_sync::CameraTriggerEvent&) noexcept override {
+        return {};
+    }
+    void reset_to_static_calib() noexcept override {
+        ++resets;
+    }
+    std::optional<hard_sync::SyncAlignedPose> latest_imu_pose() const noexcept override {
+        if (updates == 0) return std::nullopt;
+        hard_sync::SyncAlignedPose pose;
+        pose.status = hard_sync::AlignStatus::ok;
+        pose.mode = launch ? hard_sync::AttitudeMode::dynamic_integration
+                           : hard_sync::AttitudeMode::static_calib;
+        return pose;
+    }
+    hard_sync::Mat3d r_body_from_cam() const noexcept override {
+        return {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    }
+    hard_sync::HardSyncDiagnostics diagnostics() const noexcept override {
+        return {};
+    }
 };
 class Sink final : public runtime::CommandSink {
 public:
@@ -68,7 +86,7 @@ int main() {
     using namespace mosas;
     auto sync = std::make_shared<domain::AcquisitionSync>(3);
     auto source = std::make_unique<Source>(); auto* input = source.get();
-    auto estimator = std::make_unique<Estimator>(); auto* state = estimator.get();
+    auto estimator = std::make_shared<Estimator>(); auto* state = estimator.get();
     runtime::LaunchGenerationCoordinator generation;
     Sink sink; generation.reset(sink);
     std::atomic<bool> stop{false}, fault{false};
@@ -79,7 +97,7 @@ int main() {
     callbacks.try_record_sample = [&](const domain::ImuKinematicSample&) { ++records; return true; };
     callbacks.acquisition_sync = sync;
     callbacks.acquisition_reset = [&] { generation.advance(sink); };
-    runtime::ImuPipeline pipeline(std::move(source), std::move(estimator), 8, generation, callbacks);
+    runtime::ImuPipeline pipeline(std::move(source), estimator, 8, generation, callbacks);
     CHECK(pipeline.start_source().status == runtime::SourceStatus::ok);
     pipeline.reset(); pipeline.start_worker();
     CHECK(wait([&] { return input->waits >= 1; }));

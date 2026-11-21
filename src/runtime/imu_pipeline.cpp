@@ -37,12 +37,12 @@ RotationMatrix3 to_runtime_rotation(
 
 ImuPipeline::ImuPipeline(
     std::unique_ptr<ImuSource> source,
-    std::unique_ptr<ports::IFlightStateEstimator> estimator,
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine,
     std::size_t history_capacity,
     LaunchGenerationCoordinator& generation_coordinator,
     ImuPipelineCallbacks callbacks)
     : source_(std::move(source)),
-      estimator_(std::move(estimator)),
+      hard_sync_engine_(std::move(hard_sync_engine)),
       generation_coordinator_(generation_coordinator),
       callbacks_(std::move(callbacks)),
       angular_velocity_history_(history_capacity),
@@ -51,7 +51,7 @@ ImuPipeline::ImuPipeline(
 ImuPipeline::~ImuPipeline() = default;
 
 bool ImuPipeline::valid() const noexcept {
-    return source_ != nullptr && estimator_ != nullptr;
+    return source_ != nullptr && hard_sync_engine_ != nullptr;
 }
 
 SourceResult ImuPipeline::start_source() {
@@ -65,8 +65,9 @@ void ImuPipeline::reset() noexcept {
     const auto epoch = acquisition_state().epoch;
     angular_velocity_history_.reset();
     attitude_history_.reset();
-    if (estimator_ != nullptr) {
-        estimator_->reset();
+    fallback_imu_seq_ = 0;
+    if (hard_sync_engine_ != nullptr) {
+        hard_sync_engine_->reset_to_static_calib();
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
     latest_state_.reset();
@@ -199,21 +200,94 @@ void ImuPipeline::worker_loop() noexcept {
             domain_sample.outer_loop_p_rad_s = sample.outer_loop_p_rad_s;
             domain_sample.imu_index = sample.imu_index;
             domain_sample.trigger_flag = sample.trigger_flag;
+
+            hard_sync::ImuSyncPacket packet{};
+            packet.imu_seq = sample.imu_index.value_or(fallback_imu_seq_++);
+            packet.last_trig_seq = static_cast<std::uint16_t>(sample.trigger_flag);
+            packet.gyro_rad_s[0] = sample.angular_velocity.x;
+            packet.gyro_rad_s[1] = sample.angular_velocity.y;
+            packet.gyro_rad_s[2] = sample.angular_velocity.z;
+            packet.acc_mps2[0] = sample.acceleration.x;
+            packet.acc_mps2[1] = sample.acceleration.y;
+            packet.acc_mps2[2] = sample.acceleration.z;
+            packet.host_rx_ms = static_cast<double>(sample.timestamp_ns) / 1e6;
+            packet.raw_sample = &domain_sample;
+
             domain::FlightStateSnapshot snapshot{};
             const char* history_error = nullptr;
             generation_coordinator_.with_generation(
                 [&](std::uint64_t active_generation) {
                     if (active_generation != estimator_generation) {
-                        estimator_->reset();
+                        hard_sync_engine_->reset_to_static_calib();
                         estimator_generation = active_generation;
                     }
-                    snapshot = estimator_->update(domain_sample);
-                    if (snapshot.launch.phase == domain::LaunchPhase::launched && callbacks_.acquisition_sync &&
-                        !callbacks_.acquisition_sync->latch_launch(sync.epoch)) return;
+                    hard_sync_engine_->on_imu_packet(packet);
+                    const auto latest_pose = hard_sync_engine_->latest_imu_pose();
+
                     snapshot.time = domain_sample.time;
                     snapshot.imu_sample = domain_sample;
-                    snapshot.attitude.time = domain_sample.time;
-                    snapshot.launch.generation = estimator_generation;
+                    if (latest_pose.has_value()) {
+                        snapshot.attitude.time = domain_sample.time;
+                        snapshot.attitude.navigation_from_dart =
+                            domain::Rotation3<domain::NavigationFrameTag,
+                                              domain::DartFrameTag>(
+                                latest_pose->r_w_from_b);
+                        const auto& m = latest_pose->r_w_from_b;
+                        const double horizontal = std::hypot(m[0], m[6]);
+                        snapshot.attitude.pitch_rad = {
+                            std::atan2(m[3], horizontal)};
+                        if (horizontal < 1e-12) {
+                            snapshot.attitude.roll_rad = {
+                                std::atan2(m[7], m[8])};
+                        } else {
+                            snapshot.attitude.roll_rad = {
+                                std::atan2(-m[5], m[4])};
+                        }
+                        snapshot.attitude.corrected_angular_velocity = {
+                            latest_pose->gyro_unbiased_rad_s.x,
+                            latest_pose->gyro_unbiased_rad_s.y,
+                            latest_pose->gyro_unbiased_rad_s.z};
+                        snapshot.attitude.valid =
+                            (latest_pose->status ==
+                                 hard_sync::AlignStatus::ok ||
+                             latest_pose->status ==
+                                 hard_sync::AlignStatus::
+                                     discarded_pre_trigger_dirty_frame);
+
+                        const bool is_launched =
+                            (latest_pose->mode ==
+                             hard_sync::AttitudeMode::dynamic_integration);
+                        snapshot.launch.phase =
+                            is_launched ? domain::LaunchPhase::launched
+                                        : domain::LaunchPhase::pre_launch;
+                        snapshot.launch.generation = estimator_generation;
+                        snapshot.launch.reason =
+                            is_launched ? domain::LaunchReason::
+                                              threshold_confirmed
+                                        : domain::LaunchReason::not_started;
+                        if (is_launched) {
+                            snapshot.launch.transition_time.monotonic_ns =
+                                latest_pose->launch_transition_time_ns >= 0
+                                    ? latest_pose->launch_transition_time_ns
+                                    : domain_sample.time.monotonic_ns;
+                            snapshot.launch.transition_time.source =
+                                domain_sample.time.source;
+                        } else {
+                            snapshot.launch.transition_time = {};
+                            snapshot.launch.transition_time.source =
+                                domain_sample.time.source;
+                        }
+                        snapshot.speed_mps = {latest_pose->speed_mps};
+                    } else {
+                        snapshot.attitude.valid = false;
+                        snapshot.launch.generation = estimator_generation;
+                    }
+
+                    if (snapshot.launch.phase == domain::LaunchPhase::launched &&
+                        callbacks_.acquisition_sync &&
+                        !callbacks_.acquisition_sync->latch_launch(sync.epoch))
+                        return;
+
                     snapshot.imu_sample.angular_velocity =
                         snapshot.attitude.corrected_angular_velocity;
 

@@ -1,3 +1,4 @@
+#include <mosas/hard_sync/hard_sync_math.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 
 #include <mosas/runtime/clock.hpp>
@@ -20,6 +21,93 @@
 #include <utility>
 
 namespace mosas::runtime {
+namespace {
+
+class FlightStateEstimatorHardSyncAdapter final : public hard_sync::IHardSyncEngine {
+public:
+    explicit FlightStateEstimatorHardSyncAdapter(
+        std::unique_ptr<ports::IFlightStateEstimator> estimator,
+        const hard_sync::HardSyncConfig& config)
+        : estimator_(std::move(estimator)), config_(config) {
+        r_body_from_cam_ = hard_sync::math::to_matrix(
+            hard_sync::math::from_euler(config_.cam_to_body_roll_rad,
+                                        config_.cam_to_body_pitch_rad,
+                                        config_.cam_to_body_yaw_rad));
+    }
+
+    void on_imu_packet(const hard_sync::ImuSyncPacket& packet) noexcept override {
+        if (!estimator_) return;
+        if (packet.raw_sample != nullptr) {
+            last_snapshot_ = estimator_->update(*packet.raw_sample);
+            return;
+        }
+        domain::ImuKinematicSample sample{};
+        sample.time.monotonic_ns = static_cast<TimestampNs>(packet.host_rx_ms * 1e6);
+        sample.acceleration = {packet.acc_mps2[0], packet.acc_mps2[1], packet.acc_mps2[2]};
+        sample.angular_velocity = {packet.gyro_rad_s[0], packet.gyro_rad_s[1], packet.gyro_rad_s[2]};
+        sample.imu_index = packet.imu_seq;
+        sample.trigger_flag = packet.last_trig_seq;
+        last_snapshot_ = estimator_->update(sample);
+    }
+
+    hard_sync::SyncAlignedPose align_camera_frame(
+        const hard_sync::CameraTriggerEvent&) noexcept override {
+        const auto pose = latest_imu_pose();
+        return pose.value_or(hard_sync::SyncAlignedPose{});
+    }
+
+    void reset_to_static_calib() noexcept override {
+        if (estimator_) {
+            estimator_->reset();
+        }
+        last_snapshot_.reset();
+    }
+
+    std::optional<hard_sync::SyncAlignedPose> latest_imu_pose() const noexcept override {
+        if (!last_snapshot_) {
+            return std::nullopt;
+        }
+        hard_sync::SyncAlignedPose pose;
+        pose.r_w_from_b = last_snapshot_->attitude.navigation_from_dart.matrix();
+        pose.gyro_unbiased_rad_s = {
+            last_snapshot_->attitude.corrected_angular_velocity.x,
+            last_snapshot_->attitude.corrected_angular_velocity.y,
+            last_snapshot_->attitude.corrected_angular_velocity.z};
+        pose.speed_mps = last_snapshot_->speed_mps.value;
+        pose.mode = (last_snapshot_->launch.phase == domain::LaunchPhase::launched)
+                        ? hard_sync::AttitudeMode::dynamic_integration
+                        : hard_sync::AttitudeMode::static_calib;
+        pose.launch_transition_time_ns =
+            last_snapshot_->launch.transition_time.monotonic_ns;
+        pose.status = last_snapshot_->attitude.valid
+                          ? hard_sync::AlignStatus::ok
+                          : hard_sync::AlignStatus::attitude_not_initialized;
+        pose.target_imu_seq_ms =
+            static_cast<double>(last_snapshot_->time.monotonic_ns) / 1e6;
+        return pose;
+    }
+
+    hard_sync::Mat3d r_body_from_cam() const noexcept override {
+        return r_body_from_cam_;
+    }
+
+    hard_sync::HardSyncDiagnostics diagnostics() const noexcept override {
+        hard_sync::HardSyncDiagnostics diag;
+        diag.attitude_initialized = last_snapshot_ && last_snapshot_->attitude.valid;
+        diag.mode = (last_snapshot_ && last_snapshot_->launch.phase == domain::LaunchPhase::launched)
+                        ? hard_sync::AttitudeMode::dynamic_integration
+                        : hard_sync::AttitudeMode::static_calib;
+        return diag;
+    }
+
+private:
+    std::unique_ptr<ports::IFlightStateEstimator> estimator_;
+    hard_sync::HardSyncConfig config_;
+    hard_sync::Mat3d r_body_from_cam_{};
+    std::optional<domain::FlightStateSnapshot> last_snapshot_;
+};
+
+}  // namespace
 
 struct RuntimeSupervisor::Impl {
     enum class LifecycleState {
@@ -48,6 +136,9 @@ struct RuntimeSupervisor::Impl {
     RuntimeStatistics statistics() const;
     RuntimeTiming timing() const;
     RuntimeOutputDiagnostics output_diagnostics() const;
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine() const noexcept {
+        return hard_sync_engine_;
+    }
 
 private:
     bool validate_dependencies() const;
@@ -77,6 +168,7 @@ private:
     std::unique_ptr<LaunchGenerationCoordinator> generation_coordinator_;
     std::shared_ptr<domain::AcquisitionSync> acquisition_sync_;
     std::unique_ptr<OutputDispatcher> output_dispatcher_;
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
     std::unique_ptr<ImuPipeline> imu_pipeline_;
     std::unique_ptr<FramePipeline> frame_pipeline_;
     RuntimeSupervisorConfig config_;
@@ -175,8 +267,17 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     imu_callbacks.report_fault = [this](std::string message) {
         set_fault(message);
     };
+    if (dependencies.hard_sync_engine != nullptr) {
+        hard_sync_engine_ = std::move(dependencies.hard_sync_engine);
+    } else if (dependencies.flight_state_estimator != nullptr) {
+        hard_sync_engine_ = std::make_shared<FlightStateEstimatorHardSyncAdapter>(
+            std::move(dependencies.flight_state_estimator), config_.hard_sync);
+    } else {
+        hard_sync_engine_ = hard_sync::create_hard_sync_engine(
+            config_.hard_sync, [this](const std::string& message) { log(message); });
+    }
     imu_pipeline_ = std::make_unique<ImuPipeline>(
-        std::move(imu_source), std::move(dependencies.flight_state_estimator),
+        std::move(imu_source), hard_sync_engine_,
         config_.history_capacity, *generation_coordinator_,
         std::move(imu_callbacks));
 
@@ -630,6 +731,9 @@ RuntimeStatistics RuntimeSupervisor::statistics() const {
 RuntimeTiming RuntimeSupervisor::timing() const { return impl_->timing(); }
 RuntimeOutputDiagnostics RuntimeSupervisor::output_diagnostics() const {
     return impl_->output_diagnostics();
+}
+std::shared_ptr<hard_sync::IHardSyncEngine> RuntimeSupervisor::hard_sync_engine() const noexcept {
+    return impl_->hard_sync_engine();
 }
 
 }  // namespace mosas::runtime

@@ -2,6 +2,7 @@
 #define MOSAS_RUNTIME_RUNTIME_SUPERVISOR_HPP
 
 #include <mosas/domain/algorithm_results.hpp>
+#include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/ports/clock.hpp>
 #include <mosas/ports/flight_state_estimator.hpp>
 #include <mosas/ports/guidance_law.hpp>
@@ -65,6 +66,7 @@ struct RuntimeSupervisorConfig {
     std::size_t capture_queue_capacity = 1;
     std::size_t output_queue_capacity = 1;
     std::size_t info_log_queue_capacity = 256;
+    hard_sync::HardSyncConfig hard_sync{};
 };
 
 struct RuntimeSupervisorDependencies {
@@ -75,6 +77,7 @@ struct RuntimeSupervisorDependencies {
     std::unique_ptr<ports::IGuidanceLaw> guidance_law;
     std::unique_ptr<ports::ICommandOutputMapper> command_mapper;
     std::unique_ptr<ports::IMonotonicClock> monotonic_clock;
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine;
 };
 
 /// 单进程制导运行时的生命周期监督器和组件组合边界。
@@ -136,6 +139,8 @@ public:
     RuntimeTiming timing() const;
     /** @brief 获取各独立输出 sink 的状态和丢弃/故障诊断。 @return 输出诊断快照。 */
     RuntimeOutputDiagnostics output_diagnostics() const;
+    /** @brief 获取底层硬件触发同步引擎。 @return 引擎共享指针。 */
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine() const noexcept;
 
 private:
     struct Impl;

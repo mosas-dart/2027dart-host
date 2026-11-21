@@ -8,6 +8,10 @@
 #include <optional>
 #include <string>
 
+namespace mosas::domain {
+struct ImuKinematicSample;
+}
+
 namespace mosas::hard_sync {
 
 /** @brief 三维双精度向量。 */
@@ -32,9 +36,10 @@ using Mat3d = std::array<double, 9>;
 struct ImuSyncPacket {
     std::uint32_t imu_seq = 0;                  ///< 1000 Hz 递增序号（1 ms 虚拟时钟，允许 uint32 回绕）。
     std::uint16_t last_trig_seq = 0;            ///< 0=未触发/待机；首个脉冲=1；运行态 65535 -> 1 回绕。
-    float gyro_rad_s[3] = {0.0F, 0.0F, 0.0F};  ///< 机体系三轴角速度 [x, y, z]，单位：rad/s。
-    float acc_mps2[3] = {0.0F, 0.0F, 0.0F};    ///< 机体系三轴比力 [x, y, z]，单位：m/s²。
+    double gyro_rad_s[3] = {0.0, 0.0, 0.0};     ///< 机体系三轴角速度 [x, y, z]，单位：rad/s。
+    double acc_mps2[3] = {0.0, 0.0, 0.0};       ///< 机体系三轴比力 [x, y, z]，单位：m/s²。
     double host_rx_ms = 0.0;                    ///< 上位机单调时钟接收时刻（ms），用于首帧校验与延迟统计。
+    const domain::ImuKinematicSample* raw_sample = nullptr;  ///< 原始领域样本指针（可选）。
 };
 
 /** @brief 相机硬件触发事件。 */
@@ -106,6 +111,7 @@ struct SyncAlignedPose {
     Vec3d gyro_unbiased_rad_s{};
     double speed_mps = 0.0;                     ///< 沿弹体前向插值飞行速度，单位：m/s。
     AttitudeMode mode = AttitudeMode::static_calib;
+    std::int64_t launch_transition_time_ns = -1;
     bool first_frame_healed = false;
     std::int64_t healed_missed_pulses = 0;
     std::uint64_t camera_dropped_frames = 0;

@@ -26,7 +26,7 @@ void test_default_config_loading() {
         std::fprintf(stderr, "Load failed: %s\n", error.c_str());
     }
     CHECK(ok);
-    CHECK(cfg.camera.capture_mode == mosas::runtime::CameraCaptureMode::hardware_trigger);
+    CHECK(cfg.camera.capture_mode == mosas::runtime::CameraCaptureMode::free_run);
     CHECK(cfg.hard_sync.trig_div == 8);
     CHECK(cfg.hard_sync.imu_period_s == 0.001);
     CHECK(cfg.hard_sync.max_seq_gap == 20);

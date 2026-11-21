@@ -2,6 +2,8 @@
 #include "fakes/fake_imu_source.hpp"
 #include "test_support.hpp"
 
+#include <mosas/hard_sync/hard_sync_engine.hpp>
+
 #include "imu_pipeline.hpp"
 #include "launch_generation_coordinator.hpp"
 
@@ -114,7 +116,7 @@ int main() {
     };
     runtime::ImuPipeline pipeline(
         std::move(bad_source),
-        std::make_unique<test::FakeFlightStateEstimator>(), 8,
+        hard_sync::create_hard_sync_engine({}), 8,
         generation_coordinator, callbacks);
     CHECK(pipeline.start_source().status == runtime::SourceStatus::ok);
     pipeline.reset();
@@ -167,7 +169,7 @@ int main() {
     };
     runtime::ImuPipeline recording_failure_pipeline(
         std::move(recording_failure_source),
-        std::make_unique<test::FakeFlightStateEstimator>(), 8,
+        hard_sync::create_hard_sync_engine({}), 8,
         generation_coordinator, std::move(recording_failure_callbacks));
     CHECK(recording_failure_pipeline.start_source().status ==
           runtime::SourceStatus::ok);
@@ -208,7 +210,7 @@ int main() {
     };
     runtime::ImuPipeline blocked_pipeline(
         std::move(blocked_source),
-        std::make_unique<test::FakeFlightStateEstimator>(), 8,
+        hard_sync::create_hard_sync_engine({}), 8,
         generation_coordinator, std::move(blocked_callbacks));
     CHECK(blocked_pipeline.start_source().status == runtime::SourceStatus::ok);
     blocked_pipeline.reset();
