@@ -139,12 +139,12 @@ int launch_delay_without_visual_commands() {
     return 0;
 }
 
-/** @return Zero if both periodic and event-driven sinks clear triggers on a same-generation restart. */
+/** @return 同代际重启后周期串口输出会清除触发状态时返回 0。 */
 int target_trigger_restart() {
     SerialFixture serial;
     CHECK(serial.open());
     LiveOutputState state;
-    std::ostringstream errors, logs;
+    std::ostringstream errors;
     guidance::CommandMappingConfig config;
     config.debug.mode = guidance::GuidanceDebugMode::target_detected;
     config.debug.yaw_overload_g = 0.4;
@@ -177,22 +177,6 @@ int target_trigger_restart() {
     CHECK(serial.wait_for(encoded(true, true, 0.4)));
     sink.stop();
     CHECK(errors.str().empty());
-
-    app::LoggingCommandSink logger(logs);
-    CHECK(bind_live_output(logger, state, config));
-    CHECK(logger.start());
-    CHECK(logger.try_submit(fresh_command()));
-    CHECK(logger.latest_emission()->mapping.command.valid);
-    CHECK(!logger.start()); // Failed duplicate startup must not reset a live trigger.
-    CHECK(logger.try_submit(missing));
-    CHECK(logger.latest_emission()->mapping.command.valid);
-    logger.stop();
-    CHECK(logger.start());
-    CHECK(!logger.latest_emission());
-    CHECK(logger.try_submit(missing));
-    CHECK(!logger.latest_emission()->mapping.command.valid);
-    CHECK(!logger.latest_emission()->mapping.command.target_found);
-    logger.stop();
     return 0;
 }
 

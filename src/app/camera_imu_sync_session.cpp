@@ -126,8 +126,7 @@ void validate_camera_imu_sync_options(const CameraImuSyncOptions& options, const
         options.image_queue_capacity == 0 || options.image_queue_capacity > 64 ||
         options.imu_queue_capacity == 0 || options.imu_queue_capacity > 65536)
         throw std::invalid_argument("标定时长、抽样率、队列容量或数据预算无效");
-    if (config.imu.mode != ImuMode::serial ||
-        config.camera.capture_mode != runtime::CameraCaptureMode::free_run ||
+    if (config.camera.capture_mode != runtime::CameraCaptureMode::free_run ||
         config.camera.auto_exposure ||
         (config.camera.frame_timestamp_domain != runtime::CameraTimestampDomain::monotonic &&
          config.camera.frame_timestamp_domain != runtime::CameraTimestampDomain::realtime) ||

@@ -141,11 +141,6 @@ void AsyncInfoLogger::worker_loop() noexcept {
         }
         try {
             switch (event.kind) {
-                case RuntimeLogEventKind::guidance_command:
-                    *output_ << "[异步日志] timestamp_ns=" << event.timestamp_ns
-                             << " guidance_command=" << event.value0 << ','
-                             << event.value1 << ',' << event.value2 << '\n';
-                    break;
                 case RuntimeLogEventKind::text:
                     *output_ << event.text.data() << '\n';
                     break;

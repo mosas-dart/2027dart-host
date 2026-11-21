@@ -38,7 +38,7 @@ struct DeviceApplicationComponents {
 };
 
 /**
- * @brief 加载指定应用配置，并在打开设备前拒绝当前构建不支持的输出模式。
+ * @brief 加载指定应用配置并在打开设备前完成校验。
  * @param path 配置文件路径。
  * @param config 接收校验后的配置。
  * @return 成功返回 0，配置错误返回 2，并向标准错误流报告原因。
@@ -65,7 +65,7 @@ bool device_stop_requested() noexcept;
  * @brief 打开唯一的共享串口并创建原 IMU、相机源，不构造命令输出端。
  * @param config 已校验的应用配置。
  * @param components 接收设备所有权，调用前应为空。
- * @return 成功返回 0，串口失败返回 1，未知 IMU 模式返回 2。
+ * @return 成功返回 0，串口失败返回 1。
  * @note 调用前须安装信号处理器；调用方可在启动运行时前装饰数据源。
  */
 int initialize_device_sources(const AppConfig& config, DeviceApplicationComponents& components);

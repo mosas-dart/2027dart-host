@@ -126,6 +126,7 @@ class DeviceApplicationEntryTest(unittest.TestCase):
             {("camera", "auto_exposure"): "true"},
             {("camera", "frame_timestamp_domain"): "unknown"},
             {("imu", "mode"): "simulated"},
+            {("command", "mode"): "log"},
         ]
         for overrides in cases:
             with self.subTest(overrides=overrides):

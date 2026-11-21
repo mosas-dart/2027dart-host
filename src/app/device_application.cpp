@@ -222,29 +222,16 @@ bool device_stop_requested() noexcept {
 }
 
 int initialize_device_sources(const AppConfig& config, DeviceApplicationComponents& components) {
-    const bool serial_required = config.imu.mode == ImuMode::serial ||
-                                 config.command.mode == CommandMode::serial;
-    if (serial_required) {
-        components.serial_port = std::make_shared<serial_package::SerialPort>();
-        if (!components.serial_port->open(config.serial)) {
-            std::cerr << "打开共享下位机串口失败: " << components.serial_port->last_error() << '\n';
-            return 1;
-        }
+    components.serial_port = std::make_shared<serial_package::SerialPort>();
+    if (!components.serial_port->open(config.serial)) {
+        std::cerr << "打开共享下位机串口失败: " << components.serial_port->last_error() << '\n';
+        return 1;
     }
-    if (config.imu.mode == ImuMode::simulated) {
-        components.imu_source = std::make_unique<SimulatedImuSource>(
-            config.imu.timing.frequency_hz, config.algorithms.attitude.gravity_mps2,
-            config.algorithms.attitude.accelerometer_specific_force);
-    } else if (config.imu.mode == ImuMode::serial) {
-        auto source = std::make_unique<SerialImuSource>(
-            components.serial_port, config.enable_serial_interval_statistics,
-            config.imu.measurement_latency_ns, config.imu.receive_thread, config.imu.timing);
-        components.serial_imu_source = source.get();
-        components.imu_source = std::move(source);
-    } else {
-        std::cerr << "未知的 IMU 数据源模式\n";
-        return 2;
-    }
+    auto source = std::make_unique<SerialImuSource>(
+        components.serial_port, config.enable_serial_interval_statistics,
+        config.imu.measurement_latency_ns, config.imu.receive_thread, config.imu.timing);
+    components.serial_imu_source = source.get();
+    components.imu_source = std::move(source);
     auto camera = std::make_unique<NoriSdkCameraSource>(config.camera);
     components.camera_source_status = camera.get();
     components.camera_source = std::move(camera);

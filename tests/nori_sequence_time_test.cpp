@@ -82,7 +82,6 @@ int warmup_calibration() {
     config.camera.camera_timestamp_bias_ns = -80'000'000;
     config.camera.frame_timestamp_domain = runtime::CameraTimestampDomain::monotonic;
     config.camera.timing = {100, 20'000'000, 20'000'000, 50'000'000, 1'000'000'000};
-    config.imu.mode = app::ImuMode::serial;
     CalibrationDirectory directory;
     app::CameraImuSyncOptions options;
     options.directory = directory.path;

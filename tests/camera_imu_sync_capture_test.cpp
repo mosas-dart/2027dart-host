@@ -46,7 +46,6 @@ mosas::app::AppConfig configuration() {
     config.camera.auto_exposure = false;
     config.camera.frame_timestamp_domain = mosas::runtime::CameraTimestampDomain::monotonic;
     config.camera.camera_timestamp_bias_ns = -2'000'000;
-    config.imu.mode = mosas::app::ImuMode::serial;
     config.imu.measurement_latency_ns = 7'000'000;
     return config;
 }

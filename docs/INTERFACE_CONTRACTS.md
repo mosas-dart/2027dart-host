@@ -369,7 +369,7 @@ struct CommandEmissionSnapshot {
 
 `ICommandOutputMapper::map()` 接收弹道系请求及 `CommandOutputContext`，返回同一次映射的镖体系命令和诊断。正常 PNG 使用输出时刻最新有效姿态，而不是曝光姿态完成 roll 转换；固定过载模式直接从配置生成镖体系请求，再共用选轴、限幅及量化处理。
 
-只有 `MappedGuidanceCommand` 可以进入串口协议适配器。其 `valid` 表示映射有效，不代表 I/O 成功；`CommandEmissionSnapshot::disposition` 记录映射拒绝、日志接受、串口写入、传输接受或 I/O 拒绝等本地处置，不代表下位机或仿真对端已物理执行。观测输出使用同一来源请求的首次实际输出快照，不从计算阶段诊断推算最终 body 指令。
+只有 `MappedGuidanceCommand` 可以进入串口协议适配器。其 `valid` 表示映射有效，不代表 I/O 成功；`CommandEmissionSnapshot::disposition` 记录映射拒绝、串口写入、传输接受或 I/O 拒绝等本地处置，不代表下位机或仿真对端已物理执行。处置码保留历史遥测数值，数值 2 已停用。观测输出使用同一来源请求的首次实际输出快照，不从计算阶段诊断推算最终 body 指令。
 
 这些类型不依赖 UI、SDK 或日志格式；图像像素缓冲采用拥有型句柄，`ImageView` 只在 owner 生命周期内借用。
 
@@ -615,7 +615,7 @@ GuidanceLaw::calculate() → GuidanceOutput / GuidanceCommand（曝光时刻的�
   → CommandOutputProcessor::complete()（发布 CommandEmissionSnapshot 并完成同帧凭据）
 ```
 
-串口端每次周期发送及重发都重新映射最新请求，不重发缓存的旧 body 指令；日志和仿真端在收到新请求时执行映射。输出映射不得执行 I/O，协议适配器不得重新执行制导律、坐标转换或物理限幅。
+串口端每次周期发送及重发都重新映射最新请求，不重发缓存的旧 body 指令；仿真端在收到新请求时执行映射。输出映射不得执行 I/O，协议适配器不得重新执行制导律、坐标转换或物理限幅。
 
 观测输出使用 `RuntimeOutputPorts` 中的窄接口，帧输出消费不可变的 `ProcessedFrame`（包含共享图像所有权、时间戳和 `source_frame_id`）：
 
@@ -633,7 +633,7 @@ GuidanceLaw::calculate() → GuidanceOutput / GuidanceCommand（曝光时刻的�
 
 串口协议编码适配器将已映射的 `MappedGuidanceCommand` 编码为与 `main` 一致的 14-byte 下行帧，不执行 PNG 或坐标变换。body-y/body-z 分别映射 pitch/yaw，以 0.01 g 编码为小端 int16；制导输出无效时 pitch/yaw 编码为零；正常制导的识别位独立取最近提交命令的视觉结果，命令过期时归零。
 
-串口发送端通过输出上下文传入协议量化步长，正常 PNG 和固定过载均在 body 选轴、两级连续限幅后完成量化。优先最近舍入；若舍入后合成过载或合成比力超限，每轴最多向零减一个 LSB，选取满足两个上限且最接近连续指令的候选，不将圆形合成限幅退化为逐轴限幅。协议编码与映射共用编码倍率，编码不再改变最终命令的物理值。命令、body 过载／比力、最终弹道诊断、合成值及相位均基于量化后的值，回执、CSV 和显示使用同一快照；`raw_navigation_overload` 和 `after_overload_limit` 保留原连续阶段含义。量化触发的限幅计入对应限幅标志。日志和仿真输出不设置量化步长，保留连续精度。
+串口发送端通过输出上下文传入协议量化步长，正常 PNG 和固定过载均在 body 选轴、两级连续限幅后完成量化。优先最近舍入；若舍入后合成过载或合成比力超限，每轴最多向零减一个 LSB，选取满足两个上限且最接近连续指令的候选，不将圆形合成限幅退化为逐轴限幅。协议编码与映射共用编码倍率，编码不再改变最终命令的物理值。命令、body 过载／比力、最终弹道诊断、合成值及相位均基于量化后的值，回执、CSV 和显示使用同一快照；`raw_navigation_overload` 和 `after_overload_limit` 保留原连续阶段含义。量化触发的限幅计入对应限幅标志。仿真输出不设置量化步长，保留连续精度。
 
 `SerialCommandSink` 从发送线程启动起按 `[command].send_rate_hz` 周期发送，默认 100 Hz（10 ms），允许 1～1000 Hz；图像采集目标仍为 120 FPS，实际制导计算频率由图像处理决定。
 
@@ -643,9 +643,9 @@ GuidanceLaw::calculate() → GuidanceOutput / GuidanceCommand（曝光时刻的�
 - 正常制导超时后清零过载及识别位；发射标志始终来自当前代际最新 IMU，未发射为 `0`、已发射为 `1`，不依赖视觉邮箱。新代际及重启清除视觉缓存，正常制导收到新命令前发送零过载和零识别位，发射位仍跟随 IMU。
 - 取消或停止会唤醒发送线程并停止周期发送；串口写失败计数保留，调度或写入延迟只跳过错过的周期，不突发补发。
 
-100 Hz 是调度目标而非硬实时保证，断线、进程退出后的执行端行为仍须由下位机 watchdog 保证。`log` 输出及仿真命令 sink 仍按新结果处理，不做周期重发。
+100 Hz 是调度目标而非硬实时保证，断线、进程退出后的执行端行为仍须由下位机 watchdog 保证。仿真命令 sink 按新结果处理，不做周期重发。
 
-输出映射器的会话状态必须显式重置：`ICommandOutputMapper::reset()` 清除调试目标锁存、首次触发时间和缓存代际，保留配置及物理限制；首次触发时间的零值合法。`CommandOutputProcessor::reset()` 同时清空映射器状态、输出快照和尝试编号，允许新会话重用相同 generation；`invalidate()` 清空映射器状态和快照，但保持尝试编号递增。串口、日志、仿真输出的启动均走该重置路径，换代在各输出端的发送屏障内清理；重置不得与在途 `prepare()/complete()` 并发。不能仅依赖 generation 数字变化隔离两次运行。
+输出映射器的会话状态必须显式重置：`ICommandOutputMapper::reset()` 清除调试目标锁存、首次触发时间和缓存代际，保留配置及物理限制；首次触发时间的零值合法。`CommandOutputProcessor::reset()` 同时清空映射器状态、输出快照和尝试编号，允许新会话重用相同 generation；`invalidate()` 清空映射器状态和快照，但保持尝试编号递增。串口和仿真输出的启动均走该重置路径，换代在各输出端的发送屏障内清理；重置不得与在途 `prepare()/complete()` 并发。不能仅依赖 generation 数字变化隔离两次运行。
 
 固定过载模式 `launch_delay` 和 `target_detected` 的发射位均来自当前代际的最新 IMU 状态，不依赖视觉邮箱存在命令。触发前输出发射位随 IMU、识别位 `0` 和零过载，保留下位机原上升流程；`launch_delay` 仅从 IMU 发射确认时间计时，程序启动后的等待不消耗延迟，提前识别不置识别位也不改变计时。`target_detected` 仅由未过期且自身标记为发射后的识别结果首次触发，不要求该帧 LOS 速率或制导请求有效。触发后识别位为 `1` 并发送限幅后的固定过载；识别模式的目标丢失或邮箱超时不撤销已触发锁存。持续时间结束后过载归零，识别模式保留识别锁存位，延迟模式识别位归零；会话重置清除识别锁存。两种模式仍受代际、IMU 发射状态和停止／故障门控约束，门控拒绝时不输出非零过载或调试识别位。
 
@@ -676,7 +676,7 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 
 `RuntimeSupervisor` 持有输出端口并统一管理 start/cancel/close/join/stop 生命周期。`FramePipeline` 向每个帧输出 worker 独立提交同一 processed-frame snapshot；`ImuPipeline` 将 IMU 样本提交给独立 recorder。match 模式的视频与遥测 sink 共享路径及 generation/window 协调元数据，但保留独立队列、writer、错误状态；只有两者均成功完成窗口后才发出 rearm。各文件可能因独立队列丢帧而包含不同帧子集，使用遥测 CSV 的 `source_frame_id` 关联原始帧，不依赖行号或视频帧序号一致。
 
-录像、逐帧 CSV 和 RTSP 的输出过载、输出姿态只使用同一来源请求的首次实际输出尝试，不在图像处理结束时立即读取 `latest_emission()`。`FramePipeline` 在同一代际屏障内先登记 `CommandEmissionReceipt` 再提交请求；发送端 `complete()` 按来源帧、代际和来源时间填入一次性结果，后续重发不改写该结果。各观测 worker 独立有界等待：串口上限从登记时刻计算，为一个发送周期加两次串口写超时（可能存在的在途写入及本次写入），同步日志／仿真输出不额外等待；等待不改变命令有效期，不阻塞制导或串口线程。等待期间的取消、停止和换代会结束等待；`reset()/invalidate()` 将未完成凭据置为空。被 mailbox 覆盖、从未发送或等待到期仍无结果的帧保留缺失值（CSV `output_present=0`、输出列留空，画面 `N/A`），不借用其他帧或重新计算预览。处理器只保留凭据弱引用，丢弃的观测帧不会积压发送历史。
+录像、逐帧 CSV 和 RTSP 的输出过载、输出姿态只使用同一来源请求的首次实际输出尝试，不在图像处理结束时立即读取 `latest_emission()`。`FramePipeline` 在同一代际屏障内先登记 `CommandEmissionReceipt` 再提交请求；发送端 `complete()` 按来源帧、代际和来源时间填入一次性结果，后续重发不改写该结果。各观测 worker 独立有界等待：串口上限从登记时刻计算，为一个发送周期加两次串口写超时（可能存在的在途写入及本次写入），同步仿真输出不额外等待；等待不改变命令有效期，不阻塞制导或串口线程。等待期间的取消、停止和换代会结束等待；`reset()/invalidate()` 将未完成凭据置为空。被 mailbox 覆盖、从未发送或等待到期仍无结果的帧保留缺失值（CSV `output_present=0`、输出列留空，画面 `N/A`），不借用其他帧或重新计算预览。处理器只保留凭据弱引用，丢弃的观测帧不会积压发送历史。
 
 逐帧 CSV 与录像／RTSP 的 LOS 展示共用导航惯性系快照：`los_inertial_q_y_rad` 为仰角，`los_inertial_q_z_rad` 为方位角；有效滤波帧从同一份滤波方向与导数产生角度、角速度，包含杆臂修正，但不扣除制导律局部使用的抛物线基准。`los_inertial_rate_q_y_rad_s` 为仰角导数，`los_inertial_rate_q_z_rad_s` 保持横向有效角速率 `cos(q_y) * dq_z/dt` 的定义，不是直接的方位角导数。触发前、建基准帧及滤波速率不可用时，角度仅为用曝光姿态旋转到导航系的当前观测，速率有效位为 0；没有观测或处于仰角极点时不得将占位零值解释为有效角度。画面标注 `Inertial LOS` 和 `Inertial LOS rate`，单位分别为 ° 和 °/s。
 
@@ -738,7 +738,7 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 
 实际场上运行由 `main/mosas_guidance_app.cpp` / `scripts/run_guidance.sh` 启动，默认读取 `config/mosas_guidance.conf`；标定采集由独立的 `main/mosas_sync_calibration_app.cpp` / `scripts/run_sync_calibration.sh` 启动，默认读取 `config/mosas_sync_calibration.conf`。两个入口均为无参数 `main()`，不再解析命令行参数。两个配置文件各自包含完整的设备、算法和输出设置，互不引用；标定文件另有 `[sync_calibration] output_dir/seconds/fps/max_mib`，两者各自通过 `[app] enable_timing_statistics` 控制退出统计。标定目录的相对路径按配置文件所在目录解析，只在标定入口执行采集预检。源码脚本仅保留构建选项，切到项目根目录后无参数启动程序；直接启动源码构建的二进制也须在项目根目录执行。安装后脚本直接启动同目录的可执行文件，不调用 CMake；程序通过 Linux `/proc/self/exe` 定位 CMake 安装配置目录，默认是 `<prefix>/etc/mosas/`，不依赖启动工作目录。安装配置目录或文件缺失时明确失败，不回退到当前目录的配置。公共 `device_application` 支持负责设备初始化、原算法／输出组装和统计，各入口独立选择命令 sink 并控制生命周期。
 
-标定入口通过输入源装饰器旁路记录，不增加第二个相机／串口读取者，不增加人工压力，不改变原算法及源时间补偿。它只构造无设备资源的内存 CommandSink，不调用生产命令工厂，连清零帧也不发送；执行器仍须物理断能。场上入口按原配置构造生产命令 sink，不含标定分支。
+标定入口通过输入源装饰器旁路记录，不增加第二个相机／串口读取者，不增加人工压力，不改变原算法及源时间补偿。它只构造无设备资源的内存 CommandSink，不构造串口命令发送端，连清零帧也不发送；执行器仍须物理断能。场上入口固定构造 SerialCommandSink，并使用配置中的串口发送参数，不含标定分支。
 
 原 SDK 图像在 prepare 前独立拷贝，后台转灰度写入 version=2 数据目录；不能共享会被 prepare 原地翻转的像素。相机倒装 180°且现有内参来自正立图像，离线分析复现原 resize／180° flip 后使用该内参。IMU 全速记录未经估计器修正的数据，图像默认抽样 30 Hz，均保留整数纳秒的运行时间和逆补偿时间。
 

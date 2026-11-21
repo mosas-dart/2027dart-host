@@ -63,6 +63,12 @@ int debug_session_lifecycle() {
 
 int main() {
     using namespace mosas;
+    CHECK(static_cast<int>(domain::CommandEmissionDisposition::not_attempted) == 0);
+    CHECK(static_cast<int>(domain::CommandEmissionDisposition::mapping_rejected) == 1);
+    CHECK(static_cast<int>(domain::CommandEmissionDisposition::serial_written) == 3);
+    CHECK(static_cast<int>(domain::CommandEmissionDisposition::transport_accepted) == 4);
+    CHECK(static_cast<int>(domain::CommandEmissionDisposition::io_rejected) == 5);
+
     runtime::CommandOutputProcessor processor;
     CHECK(!processor.bind({}));
     std::string reads;

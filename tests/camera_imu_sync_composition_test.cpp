@@ -74,7 +74,6 @@ int main() {
     config.camera.width = 3; config.camera.height = 2; config.camera.fps = 120;
     config.camera.auto_exposure = false;
     config.camera.frame_timestamp_domain = runtime::CameraTimestampDomain::monotonic;
-    config.imu.mode = app::ImuMode::serial;
     app::CameraImuSyncOptions options;
     options.directory = directory;
     auto session = std::make_shared<app::CameraImuSyncSession>(options, config);

@@ -38,7 +38,7 @@ mosas::app::CameraImuSyncEnd monitor_capture(
 
 /**
  * @brief 在生产者退出后收集最终运行时及设备诊断。
- * @param components 已停止的组件，相机及串口 IMU 观察指针仍须有效；串口模式由标定预检保证。
+ * @param components 已停止的组件，相机及串口 IMU 观察指针仍须有效。
  * @return 包含原流水线统计及 SDK 参数读回值的记录摘要。
  */
 mosas::app::CameraImuSyncSummary capture_summary(
@@ -107,7 +107,7 @@ int main() {
             finish_failed_start(components, session);
             return source_result;
         }
-        // 标定入口只构造无设备资源的命令接收端，不调用生产命令工厂。
+        // 标定入口不构造串口命令发送端，避免向执行器发送任何控制帧。
         auto ports = mosas::app::make_camera_imu_sync_ports(
             std::move(components.camera_source), std::move(components.imu_source), session);
         components.camera_source = std::move(ports.camera);

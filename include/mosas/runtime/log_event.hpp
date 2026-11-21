@@ -13,7 +13,6 @@
 namespace mosas::runtime {
 
 enum class RuntimeLogEventKind {
-    guidance_command,
     diagnostic,
     text,
 };

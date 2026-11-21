@@ -50,9 +50,16 @@ struct CommandMappingResult {
     MappedGuidanceCommand command{};
     CommandMappingTrace trace{};
 };
-/** @brief 本地输出处置，不代表下位机或仿真对端的物理执行确认。 */
+/**
+ * @brief 本地输出处置，不代表下位机或仿真对端的物理执行确认。
+ * @note 显式数值保留已写入遥测 CSV 的历史编码；数值 2 已停用。
+ */
 enum class CommandEmissionDisposition {
-    not_attempted, mapping_rejected, log_accepted, serial_written, transport_accepted, io_rejected
+    not_attempted = 0,
+    mapping_rejected = 1,
+    serial_written = 3,
+    transport_accepted = 4,
+    io_rejected = 5,
 };
 /** @brief 带单次运行内递增编号的实际输出尝试快照。 */
 struct CommandEmissionSnapshot {

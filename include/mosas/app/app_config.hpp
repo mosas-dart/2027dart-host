@@ -64,13 +64,7 @@ struct CameraAppConfig {
         runtime::CameraCaptureMode::free_run;
 };
 
-enum class ImuMode {
-    simulated,
-    serial,
-};
-
 struct ImuAppConfig {
-    ImuMode mode = ImuMode::simulated;
     /** @brief 标定后的物理采样频率及启动同步判据。 */
     domain::SequenceTimeConfig timing{200.0};
     // 下位机测量时刻相对串口帧时间的固定延迟，单位纳秒；需由硬件实测。
@@ -79,14 +73,8 @@ struct ImuAppConfig {
     serial_package::ReceiveThreadConfig receive_thread{256, 20, false};
 };
 
-enum class CommandMode {
-    log,
-    serial,
-};
-
-/** @brief 命令输出模式及串口周期发送参数；日志输出仍按新结果记录。 */
+/** @brief 串口周期发送参数。 */
 struct CommandAppConfig {
-    CommandMode mode = CommandMode::log;
     /** @brief 串口发送频率，单位 Hz，允许 1～1000；不改变图像处理频率。 */
     int send_rate_hz = 100;
     /** @brief 新命令提交后可重复发送的最长时间，单位 ms；必须大于 0。 */

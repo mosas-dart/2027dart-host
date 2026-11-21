@@ -378,12 +378,7 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
     }
 
     if (section == "imu") {
-        if (key == "mode" && value == "simulated") {
-            config->imu.mode = ImuMode::simulated;
-        } else if (key == "mode" && value == "serial") {
-            config->imu.mode = ImuMode::serial;
-
-        } else if (key == "measurement_latency_ns") {
+        if (key == "measurement_latency_ns") {
             return parse_timestamp_ns(value,
                                       &config->imu.measurement_latency_ns) ||
                    invalid();
@@ -402,11 +397,7 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
     }
 
     if (section == "command") {
-        if (key == "mode" && value == "log") {
-            config->command.mode = CommandMode::log;
-        } else if (key == "mode" && value == "serial") {
-            config->command.mode = CommandMode::serial;
-        } else if (key == "send_rate_hz") {
+        if (key == "send_rate_hz") {
             return parse_int(value, &config->command.send_rate_hz) || invalid();
         } else if (key == "command_timeout_ms") {
             return parse_int(value, &config->command.command_timeout_ms) || invalid();
@@ -750,19 +741,14 @@ bool validate(const std::filesystem::path& path, const AppConfig& config,
         config.command.command_timeout_ms <= 0) {
         return fail_global(path, "串口周期发送参数无效", error);
     }
-    const bool serial_required =
-        config.imu.mode == ImuMode::serial ||
-        config.command.mode == CommandMode::serial;
-    if (serial_required &&
-        (config.serial.device.empty() || config.serial.baud_rate == 0 ||
-         config.serial.data_bits < 5 || config.serial.data_bits > 8 ||
-         config.serial.read_timeout_ms < 0 ||
-         config.serial.write_timeout_ms < 0)) {
+    if (config.serial.device.empty() || config.serial.baud_rate == 0 ||
+        config.serial.data_bits < 5 || config.serial.data_bits > 8 ||
+        config.serial.read_timeout_ms < 0 ||
+        config.serial.write_timeout_ms < 0) {
         return fail_global(path, "串口参数无效", error);
     }
-    if (config.imu.mode == ImuMode::serial &&
-        config.serial.read_timeout_ms <= 0) {
-        return fail_global(path, "串口 IMU 模式要求 read_timeout_ms 大于 0",
+    if (config.serial.read_timeout_ms <= 0) {
+        return fail_global(path, "串口 IMU 要求 read_timeout_ms 大于 0",
                            error);
     }
     if (!validate_guidance(path, config, error)) {
