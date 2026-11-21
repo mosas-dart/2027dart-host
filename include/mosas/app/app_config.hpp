@@ -7,6 +7,7 @@
 #include <mosas/guidance/inertial_angle_los_filter.hpp>
 #include <mosas/runtime/attitude_estimator.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
+#include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/output/output_config.hpp>
 #include <mosas/wireless/rtsp_streamer.hpp>
 #include <serial_package/serial_port.hpp>
@@ -121,6 +122,7 @@ struct AppConfig {
     bool enable_serial_interval_statistics = false;
     runtime::RuntimeSupervisorConfig guidance{};
     GuidanceAlgorithmConfig algorithms{};
+    hard_sync::HardSyncConfig hard_sync{};
     output::OutputConfig output{};
     wireless::RtspStreamConfig wireless{};
     /** @brief 仅由标定入口使用并执行采集前校验。 */

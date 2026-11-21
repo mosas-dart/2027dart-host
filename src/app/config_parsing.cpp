@@ -633,6 +633,86 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
         return invalid();
     }
 
+    if (section == "hard_sync") {
+        auto set_double = [&](double* destination) {
+            if (!parse_double(value, &decimal)) return false;
+            *destination = decimal;
+            return true;
+        };
+        auto& hs = config->hard_sync;
+        if (key == "trig_div") {
+            int val = 0;
+            if (!parse_int(value, &val) || val <= 0) return invalid();
+            hs.trig_div = static_cast<std::uint32_t>(val);
+            return true;
+        }
+        if (key == "imu_period_s") return (set_double(&hs.imu_period_s) && hs.imu_period_s > 0.0) || invalid();
+        if (key == "max_seq_gap") {
+            int val = 0;
+            if (!parse_int(value, &val) || val <= 0) return invalid();
+            hs.max_seq_gap = static_cast<std::uint32_t>(val);
+            return true;
+        }
+        if (key == "max_trig_backfill") {
+            int val = 0;
+            if (!parse_int(value, &val) || val < 0) return invalid();
+            hs.max_trig_backfill = static_cast<std::uint32_t>(val);
+            return true;
+        }
+        if (key == "stationary_gyro_max_rad_s") return (set_double(&hs.stationary_gyro_max_rad_s) && hs.stationary_gyro_max_rad_s > 0.0) || invalid();
+        if (key == "stationary_acc_min_mps2") return (set_double(&hs.stationary_acc_min_mps2) && hs.stationary_acc_min_mps2 >= 0.0) || invalid();
+        if (key == "stationary_acc_max_mps2") return (set_double(&hs.stationary_acc_max_mps2) && hs.stationary_acc_max_mps2 > 0.0) || invalid();
+        if (key == "stationary_window_size") {
+            int val = 0;
+            if (!parse_int(value, &val) || val <= 0) return invalid();
+            hs.stationary_window_size = static_cast<std::size_t>(val);
+            return true;
+        }
+        if (key == "pre_motion_buffer_size") {
+            int val = 0;
+            if (!parse_int(value, &val) || val <= 0) return invalid();
+            hs.pre_motion_buffer_size = static_cast<std::size_t>(val);
+            return true;
+        }
+        if (key == "motion_backtrack_frames") {
+            int val = 0;
+            if (!parse_int(value, &val) || val <= 0) return invalid();
+            hs.motion_backtrack_frames = static_cast<std::size_t>(val);
+            return true;
+        }
+        if (key == "motion_start_acc_threshold_mps2") return (set_double(&hs.motion_start_acc_threshold_mps2) && hs.motion_start_acc_threshold_mps2 > 0.0) || invalid();
+        if (key == "use_axial_x_for_motion_start") return parse_bool(value, &hs.use_axial_x_for_motion_start) || invalid();
+        if (key == "gyro_saturation_rad_s") return (set_double(&hs.gyro_saturation_rad_s) && hs.gyro_saturation_rad_s > 0.0) || invalid();
+        if (key == "launch_speed_mps") return (set_double(&hs.launch_speed_mps) && hs.launch_speed_mps >= 0.0) || invalid();
+        if (key == "gravity_mps2") return (set_double(&hs.gravity_mps2) && hs.gravity_mps2 > 0.0) || invalid();
+        if (key == "dt_cal_ms") return set_double(&hs.dt_cal_ms) || invalid();
+        if (key == "t_net_ms") return set_double(&hs.t_net_ms) || invalid();
+        if (key == "enable_first_frame_check") return parse_bool(value, &hs.enable_first_frame_check) || invalid();
+        if (key == "max_first_frame_missed") {
+            int val = 0;
+            if (!parse_int(value, &val) || val < 0) return invalid();
+            hs.max_first_frame_missed = val;
+            return true;
+        }
+        if (key == "enable_latency_profiling") return parse_bool(value, &hs.enable_latency_profiling) || invalid();
+        if (key == "trig_map_wait_ms") {
+            int val = 0;
+            if (!parse_int(value, &val) || val <= 0) return invalid();
+            hs.trig_map_wait_ms = static_cast<std::uint32_t>(val);
+            return true;
+        }
+        if (key == "imu_ring_wait_ms") {
+            int val = 0;
+            if (!parse_int(value, &val) || val <= 0) return invalid();
+            hs.imu_ring_wait_ms = static_cast<std::uint32_t>(val);
+            return true;
+        }
+        if (key == "cam_to_body_roll_rad") return set_double(&hs.cam_to_body_roll_rad) || invalid();
+        if (key == "cam_to_body_pitch_rad") return set_double(&hs.cam_to_body_pitch_rad) || invalid();
+        if (key == "cam_to_body_yaw_rad") return set_double(&hs.cam_to_body_yaw_rad) || invalid();
+        return invalid();
+    }
+
     return fail(path, line, "未知配置节: " + section, error);
 }
 
@@ -759,7 +839,7 @@ bool load_hardware_config(const std::filesystem::path& path, AppConfig* config,
     }
     AppConfig loaded;
     std::set<std::string> seen;
-    if (!read_ini(path, {"app", "camera", "imu", "command", "serial", "guidance", "output", "wireless", "sync_calibration"},
+    if (!read_ini(path, {"app", "camera", "imu", "command", "serial", "guidance", "output", "wireless", "sync_calibration", "hard_sync"},
                   [&](std::size_t line, const std::string& section,
                       const std::string& key, const std::string& value) {
                       return parse_key(path, line, section, key, value, &loaded, &seen, error);

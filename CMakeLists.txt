@@ -390,6 +390,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_hard_sync PRIVATE mosas_hard_sync)
     add_test(NAME test_hard_sync COMMAND test_hard_sync)
 
+    add_executable(hard_sync_config_test tests/hard_sync_config_test.cpp)
+    configure_mosas_target(hard_sync_config_test)
+    target_compile_definitions(hard_sync_config_test PRIVATE MOSAS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+    target_link_libraries(hard_sync_config_test PRIVATE mosas_app_core)
+    add_test(NAME hard_sync_config_test COMMAND hard_sync_config_test)
+
     add_executable(imu_time_model_test
         tests/imu_time_model_test.cpp
         src/adapters/imu_stream_decoder.cpp
