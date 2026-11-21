@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_vision_audit.hpp
+ * @brief   声明带审计的仿真视觉检测适配器。
+ * @details 实现视觉检测端口，并关联检测时可用的运行时状态。
+ */
+
 #pragma once
 #include <mosas/adapters/simulation_audit.hpp>
 #include <mosas/ports/vision_detector.hpp>

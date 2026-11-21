@@ -1,5 +1,11 @@
-#ifndef MOSAS_RUNTIME_SPSC_RING_HPP
-#define MOSAS_RUNTIME_SPSC_RING_HPP
+/**
+ * @file    spsc_ring.hpp
+ * @brief   定义单生产者、单消费者有界环形队列。
+ * @details 队列在构造时分配存储，入队和出队接口不等待对端。
+ */
+
+#ifndef MOSAS_COMMON_SPSC_RING_HPP
+#define MOSAS_COMMON_SPSC_RING_HPP
 
 #include <atomic>
 #include <cstddef>
@@ -7,7 +13,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mosas::runtime {
+namespace mosas::common {
 
 // 单生产者、单消费者固定容量环形队列；构造完成后不分配内存、不加锁。
 template <typename T>
@@ -90,6 +96,6 @@ private:
     alignas(64) std::atomic<std::size_t> tail_{0};
 };
 
-}  // namespace mosas::runtime
+}  // namespace mosas::common
 
-#endif  // MOSAS_RUNTIME_SPSC_RING_HPP
+#endif  // MOSAS_COMMON_SPSC_RING_HPP

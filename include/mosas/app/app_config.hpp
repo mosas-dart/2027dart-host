@@ -1,3 +1,9 @@
+/**
+ * @file    app_config.hpp
+ * @brief   定义应用配置及加载接口。
+ * @details 汇集相机、IMU、算法、命令输出及记录设置，供应用组装使用。
+ */
+
 #ifndef MOSAS_APP_CONFIG_HPP
 #define MOSAS_APP_CONFIG_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    default_guidance_algorithms.hpp
+ * @brief   声明应用默认算法组件的组装接口。
+ * @details 根据应用配置构造运行时算法依赖，供设备与仿真入口复用。
+ */
+
 #ifndef MOSAS_APP_DEFAULT_GUIDANCE_ALGORITHMS_HPP
 #define MOSAS_APP_DEFAULT_GUIDANCE_ALGORITHMS_HPP
 

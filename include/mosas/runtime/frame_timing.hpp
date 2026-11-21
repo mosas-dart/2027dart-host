@@ -1,3 +1,9 @@
+/**
+ * @file    frame_timing.hpp
+ * @brief   定义相机时间戳的来源、时钟域和映射接口。
+ * @details 区分相机时间与主机时间，供采集端解释帧时间。
+ */
+
 #ifndef MOSAS_RUNTIME_FRAME_TIMING_HPP
 #define MOSAS_RUNTIME_FRAME_TIMING_HPP
 

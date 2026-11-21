@@ -1,3 +1,9 @@
+/**
+ * @file    rotation_matrix3.hpp
+ * @brief   定义运行时使用的三维旋转矩阵值类型。
+ * @details 为姿态表示与转换提供轻量的矩阵存储。
+ */
+
 #ifndef MOSAS_RUNTIME_ROTATION_MATRIX3_HPP
 #define MOSAS_RUNTIME_ROTATION_MATRIX3_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    hard_sync_interface.hpp
+ * @brief   定义相机与 IMU 硬同步引擎接口。
+ * @details 包含传感器输入、同步配置、对齐结果和诊断类型。
+ */
+
 #ifndef MOSAS_HARD_SYNC_HARD_SYNC_INTERFACE_HPP
 #define MOSAS_HARD_SYNC_HARD_SYNC_INTERFACE_HPP
 

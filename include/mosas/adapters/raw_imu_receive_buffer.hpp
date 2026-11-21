@@ -1,8 +1,14 @@
+/**
+ * @file    raw_imu_receive_buffer.hpp
+ * @brief   声明原始 IMU 串口数据的接收缓冲区。
+ * @details 在解码前暂存字节块，支持等待、关闭和接收计数。
+ */
+
 #ifndef MOSAS_ADAPTERS_RAW_IMU_RECEIVE_BUFFER_HPP
 #define MOSAS_ADAPTERS_RAW_IMU_RECEIVE_BUFFER_HPP
 
 #include <mosas/runtime/raw_serial_chunk.hpp>
-#include <mosas/runtime/spsc_ring.hpp>
+#include <mosas/common/spsc_ring.hpp>
 
 #include <atomic>
 #include <condition_variable>
@@ -87,7 +93,7 @@ public:
     std::size_t queue_capacity() const noexcept { return queue_.capacity(); }
 
 private:
-    runtime::SpscRing<runtime::RawSerialChunk> queue_;
+    common::SpscRing<runtime::RawSerialChunk> queue_;
     std::mutex wait_mutex_;
     std::condition_variable wait_condition_;
     bool closed_ = false;

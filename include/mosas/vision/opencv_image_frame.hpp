@@ -1,3 +1,10 @@
+/**
+ * @file    opencv_image_frame.hpp
+ * @brief   声明领域图像帧与 OpenCV Mat 的适配接口。
+ * @details 提供 BGR8 图像视图和不复制像素的存储交接。
+ * @note    Mat 不拥有像素时，交接需提供外部存储的所有者。
+ */
+
 #ifndef MOSAS_VISION_OPENCV_IMAGE_FRAME_HPP
 #define MOSAS_VISION_OPENCV_IMAGE_FRAME_HPP
 

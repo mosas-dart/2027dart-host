@@ -1,3 +1,9 @@
+/**
+ * @file    opencv_vision_detector.hpp
+ * @brief   声明以 OpenCV 识别器实现的视觉检测端口。
+ * @details 将领域图像输入转给识别器，并返回领域检测结果。
+ */
+
 #ifndef MOSAS_VISION_OPENCV_VISION_DETECTOR_HPP
 #define MOSAS_VISION_OPENCV_VISION_DETECTOR_HPP
 

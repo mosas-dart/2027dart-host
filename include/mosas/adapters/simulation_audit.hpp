@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_audit.hpp
+ * @brief   声明仿真审计记录接口。
+ * @details 定义审计选项、会话元数据和事件记录接口，并提供审计健康状态。
+ */
+
 #pragma once
 #include <dart_sim_transport/protocol.hpp>
 #include <mosas/domain/algorithm_results.hpp>

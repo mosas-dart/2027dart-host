@@ -1,3 +1,9 @@
+/**
+ * @file    serial_test_support.hpp
+ * @brief   定义基于伪终端的串口测试夹具。
+ * @details 提供串口打开和控制帧读取辅助操作，测试无需连接真实设备。
+ */
+
 #ifndef MOSAS_TEST_SERIAL_SUPPORT_HPP
 #define MOSAS_TEST_SERIAL_SUPPORT_HPP
 #include <mosas/adapters/host_adapters.hpp>

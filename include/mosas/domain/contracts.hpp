@@ -1,3 +1,9 @@
+/**
+ * @file    contracts.hpp
+ * @brief   定义传感器、状态与命令的领域数据契约。
+ * @details 为 IMU 样本、目标观测、姿态和运行状态提供跨模块共用的表示。
+ */
+
 #ifndef MOSAS_DOMAIN_CONTRACTS_HPP
 #define MOSAS_DOMAIN_CONTRACTS_HPP
 

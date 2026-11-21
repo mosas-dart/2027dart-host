@@ -1,3 +1,9 @@
+/**
+ * @file    command_output_mapper.hpp
+ * @brief   定义命令输出映射端口。
+ * @details 声明命令映射、配置状态查询和重置接口。
+ */
+
 #ifndef MOSAS_PORTS_COMMAND_OUTPUT_MAPPER_HPP
 #define MOSAS_PORTS_COMMAND_OUTPUT_MAPPER_HPP
 #include <mosas/domain/command_output.hpp>

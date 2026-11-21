@@ -1,3 +1,9 @@
+/**
+ * @file    hard_sync_engine.hpp
+ * @brief   提供相机与 IMU 硬同步引擎的公共包含入口。
+ * @details 引入引擎接口及创建入口，并说明输入顺序与日志回调约束。
+ */
+
 #ifndef MOSAS_HARD_SYNC_HARD_SYNC_ENGINE_HPP
 #define MOSAS_HARD_SYNC_HARD_SYNC_ENGINE_HPP
 

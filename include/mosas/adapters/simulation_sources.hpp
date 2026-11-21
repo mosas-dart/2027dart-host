@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_sources.hpp
+ * @brief   声明仿真时钟和传感器数据源。
+ * @details 将仿真会话暴露为运行时可注入的时钟、IMU 和相机接口。
+ */
+
 #pragma once
 #include <mosas/adapters/simulation_session.hpp>
 #include <mosas/ports/clock.hpp>

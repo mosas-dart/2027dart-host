@@ -1,3 +1,9 @@
+/**
+ * @file    log_event.hpp
+ * @brief   定义运行时信息日志事件。
+ * @details 为异步日志记录器提供事件类别和可入队的事件数据。
+ */
+
 #ifndef MOSAS_RUNTIME_LOG_EVENT_HPP
 #define MOSAS_RUNTIME_LOG_EVENT_HPP
 

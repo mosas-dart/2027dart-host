@@ -1,3 +1,9 @@
+/**
+ * @file    rtsp_visualization_sink.hpp
+ * @brief   声明 RTSP 可视化输出端口的实现。
+ * @details 将处理后的帧转换为可视化图像并交给 RTSP 推流器。
+ */
+
 #ifndef MOSAS_OUTPUT_RTSP_VISUALIZATION_SINK_HPP
 #define MOSAS_OUTPUT_RTSP_VISUALIZATION_SINK_HPP
 

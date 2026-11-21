@@ -1,10 +1,16 @@
+/**
+ * @file    imu_stream_decoder.hpp
+ * @brief   声明 IMU 串口字节流解码器。
+ * @details 将分块接收的字节解码为 IMU 样本，并提供解析、序号缺口和丢样计数。
+ */
+
 #ifndef MOSAS_ADAPTERS_IMU_STREAM_DECODER_HPP
 #define MOSAS_ADAPTERS_IMU_STREAM_DECODER_HPP
 
 #include <mosas/runtime/imu_angular_velocity.hpp>
 #include <mosas/domain/sequence_time.hpp>
 #include <mosas/runtime/raw_serial_chunk.hpp>
-#include <mosas/runtime/spsc_ring.hpp>
+#include <mosas/common/spsc_ring.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -83,7 +89,7 @@ private:
 
     runtime::TimestampNs wire_byte_period_ns_ = 0;
     runtime::TimestampNs measurement_latency_ns_ = 0;
-    runtime::SpscRing<runtime::ImuAngularVelocitySample> output_queue_;
+    common::SpscRing<runtime::ImuAngularVelocitySample> output_queue_;
     std::array<std::uint8_t, kRawBufferSize> buffer_{};
     std::size_t buffered_size_ = 0;
     runtime::TimestampNs buffer_first_timestamp_ns_ = -1;

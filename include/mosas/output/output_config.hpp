@@ -1,3 +1,9 @@
+/**
+ * @file    output_config.hpp
+ * @brief   定义可视化和本地记录的输出配置。
+ * @details 包含输出模式及图像内存估算辅助函数。
+ */
+
 #ifndef MOSAS_OUTPUT_OUTPUT_CONFIG_HPP
 #define MOSAS_OUTPUT_OUTPUT_CONFIG_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    serial_port.hpp
+ * @brief   声明 POSIX 串口封装及配置。
+ * @details 提供串口打开、带超时的读写以及接收线程的回调接口。
+ */
+
 #ifndef SERIAL_PACKAGE_SERIAL_PORT_HPP
 #define SERIAL_PACKAGE_SERIAL_PORT_HPP
 

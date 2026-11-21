@@ -1,3 +1,9 @@
+/**
+ * @file    inertial_angle_los_filter.hpp
+ * @brief   声明惯性角视线滤波器。
+ * @details 提供滤波配置和视线变化率估计端口的实现。
+ */
+
 #ifndef MOSAS_GUIDANCE_INERTIAL_ANGLE_LOS_FILTER_HPP
 #define MOSAS_GUIDANCE_INERTIAL_ANGLE_LOS_FILTER_HPP
 

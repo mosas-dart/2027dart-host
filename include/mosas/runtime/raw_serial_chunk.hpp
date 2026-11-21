@@ -1,3 +1,9 @@
+/**
+ * @file    raw_serial_chunk.hpp
+ * @brief   定义串口接收路径中的原始字节块。
+ * @details 在接收缓冲与解码器之间传递字节数据及接收时间信息。
+ */
+
 #ifndef MOSAS_RUNTIME_RAW_SERIAL_CHUNK_HPP
 #define MOSAS_RUNTIME_RAW_SERIAL_CHUNK_HPP
 

@@ -1,3 +1,10 @@
+/**
+ * @file    local_video_recorder.hpp
+ * @brief   声明本地视频记录器。
+ * @details 将处理后的图像写入视频文件，支持连续记录与窗口记录。
+ * @note    依赖 OpenCV 视频 I/O。
+ */
+
 #ifndef MOSAS_OUTPUT_LOCAL_VIDEO_RECORDER_HPP
 #define MOSAS_OUTPUT_LOCAL_VIDEO_RECORDER_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    command_output_test_support.hpp
+ * @brief   提供命令输出相关测试的组装辅助函数。
+ * @details 构造测试用的时钟、状态、运行时依赖和命令映射绑定。
+ */
+
 #ifndef MOSAS_TEST_COMMAND_OUTPUT_SUPPORT_HPP
 #define MOSAS_TEST_COMMAND_OUTPUT_SUPPORT_HPP
 #include <mosas/guidance/command_output_mapper.hpp>

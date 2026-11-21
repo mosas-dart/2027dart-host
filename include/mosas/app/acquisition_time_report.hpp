@@ -1,3 +1,9 @@
+/**
+ * @file    acquisition_time_report.hpp
+ * @brief   声明采集时间诊断报告接口。
+ * @details 将采集序号时间模型的诊断结果写入调用方提供的输出流。
+ */
+
 #ifndef MOSAS_APP_ACQUISITION_TIME_REPORT_HPP
 #define MOSAS_APP_ACQUISITION_TIME_REPORT_HPP
 #include <mosas/domain/sequence_time.hpp>

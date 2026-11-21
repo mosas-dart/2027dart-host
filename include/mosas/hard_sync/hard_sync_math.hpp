@@ -1,3 +1,9 @@
+/**
+ * @file    hard_sync_math.hpp
+ * @brief   提供硬同步模块使用的数学辅助函数。
+ * @details 集中实现向量和四元数运算。
+ */
+
 #ifndef MOSAS_HARD_SYNC_HARD_SYNC_MATH_HPP
 #define MOSAS_HARD_SYNC_HARD_SYNC_MATH_HPP
 

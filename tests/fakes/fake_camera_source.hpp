@@ -1,3 +1,9 @@
+/**
+ * @file    fake_camera_source.hpp
+ * @brief   声明相机数据源的测试替身。
+ * @details 提供可控的帧输入、阻塞状态和取消行为供运行时测试使用。
+ */
+
 #ifndef MOSAS_TEST_FAKES_FAKE_CAMERA_SOURCE_HPP
 #define MOSAS_TEST_FAKES_FAKE_CAMERA_SOURCE_HPP
 

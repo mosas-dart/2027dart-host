@@ -1,3 +1,9 @@
+/**
+ * @file    legacy_flight_state_adapter.hpp
+ * @brief   声明旧版姿态估计器的飞行状态适配器。
+ * @details 将旧版估计结果转换为飞行状态端口使用的领域快照。
+ */
+
 #ifndef MOSAS_RUNTIME_LEGACY_FLIGHT_STATE_ADAPTER_HPP
 #define MOSAS_RUNTIME_LEGACY_FLIGHT_STATE_ADAPTER_HPP
 

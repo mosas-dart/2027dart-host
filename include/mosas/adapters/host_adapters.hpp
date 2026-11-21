@@ -1,3 +1,9 @@
+/**
+ * @file    host_adapters.hpp
+ * @brief   声明主机侧的 IMU 与命令输出适配器。
+ * @details 提供模拟 IMU 数据源，以及日志和串口两种命令输出实现。
+ */
+
 #ifndef MOSAS_ADAPTERS_HOST_ADAPTERS_HPP
 #define MOSAS_ADAPTERS_HOST_ADAPTERS_HPP
 

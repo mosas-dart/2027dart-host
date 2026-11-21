@@ -1,3 +1,9 @@
+/**
+ * @file    sequence_time.hpp
+ * @brief   声明基于采集序号的时间轴与同步状态。
+ * @details 提供序号推进、固定时间戳生成、采集同步状态及诊断统计。
+ */
+
 #ifndef MOSAS_DOMAIN_SEQUENCE_TIME_HPP
 #define MOSAS_DOMAIN_SEQUENCE_TIME_HPP
 

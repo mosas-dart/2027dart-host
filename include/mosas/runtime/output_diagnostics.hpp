@@ -1,3 +1,9 @@
+/**
+ * @file    output_diagnostics.hpp
+ * @brief   定义输出端口的诊断数据类型。
+ * @details 区分单个输出端的状态与运行时汇总的输出诊断。
+ */
+
 #ifndef MOSAS_RUNTIME_OUTPUT_DIAGNOSTICS_HPP
 #define MOSAS_RUNTIME_OUTPUT_DIAGNOSTICS_HPP
 

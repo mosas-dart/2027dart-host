@@ -1,3 +1,9 @@
+/**
+ * @file    output_ports.hpp
+ * @brief   定义运行时记录、可视化及日志输出端口。
+ * @details 统一输出组件的生命周期和数据接收接口，使运行时不依赖具体输出实现。
+ */
+
 #ifndef MOSAS_RUNTIME_OUTPUT_PORTS_HPP
 #define MOSAS_RUNTIME_OUTPUT_PORTS_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    attitude_history.hpp
+ * @brief   声明带时间戳的姿态历史缓冲。
+ * @details 提供姿态样本追加、按时间查找及重置接口。
+ */
+
 #ifndef MOSAS_RUNTIME_ATTITUDE_HISTORY_HPP
 #define MOSAS_RUNTIME_ATTITUDE_HISTORY_HPP
 

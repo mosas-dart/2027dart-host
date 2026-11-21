@@ -1,3 +1,9 @@
+/**
+ * @file    ballistic_png_guidance.hpp
+ * @brief   声明 BallisticPngGuidance 算法组件。
+ * @details 提供配置、校验及 GuidanceLaw 端口实现。
+ */
+
 #ifndef MOSAS_GUIDANCE_BALLISTIC_PNG_GUIDANCE_HPP
 #define MOSAS_GUIDANCE_BALLISTIC_PNG_GUIDANCE_HPP
 #include <mosas/guidance/png_calculation_trace.hpp>

@@ -1,3 +1,9 @@
+/**
+ * @file    vision_visualizer.hpp
+ * @brief   声明 OpenCV 图像上的视觉结果绘制接口。
+ * @details 在调用方提供的图像上绘制识别结果与叠加信息。
+ */
+
 #ifndef VISION_VISUALIZER_HPP
 #define VISION_VISUALIZER_HPP
 

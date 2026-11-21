@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_command_sink.hpp
+ * @brief   声明仿真命令输出适配器。
+ * @details 实现运行时命令输出接口，将命令提交给仿真会话并报告提交诊断。
+ */
+
 #pragma once
 #include <mosas/adapters/simulation_session.hpp>
 

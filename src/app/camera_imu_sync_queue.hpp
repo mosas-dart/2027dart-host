@@ -1,8 +1,14 @@
+/**
+ * @file    camera_imu_sync_queue.hpp
+ * @brief   定义同步采集记录的内部队列。
+ * @details 基于单生产者、单消费者队列传递记录，并跟踪最大队列深度及溢出错误。
+ */
+
 #ifndef MOSAS_APP_CAMERA_IMU_SYNC_QUEUE_HPP
 #define MOSAS_APP_CAMERA_IMU_SYNC_QUEUE_HPP
 
 #include <mosas/app/camera_imu_sync_session.hpp>
-#include <mosas/runtime/spsc_ring.hpp>
+#include <mosas/common/spsc_ring.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -41,7 +47,7 @@ public:
     std::size_t high_water() const noexcept { return high_water_; }
     std::uint64_t dropped() const noexcept { return dropped_; }
 private:
-    runtime::SpscRing<T> queue_;
+    common::SpscRing<T> queue_;
     std::atomic<CameraImuSyncError>& failure_;
     CameraImuSyncError overflow_;
     std::size_t high_water_ = 0;

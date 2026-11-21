@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_session.hpp
+ * @brief   声明仿真传输会话。
+ * @details 管理会话就绪、结束和错误状态，并为仿真适配器提供数据与时钟访问。
+ */
+
 #pragma once
 #include <dart_sim_transport/endpoint.hpp>
 #include <mosas/runtime/runtime_interfaces.hpp>

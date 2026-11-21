@@ -1,3 +1,9 @@
+/**
+ * @file    guidance_law.hpp
+ * @brief   定义制导算法端口。
+ * @details 约定算法输入及输出的计算接口，不绑定具体实现。
+ */
+
 #ifndef MOSAS_PORTS_GUIDANCE_LAW_HPP
 #define MOSAS_PORTS_GUIDANCE_LAW_HPP
 

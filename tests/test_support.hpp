@@ -1,3 +1,9 @@
+/**
+ * @file    test_support.hpp
+ * @brief   定义测试共用断言宏。
+ * @details 支持布尔条件和浮点近似比较，失败时报告源文件及行号。
+ */
+
 #ifndef MOSAS_TEST_SUPPORT_HPP
 #define MOSAS_TEST_SUPPORT_HPP
 

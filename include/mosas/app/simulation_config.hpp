@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_config.hpp
+ * @brief   定义仿真应用配置及加载接口。
+ * @details 在共用应用配置之外提供仿真入口需要的配置类型。
+ */
+
 #pragma once
 
 #include <mosas/app/app_config.hpp>

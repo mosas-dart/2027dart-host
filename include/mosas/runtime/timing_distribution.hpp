@@ -1,3 +1,9 @@
+/**
+ * @file    timing_distribution.hpp
+ * @brief   定义运行时耗时分布统计工具。
+ * @details 通过固定桶汇总样本，并给出平均值和近似百分位数。
+ */
+
 #ifndef MOSAS_RUNTIME_TIMING_DISTRIBUTION_HPP
 #define MOSAS_RUNTIME_TIMING_DISTRIBUTION_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    vision_recognizer.hpp
+ * @brief   声明基于 OpenCV 的图像识别器。
+ * @details 处理单帧图像并维护当前的搜索区域与跟踪状态。
+ */
+
 #ifndef VISION_RECOGNIZER_HPP
 #define VISION_RECOGNIZER_HPP
 

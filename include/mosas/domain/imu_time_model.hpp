@@ -1,3 +1,9 @@
+/**
+ * @file    imu_time_model.hpp
+ * @brief   声明 IMU 样本时间估算接口。
+ * @details 根据主机接收时刻与延迟补偿生成估算时间，不将其视为设备原始时间戳。
+ */
+
 #ifndef MOSAS_DOMAIN_IMU_TIME_MODEL_HPP
 #define MOSAS_DOMAIN_IMU_TIME_MODEL_HPP
 

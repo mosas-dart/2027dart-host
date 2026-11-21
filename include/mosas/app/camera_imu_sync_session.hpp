@@ -1,3 +1,9 @@
+/**
+ * @file    camera_imu_sync_session.hpp
+ * @brief   声明相机与 IMU 同步采集会话。
+ * @details 定义采集记录接口、结束原因、错误状态和会话汇总数据。
+ */
+
 #ifndef MOSAS_APP_CAMERA_IMU_SYNC_SESSION_HPP
 #define MOSAS_APP_CAMERA_IMU_SYNC_SESSION_HPP
 

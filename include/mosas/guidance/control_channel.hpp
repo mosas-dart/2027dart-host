@@ -1,3 +1,9 @@
+/**
+ * @file    control_channel.hpp
+ * @brief   定义控制通道选择枚举。
+ * @details 区分双通道、俯仰和偏航选项，供命令映射配置使用。
+ */
+
 #ifndef MOSAS_GUIDANCE_CONTROL_CHANNEL_HPP
 #define MOSAS_GUIDANCE_CONTROL_CHANNEL_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    rotation_validation.hpp
+ * @brief   定义旋转矩阵合法性检查工具。
+ * @details 供算法实现共享旋转矩阵的校验逻辑。
+ */
+
 #ifndef MOSAS_GUIDANCE_ROTATION_VALIDATION_HPP
 #define MOSAS_GUIDANCE_ROTATION_VALIDATION_HPP
 

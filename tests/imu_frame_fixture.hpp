@@ -1,3 +1,9 @@
+/**
+ * @file    imu_frame_fixture.hpp
+ * @brief   提供串口 IMU 测试帧构造工具。
+ * @details 生成带指定序号和校验值的测试帧，供协议及时间相关测试复用。
+ */
+
 #ifndef MOSAS_TEST_IMU_FRAME_FIXTURE_HPP
 #define MOSAS_TEST_IMU_FRAME_FIXTURE_HPP
 

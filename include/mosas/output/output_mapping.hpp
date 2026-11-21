@@ -1,3 +1,9 @@
+/**
+ * @file    output_mapping.hpp
+ * @brief   声明运行时结果到可视化数据的转换接口。
+ * @details 为视频记录和 RTSP 可视化复用姿态角及叠加数据转换。
+ */
+
 #ifndef MOSAS_OUTPUT_OUTPUT_MAPPING_HPP
 #define MOSAS_OUTPUT_OUTPUT_MAPPING_HPP
 

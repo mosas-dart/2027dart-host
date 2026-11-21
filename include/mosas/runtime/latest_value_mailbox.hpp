@@ -1,3 +1,9 @@
+/**
+ * @file    latest_value_mailbox.hpp
+ * @brief   定义优先交付最新值的邮箱。
+ * @details 消费者取走最新的已发布值，较旧值会被丢弃并计数。
+ */
+
 #ifndef MOSAS_RUNTIME_LATEST_VALUE_MAILBOX_HPP
 #define MOSAS_RUNTIME_LATEST_VALUE_MAILBOX_HPP
 

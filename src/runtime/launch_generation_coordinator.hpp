@@ -1,3 +1,9 @@
+/**
+ * @file    launch_generation_coordinator.hpp
+ * @brief   定义运行时代际切换协调器。
+ * @details 同步代际更新与命令输出端的有效代际状态。
+ */
+
 #ifndef MOSAS_RUNTIME_LAUNCH_GENERATION_COORDINATOR_HPP
 #define MOSAS_RUNTIME_LAUNCH_GENERATION_COORDINATOR_HPP
 

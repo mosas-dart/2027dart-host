@@ -1,3 +1,9 @@
+/**
+ * @file    imu_angular_velocity.hpp
+ * @brief   定义运行时接收的 IMU 样本。
+ * @details 保存角速度、加速度及样本时间信息。
+ */
+
 #ifndef MOSAS_RUNTIME_IMU_ANGULAR_VELOCITY_HPP
 #define MOSAS_RUNTIME_IMU_ANGULAR_VELOCITY_HPP
 

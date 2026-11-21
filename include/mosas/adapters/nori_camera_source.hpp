@@ -1,3 +1,10 @@
+/**
+ * @file    nori_camera_source.hpp
+ * @brief   声明基于 Nori SDK 的相机数据源。
+ * @details 提供相机配置、图像采集及采集时间诊断。
+ * @note    依赖 Nori 相机 SDK 和 OpenCV。
+ */
+
 #ifndef MOSAS_ADAPTERS_NORI_CAMERA_SOURCE_HPP
 #define MOSAS_ADAPTERS_NORI_CAMERA_SOURCE_HPP
 

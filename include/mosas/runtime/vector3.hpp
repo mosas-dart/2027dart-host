@@ -1,3 +1,9 @@
+/**
+ * @file    vector3.hpp
+ * @brief   定义运行时使用的三分量向量值类型。
+ * @details 为 IMU 和姿态相关代码提供不带坐标系或单位标签的向量存储。
+ */
+
 #ifndef MOSAS_RUNTIME_VECTOR3_HPP
 #define MOSAS_RUNTIME_VECTOR3_HPP
 

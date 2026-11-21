@@ -1,3 +1,9 @@
+/**
+ * @file    fake_algorithm_ports.hpp
+ * @brief   定义算法端口的测试替身。
+ * @details 允许测试预置返回结果并检查算法调用行为。
+ */
+
 #ifndef MOSAS_TEST_FAKES_FAKE_ALGORITHM_PORTS_HPP
 #define MOSAS_TEST_FAKES_FAKE_ALGORITHM_PORTS_HPP
 

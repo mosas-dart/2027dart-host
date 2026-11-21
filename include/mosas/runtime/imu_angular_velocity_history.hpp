@@ -1,3 +1,9 @@
+/**
+ * @file    imu_angular_velocity_history.hpp
+ * @brief   声明带时间戳的 IMU 角速度历史缓冲。
+ * @details 提供样本追加、按时间查找及重置接口。
+ */
+
 #ifndef MOSAS_RUNTIME_IMU_ANGULAR_VELOCITY_HISTORY_HPP
 #define MOSAS_RUNTIME_IMU_ANGULAR_VELOCITY_HISTORY_HPP
 

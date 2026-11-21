@@ -1,3 +1,9 @@
+/**
+ * @file    vision_detector.hpp
+ * @brief   定义视觉检测算法端口。
+ * @details 通过领域图像视图接收图像，返回检测结果，不依赖具体的图像库。
+ */
+
 #ifndef MOSAS_PORTS_VISION_DETECTOR_HPP
 #define MOSAS_PORTS_VISION_DETECTOR_HPP
 

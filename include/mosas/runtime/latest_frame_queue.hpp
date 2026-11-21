@@ -1,3 +1,9 @@
+/**
+ * @file    latest_frame_queue.hpp
+ * @brief   定义优先保留新帧的有界队列。
+ * @details 队列满时淘汰最旧元素，并支持阻塞读取和关闭唤醒。
+ */
+
 #ifndef MOSAS_LATEST_FRAME_QUEUE_HPP
 #define MOSAS_LATEST_FRAME_QUEUE_HPP
 

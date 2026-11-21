@@ -1,3 +1,9 @@
+/**
+ * @file    algorithm_results.hpp
+ * @brief   定义算法端口使用的输入和结果类型。
+ * @details 包括相机内参、视觉检测结果、视线估计、算法诊断和叠加信息。
+ */
+
 #ifndef MOSAS_DOMAIN_ALGORITHM_RESULTS_HPP
 #define MOSAS_DOMAIN_ALGORITHM_RESULTS_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    camera_imu_sync_sources.hpp
+ * @brief   声明同步采集使用的相机与 IMU 端口组装接口。
+ * @details 将采集会话与运行时数据源连接，供同步标定入口使用。
+ */
+
 #ifndef MOSAS_APP_CAMERA_IMU_SYNC_SOURCES_HPP
 #define MOSAS_APP_CAMERA_IMU_SYNC_SOURCES_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    telemetry_csv_recorder.hpp
+ * @brief   声明帧级遥测 CSV 记录器。
+ * @details 支持连续记录和窗口内记录，与本地视频记录共用会话状态。
+ */
+
 #ifndef MOSAS_OUTPUT_TELEMETRY_CSV_RECORDER_HPP
 #define MOSAS_OUTPUT_TELEMETRY_CSV_RECORDER_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    output_factory.hpp
+ * @brief   声明运行时输出端口的组装接口。
+ * @details 根据应用配置组装记录、可视化和日志等输出组件。
+ */
+
 #ifndef MOSAS_APP_OUTPUT_FACTORY_HPP
 #define MOSAS_APP_OUTPUT_FACTORY_HPP
 

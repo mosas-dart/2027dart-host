@@ -1,3 +1,9 @@
+/**
+ * @file    command_output.hpp
+ * @brief   定义命令映射与发送结果的数据类型。
+ * @details 区分映射上下文、映射结果和最终发送状态快照。
+ */
+
 #ifndef MOSAS_DOMAIN_COMMAND_OUTPUT_HPP
 #define MOSAS_DOMAIN_COMMAND_OUTPUT_HPP
 #include <mosas/domain/contracts.hpp>

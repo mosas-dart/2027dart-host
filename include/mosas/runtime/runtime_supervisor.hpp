@@ -1,3 +1,9 @@
+/**
+ * @file    runtime_supervisor.hpp
+ * @brief   声明运行时总协调器。
+ * @details 定义运行配置、注入依赖和诊断类型，并提供启动、取消和停止接口。
+ */
+
 #ifndef MOSAS_RUNTIME_RUNTIME_SUPERVISOR_HPP
 #define MOSAS_RUNTIME_RUNTIME_SUPERVISOR_HPP
 
@@ -139,8 +145,8 @@ public:
     RuntimeTiming timing() const;
     /** @brief 获取各独立输出 sink 的状态和丢弃/故障诊断。 @return 输出诊断快照。 */
     RuntimeOutputDiagnostics output_diagnostics() const;
-    /** @brief 获取底层硬件触发同步引擎。 @return 引擎共享指针。 */
-    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine() const noexcept;
+    /** @brief 读取硬件触发同步诊断。 @return 当前诊断快照。 */
+    hard_sync::HardSyncDiagnostics hard_sync_diagnostics() const noexcept;
 
 private:
     struct Impl;

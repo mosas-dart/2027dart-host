@@ -1,3 +1,9 @@
+/**
+ * @file    command_output_mapper.hpp
+ * @brief   声明命令输出映射器及其配置。
+ * @details 实现运行时命令映射端口，包含映射和调试选项。
+ */
+
 #ifndef MOSAS_GUIDANCE_COMMAND_OUTPUT_MAPPER_HPP
 #define MOSAS_GUIDANCE_COMMAND_OUTPUT_MAPPER_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    time.hpp
+ * @brief   定义传感器时间及其元数据。
+ * @details 用时钟域、时间来源和质量标记区分不同来源的时间戳。
+ */
+
 #ifndef MOSAS_DOMAIN_TIME_HPP
 #define MOSAS_DOMAIN_TIME_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    clock.hpp
+ * @brief   定义可注入的单调时钟端口。
+ * @details 声明纳秒读数和时钟域查询接口。
+ */
+
 #ifndef MOSAS_PORTS_CLOCK_HPP
 #define MOSAS_PORTS_CLOCK_HPP
 

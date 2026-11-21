@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_runner.hpp
+ * @brief   声明仿真运行会话的协调器。
+ * @details 管理会话启停，并向应用入口提供运行状态、时序和输出诊断。
+ */
+
 #pragma once
 #include <mosas/app/simulation_config.hpp>
 #include <mosas/adapters/simulation_sources.hpp>

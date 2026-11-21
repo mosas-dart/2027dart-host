@@ -1,3 +1,9 @@
+/**
+ * @file    runtime_value_helpers.hpp
+ * @brief   定义运行时内部的状态和时间值辅助函数。
+ * @details 统一数据源状态的文本表示以及传感器时间元数据的一致性检查。
+ */
+
 #ifndef MOSAS_RUNTIME_VALUE_HELPERS_HPP
 #define MOSAS_RUNTIME_VALUE_HELPERS_HPP
 

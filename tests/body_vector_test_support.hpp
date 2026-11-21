@@ -1,3 +1,9 @@
+/**
+ * @file    body_vector_test_support.hpp
+ * @brief   提供坐标系与向量相关测试的辅助函数。
+ * @details 生成测试姿态和方向向量，供多个测试复用。
+ */
+
 #ifndef MOSAS_BODY_VECTOR_TEST_SUPPORT_HPP
 #define MOSAS_BODY_VECTOR_TEST_SUPPORT_HPP
 

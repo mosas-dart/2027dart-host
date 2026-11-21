@@ -1,3 +1,9 @@
+/**
+ * @file    runtime_interfaces.hpp
+ * @brief   定义运行时与外部设备适配器之间的接口。
+ * @details 声明相机、IMU、命令输出端口以及采集结果和诊断类型。
+ */
+
 #ifndef MOSAS_RUNTIME_INTERFACES_HPP
 #define MOSAS_RUNTIME_INTERFACES_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    los_estimator.hpp
+ * @brief   定义视线估计算法端口。
+ * @details 约定如何由视觉观测生成带坐标系标记的视线估计结果。
+ */
+
 #ifndef MOSAS_PORTS_LOS_ESTIMATOR_HPP
 #define MOSAS_PORTS_LOS_ESTIMATOR_HPP
 

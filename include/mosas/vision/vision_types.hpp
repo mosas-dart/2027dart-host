@@ -1,3 +1,9 @@
+/**
+ * @file    vision_types.hpp
+ * @brief   定义视觉识别和可视化共享的数据类型。
+ * @details 包括图像区域、颜色阈值、检测结果和叠加数据。
+ */
+
 #ifndef VISION_TYPES_HPP
 #define VISION_TYPES_HPP
 

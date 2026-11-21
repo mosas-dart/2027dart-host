@@ -1,3 +1,9 @@
+/**
+ * @file    frame_rate_meter.hpp
+ * @brief   定义滚动窗口帧率统计器。
+ * @details 按稳态时钟统计最近一秒的帧到达速率。
+ */
+
 #ifndef MOSAS_FRAME_RATE_METER_HPP
 #define MOSAS_FRAME_RATE_METER_HPP
 

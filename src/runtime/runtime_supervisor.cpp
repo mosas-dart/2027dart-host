@@ -21,6 +21,83 @@
 #include <utility>
 
 namespace mosas::runtime {
+
+// RuntimeSupervisor 的私有状态和组件所有权。
+struct RuntimeSupervisor::Impl {
+    enum class LifecycleState {
+        idle,
+        starting,
+        start_cancelled,
+        running,
+        stopping,
+        stopped,
+    };
+
+    Impl(std::unique_ptr<ImuSource> imu_source,
+         std::unique_ptr<CameraSource> camera_source,
+         std::unique_ptr<CommandSink> command_sink,
+         const RuntimeSupervisorConfig& config,
+         RuntimeSupervisorDependencies dependencies,
+         RuntimeOutputPorts output_ports);
+
+    bool start();
+    void cancel() noexcept;
+    void stop() noexcept;
+    bool running() const noexcept;
+    bool faulted() const noexcept;
+    std::string last_error() const;
+    std::optional<ImuStateSnapshot> latest_state() const;
+    RuntimeStatistics statistics() const;
+    RuntimeTiming timing() const;
+    RuntimeOutputDiagnostics output_diagnostics() const;
+    hard_sync::HardSyncDiagnostics hard_sync_diagnostics() const noexcept {
+        return hard_sync_engine_->diagnostics();
+    }
+
+private:
+    bool validate_dependencies() const;
+    bool startup_cancelled() const noexcept;
+    void stop_locked() noexcept;
+    void request_cancellation(bool cancel_command_sink) noexcept;
+    void cancel_components() noexcept;
+    void cancel_sources() noexcept;
+    void record_timing(OutputDispatchTimingStage stage,
+                       std::chrono::steady_clock::duration duration) noexcept;
+    void log(const std::string& message);
+    void set_error(const std::string& message);
+    void set_fault(const std::string& message);
+
+    std::unique_ptr<CommandSink> command_sink_;
+    std::unique_ptr<ports::IMonotonicClock> monotonic_clock_;
+    std::unique_ptr<LaunchGenerationCoordinator> generation_coordinator_;
+    std::shared_ptr<domain::AcquisitionSync> acquisition_sync_;
+    std::unique_ptr<OutputDispatcher> output_dispatcher_;
+    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
+    std::unique_ptr<ImuPipeline> imu_pipeline_;
+    std::unique_ptr<FramePipeline> frame_pipeline_;
+    RuntimeSupervisorConfig config_;
+    bool output_bound_ = false;
+    std::unique_ptr<IAsyncLogger> logger_;
+    std::atomic<bool> logger_running_{false};
+
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> running_{false};
+    std::atomic<bool> faulted_{false};
+    std::atomic<bool> cancel_requested_{false};
+    std::atomic<bool> command_cancel_requested_{false};
+    std::atomic<LifecycleState> lifecycle_state_{LifecycleState::idle};
+    std::atomic<std::uint32_t> active_cancel_calls_{0};
+    mutable std::mutex lifecycle_mutex_;
+
+    FrameRateMeter output_fps_meter_;
+    mutable std::mutex timing_mutex_;
+    TimingDistribution output_queue_wait_timing_;
+    TimingDistribution output_queue_delay_timing_;
+    TimingDistribution output_timing_;
+    mutable std::mutex error_mutex_;
+    std::string last_error_;
+};
+
 namespace {
 
 class FlightStateEstimatorHardSyncAdapter final : public hard_sync::IHardSyncEngine {
@@ -196,90 +273,7 @@ private:
 
 }  // namespace
 
-struct RuntimeSupervisor::Impl {
-    enum class LifecycleState {
-        idle,
-        starting,
-        start_cancelled,
-        running,
-        stopping,
-        stopped,
-    };
-
-    Impl(std::unique_ptr<ImuSource> imu_source,
-         std::unique_ptr<CameraSource> camera_source,
-         std::unique_ptr<CommandSink> command_sink,
-         const RuntimeSupervisorConfig& config,
-         RuntimeSupervisorDependencies dependencies,
-         RuntimeOutputPorts output_ports);
-
-    bool start();
-    void cancel() noexcept;
-    void stop() noexcept;
-    bool running() const noexcept;
-    bool faulted() const noexcept;
-    std::string last_error() const;
-    std::optional<ImuStateSnapshot> latest_state() const;
-    RuntimeStatistics statistics() const;
-    RuntimeTiming timing() const;
-    RuntimeOutputDiagnostics output_diagnostics() const;
-    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine() const noexcept {
-        return hard_sync_engine_;
-    }
-
-private:
-    bool validate_dependencies() const;
-    bool startup_cancelled() const noexcept;
-    void stop_locked() noexcept;
-    void request_cancellation(bool cancel_command_sink) noexcept;
-    void cancel_components() noexcept;
-    void cancel_sources() noexcept;
-    enum class TimingStage {
-        output_queue_wait,
-        output_queue_delay,
-        output,
-    };
-
-    struct TimingAccumulator {
-        TimingDistribution distribution;
-    };
-
-    void record_timing(TimingStage stage,
-                       std::chrono::steady_clock::duration duration) noexcept;
-    void log(const std::string& message);
-    void set_error(const std::string& message);
-    void set_fault(const std::string& message);
-
-    std::unique_ptr<CommandSink> command_sink_;
-    std::unique_ptr<ports::IMonotonicClock> monotonic_clock_;
-    std::unique_ptr<LaunchGenerationCoordinator> generation_coordinator_;
-    std::shared_ptr<domain::AcquisitionSync> acquisition_sync_;
-    std::unique_ptr<OutputDispatcher> output_dispatcher_;
-    std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
-    std::unique_ptr<ImuPipeline> imu_pipeline_;
-    std::unique_ptr<FramePipeline> frame_pipeline_;
-    RuntimeSupervisorConfig config_;
-    bool output_bound_ = false;
-    std::unique_ptr<IAsyncLogger> logger_;
-    std::atomic<bool> logger_running_{false};
-
-    std::atomic<bool> stop_requested_{false};
-    std::atomic<bool> running_{false};
-    std::atomic<bool> faulted_{false};
-    std::atomic<bool> cancel_requested_{false};
-    std::atomic<bool> command_cancel_requested_{false};
-    std::atomic<LifecycleState> lifecycle_state_{LifecycleState::idle};
-    std::atomic<std::uint32_t> active_cancel_calls_{0};
-    mutable std::mutex lifecycle_mutex_;
-
-    FrameRateMeter output_fps_meter_;
-    mutable std::mutex timing_mutex_;
-    TimingAccumulator output_queue_wait_timing_;
-    TimingAccumulator output_queue_delay_timing_;
-    TimingAccumulator output_timing_;
-    mutable std::mutex error_mutex_;
-    std::string last_error_;
-};
+// 组件组装
 
 /**
  * @brief 组装运行时组件，绑定共享采集同步、起飞代际和跨流水线回调。
@@ -307,6 +301,7 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     acquisition_sync_ = std::make_shared<domain::AcquisitionSync>(acquisition_mask);
     if (camera_source) camera_source->bind_acquisition_sync(acquisition_sync_);
     if (imu_source) imu_source->bind_acquisition_sync(acquisition_sync_);
+
     OutputDispatcherCallbacks callbacks;
     callbacks.stop_requested = [this] { return stop_requested_.load(); };
     callbacks.active_generation = [this] {
@@ -318,17 +313,7 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     callbacks.record_timing =
         [this](OutputDispatchTimingStage stage,
                std::chrono::steady_clock::duration duration) {
-            switch (stage) {
-                case OutputDispatchTimingStage::queue_wait:
-                    record_timing(TimingStage::output_queue_wait, duration);
-                    break;
-                case OutputDispatchTimingStage::queue_delay:
-                    record_timing(TimingStage::output_queue_delay, duration);
-                    break;
-                case OutputDispatchTimingStage::publish:
-                    record_timing(TimingStage::output, duration);
-                    break;
-            }
+            record_timing(stage, duration);
         };
     callbacks.record_published_frame = [this] { output_fps_meter_.record(); };
     callbacks.request_rearm = [this] {
@@ -354,6 +339,7 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     imu_callbacks.report_fault = [this](std::string message) {
         set_fault(message);
     };
+
     if (dependencies.hard_sync_engine != nullptr) {
         hard_sync_engine_ = std::move(dependencies.hard_sync_engine);
     } else if (dependencies.flight_state_estimator != nullptr) {
@@ -401,6 +387,8 @@ bool RuntimeSupervisor::Impl::validate_dependencies() const {
            frame_pipeline_ != nullptr && frame_pipeline_->valid() &&
            command_sink_ != nullptr && monotonic_clock_ != nullptr && output_bound_;
 }
+
+// 启动、取消与停止
 
 /**
  * @brief 在生命周期锁内按依赖顺序启动组件，部分启动失败或取消时统一回滚。
@@ -628,6 +616,17 @@ void RuntimeSupervisor::Impl::cancel_components() noexcept {
     cancel_sources();
 }
 
+void RuntimeSupervisor::Impl::cancel_sources() noexcept {
+    if (imu_pipeline_ != nullptr) {
+        imu_pipeline_->cancel_source();
+    }
+    if (frame_pipeline_ != nullptr) {
+        frame_pipeline_->cancel_source();
+    }
+}
+
+// 状态与诊断
+
 bool RuntimeSupervisor::Impl::running() const noexcept {
     return running_.load();
 }
@@ -667,8 +666,8 @@ RuntimeOutputDiagnostics RuntimeSupervisor::Impl::output_diagnostics() const {
 RuntimeTiming RuntimeSupervisor::Impl::timing() const {
     RuntimeTiming result = frame_pipeline_->timing();
     std::lock_guard<std::mutex> lock(timing_mutex_);
-    const auto to_stage = [](const TimingAccumulator& accumulator) {
-        const auto summary = accumulator.distribution.summary();
+    const auto to_stage = [](const TimingDistribution& distribution) {
+        const auto summary = distribution.summary();
         constexpr double kNanosecondsPerMillisecond = 1e6;
         return RuntimeTimingStage{
             summary.samples,
@@ -692,7 +691,8 @@ RuntimeTiming RuntimeSupervisor::Impl::timing() const {
  * @param duration 单次耗时；负值不计入分布，非负值转换为纳秒记录。
  */
 void RuntimeSupervisor::Impl::record_timing(
-    TimingStage stage, std::chrono::steady_clock::duration duration) noexcept {
+    OutputDispatchTimingStage stage,
+    std::chrono::steady_clock::duration duration) noexcept {
     const auto duration_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
     if (duration_ns < 0) {
@@ -700,21 +700,21 @@ void RuntimeSupervisor::Impl::record_timing(
     }
 
     std::lock_guard<std::mutex> lock(timing_mutex_);
-    TimingAccumulator* accumulator = nullptr;
+    const auto sample_ns = static_cast<std::uint64_t>(duration_ns);
     switch (stage) {
-        case TimingStage::output_queue_wait:
-            accumulator = &output_queue_wait_timing_;
+        case OutputDispatchTimingStage::queue_wait:
+            output_queue_wait_timing_.record_ns(sample_ns);
             break;
-        case TimingStage::output_queue_delay:
-            accumulator = &output_queue_delay_timing_;
+        case OutputDispatchTimingStage::queue_delay:
+            output_queue_delay_timing_.record_ns(sample_ns);
             break;
-        case TimingStage::output:
-            accumulator = &output_timing_;
+        case OutputDispatchTimingStage::publish:
+            output_timing_.record_ns(sample_ns);
             break;
     }
-    accumulator->distribution.record_ns(
-        static_cast<std::uint64_t>(duration_ns));
 }
+
+// 日志与故障报告
 
 /**
  * @brief 将带运行时前缀和时间戳的文本提交给异步日志端口。
@@ -778,14 +778,7 @@ void RuntimeSupervisor::Impl::set_fault(const std::string& message) {
     output_dispatcher_->close_queue();
 }
 
-void RuntimeSupervisor::Impl::cancel_sources() noexcept {
-    if (imu_pipeline_ != nullptr) {
-        imu_pipeline_->cancel_source();
-    }
-    if (frame_pipeline_ != nullptr) {
-        frame_pipeline_->cancel_source();
-    }
-}
+// 公开接口
 
 RuntimeSupervisor::RuntimeSupervisor(
     std::unique_ptr<ImuSource> imu_source,
@@ -819,8 +812,8 @@ RuntimeTiming RuntimeSupervisor::timing() const { return impl_->timing(); }
 RuntimeOutputDiagnostics RuntimeSupervisor::output_diagnostics() const {
     return impl_->output_diagnostics();
 }
-std::shared_ptr<hard_sync::IHardSyncEngine> RuntimeSupervisor::hard_sync_engine() const noexcept {
-    return impl_->hard_sync_engine();
+hard_sync::HardSyncDiagnostics RuntimeSupervisor::hard_sync_diagnostics() const noexcept {
+    return impl_->hard_sync_diagnostics();
 }
 
 }  // namespace mosas::runtime

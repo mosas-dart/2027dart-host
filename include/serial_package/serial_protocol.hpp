@@ -1,3 +1,9 @@
+/**
+ * @file    serial_protocol.hpp
+ * @brief   声明串口 IMU 帧和控制帧的协议接口。
+ * @details 定义帧值类型及编解码、校验所需的接口。
+ */
+
 #ifndef SERIAL_PACKAGE_SERIAL_PROTOCOL_HPP
 #define SERIAL_PACKAGE_SERIAL_PROTOCOL_HPP
 

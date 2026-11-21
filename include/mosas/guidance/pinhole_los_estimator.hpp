@@ -1,3 +1,9 @@
+/**
+ * @file    pinhole_los_estimator.hpp
+ * @brief   声明针孔相机模型的视线估计器。
+ * @details 实现视线估计端口，将图像观测表示为视线估计结果。
+ */
+
 #ifndef MOSAS_GUIDANCE_PINHOLE_LOS_ESTIMATOR_HPP
 #define MOSAS_GUIDANCE_PINHOLE_LOS_ESTIMATOR_HPP
 

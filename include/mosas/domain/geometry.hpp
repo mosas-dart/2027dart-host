@@ -1,3 +1,9 @@
+/**
+ * @file    geometry.hpp
+ * @brief   定义带坐标系及单位标签的几何类型。
+ * @details 通过类型区分不同坐标系和物理单位的向量及旋转。
+ */
+
 #ifndef MOSAS_DOMAIN_GEOMETRY_HPP
 #define MOSAS_DOMAIN_GEOMETRY_HPP
 

@@ -1,6 +1,6 @@
 #include <mosas/app/simulation_config.hpp>
 
-#include "config_parsing.hpp"
+#include "../app/config_parsing.hpp"
 
 #include <cmath>
 #include <limits>

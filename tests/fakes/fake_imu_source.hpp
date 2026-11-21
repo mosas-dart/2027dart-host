@@ -1,3 +1,9 @@
+/**
+ * @file    fake_imu_source.hpp
+ * @brief   声明 IMU 数据源的测试替身。
+ * @details 允许测试主动推入样本，并观测等待和停止行为。
+ */
+
 #ifndef MOSAS_TEST_FAKES_FAKE_IMU_SOURCE_HPP
 #define MOSAS_TEST_FAKES_FAKE_IMU_SOURCE_HPP
 

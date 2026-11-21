@@ -1,3 +1,9 @@
+/**
+ * @file    rtsp_streamer.hpp
+ * @brief   声明 RTSP 视频推流器。
+ * @details 定义推流配置、图像输入和推流生命周期接口。
+ */
+
 #pragma once
 
 #include <cstdint>

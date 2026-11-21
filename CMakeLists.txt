@@ -135,7 +135,7 @@ if(MOSAS_BUILD_APPLICATION OR MOSAS_BUILD_OPENCV_ADAPTERS)
         src/app/camera_imu_sync_session.cpp
         src/app/camera_imu_sync_sources.cpp
         src/app/config_parsing.cpp
-        src/app/simulation_config.cpp
+        src/simulation/simulation_config.cpp
         src/app/default_guidance_algorithms.cpp
         src/app/output_factory.cpp
     )
@@ -149,16 +149,16 @@ if(MOSAS_BUILD_SIMULATION_APPLICATION)
     endif()
     find_package(dart_sim_transport REQUIRED CONFIG)
     add_library(mosas_simulation STATIC
-        src/adapters/simulation_session.cpp
-        src/adapters/simulation_sources.cpp
-        src/adapters/simulation_command_sink.cpp
-        src/adapters/simulation_vision_audit.cpp
-        src/adapters/simulation_audit.cpp
-        src/app/simulation_runner.cpp
-        src/app/simulation_contract.cpp)
+        src/simulation/simulation_session.cpp
+        src/simulation/simulation_sources.cpp
+        src/simulation/simulation_command_sink.cpp
+        src/simulation/simulation_vision_audit.cpp
+        src/simulation/simulation_audit.cpp
+        src/simulation/simulation_runner.cpp
+        src/simulation/simulation_contract.cpp)
     configure_mosas_target(mosas_simulation)
     target_link_libraries(mosas_simulation PUBLIC mosas_app_core dart_sim_transport::dart_sim_transport)
-    add_executable(mosas_simulation_app main/mosas_simulation_app.cpp)
+    add_executable(mosas_simulation_app src/simulation/mosas_simulation_app.cpp)
     configure_mosas_target(mosas_simulation_app)
     target_link_libraries(mosas_simulation_app PRIVATE mosas_simulation)
     install(TARGETS mosas_simulation_app RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -391,12 +391,6 @@ if(BUILD_TESTING)
     configure_mosas_target(test_hard_sync)
     target_link_libraries(test_hard_sync PRIVATE mosas_hard_sync)
     add_test(NAME test_hard_sync COMMAND test_hard_sync)
-
-    add_executable(hard_sync_config_test tests/hard_sync_config_test.cpp)
-    configure_mosas_target(hard_sync_config_test)
-    target_compile_definitions(hard_sync_config_test PRIVATE MOSAS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-    target_link_libraries(hard_sync_config_test PRIVATE mosas_app_core)
-    add_test(NAME hard_sync_config_test COMMAND hard_sync_config_test)
 
     add_executable(imu_time_model_test
         tests/imu_time_model_test.cpp
@@ -636,6 +630,12 @@ if(BUILD_TESTING)
     endif()
 
     if(TARGET mosas_app_core)
+        add_executable(hard_sync_config_test tests/hard_sync_config_test.cpp)
+        configure_mosas_target(hard_sync_config_test)
+        target_compile_definitions(hard_sync_config_test PRIVATE MOSAS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+        target_link_libraries(hard_sync_config_test PRIVATE mosas_app_core)
+        add_test(NAME hard_sync_config_test COMMAND hard_sync_config_test)
+
         add_executable(acquisition_time_report_test tests/acquisition_time_report_test.cpp)
         configure_mosas_target(acquisition_time_report_test)
         target_link_libraries(acquisition_time_report_test PRIVATE mosas_app_core)

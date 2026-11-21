@@ -1,3 +1,9 @@
+/**
+ * @file    local_recording_session.hpp
+ * @brief   声明本地视频与遥测共用的记录会话。
+ * @details 管理各输出的文件路径、记录窗口和重新准备请求。
+ */
+
 #ifndef MOSAS_OUTPUT_LOCAL_RECORDING_SESSION_HPP
 #define MOSAS_OUTPUT_LOCAL_RECORDING_SESSION_HPP
 

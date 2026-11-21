@@ -1,3 +1,9 @@
+/**
+ * @file    simulation_contract.hpp
+ * @brief   声明仿真握手元数据的校验接口。
+ * @details 检查仿真传输层报告的传感器与会话参数是否符合应用配置。
+ */
+
 #pragma once
 #include <mosas/app/app_config.hpp>
 #include <dart_sim_transport/endpoint.hpp>

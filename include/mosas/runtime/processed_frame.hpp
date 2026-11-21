@@ -1,3 +1,9 @@
+/**
+ * @file    processed_frame.hpp
+ * @brief   定义处理完成后交付输出端的帧快照。
+ * @details 将图像、处理结果及相关发送凭据放在同一份快照中。
+ */
+
 #ifndef MOSAS_RUNTIME_PROCESSED_FRAME_HPP
 #define MOSAS_RUNTIME_PROCESSED_FRAME_HPP
 

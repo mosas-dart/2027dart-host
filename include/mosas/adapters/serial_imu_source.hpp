@@ -1,3 +1,9 @@
+/**
+ * @file    serial_imu_source.hpp
+ * @brief   声明串口 IMU 数据源。
+ * @details 连接串口接收缓冲与流解码器，向运行时提供 IMU 样本及诊断。
+ */
+
 #ifndef MOSAS_ADAPTERS_SERIAL_IMU_SOURCE_HPP
 #define MOSAS_ADAPTERS_SERIAL_IMU_SOURCE_HPP
 

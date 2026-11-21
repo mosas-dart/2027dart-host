@@ -1,3 +1,9 @@
+/**
+ * @file    imu_pipeline.hpp
+ * @brief   声明运行时 IMU 处理流水线。
+ * @details 管理 IMU 采集线程，并提供最新状态、历史查询及诊断。
+ */
+
 #ifndef MOSAS_RUNTIME_IMU_PIPELINE_HPP
 #define MOSAS_RUNTIME_IMU_PIPELINE_HPP
 

@@ -1,3 +1,9 @@
+/**
+ * @file    frame_pipeline.hpp
+ * @brief   声明运行时相机帧处理流水线。
+ * @details 管理采集和处理线程，并把处理后的帧交给输出调度器。
+ */
+
 #ifndef MOSAS_RUNTIME_FRAME_PIPELINE_HPP
 #define MOSAS_RUNTIME_FRAME_PIPELINE_HPP
 

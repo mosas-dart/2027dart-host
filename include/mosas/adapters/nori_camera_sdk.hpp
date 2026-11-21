@@ -1,3 +1,10 @@
+/**
+ * @file    nori_camera_sdk.hpp
+ * @brief   封装 Nori 相机 SDK 的调用边界。
+ * @details 声明 SDK 调用接口、生产实现及初始化会话。
+ * @note    依赖 Nori_Xvision_API。
+ */
+
 #ifndef MOSAS_ADAPTERS_NORI_CAMERA_SDK_HPP
 #define MOSAS_ADAPTERS_NORI_CAMERA_SDK_HPP
 

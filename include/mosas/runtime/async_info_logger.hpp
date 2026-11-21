@@ -1,10 +1,16 @@
+/**
+ * @file    async_info_logger.hpp
+ * @brief   声明运行时异步信息日志记录器。
+ * @details 将事件入队后交由后台线程输出，并在停止时刷新缓冲。
+ */
+
 #ifndef MOSAS_RUNTIME_ASYNC_INFO_LOGGER_HPP
 #define MOSAS_RUNTIME_ASYNC_INFO_LOGGER_HPP
 
 #include <mosas/runtime/log_event.hpp>
 #include <mosas/runtime/output_ports.hpp>
 #include <mosas/runtime/runtime_types.hpp>
-#include <mosas/runtime/spsc_ring.hpp>
+#include <mosas/common/spsc_ring.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -73,7 +79,7 @@ private:
     std::ostream* output_ = nullptr;
     // 多个 worker 只尝试取得生产者锁，保持底层环形队列单生产者语义且不阻塞控制链。
     std::mutex producer_mutex_;
-    SpscRing<RuntimeLogEvent> queue_;
+    common::SpscRing<RuntimeLogEvent> queue_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> accepted_count_{0};

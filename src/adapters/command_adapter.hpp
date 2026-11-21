@@ -1,3 +1,9 @@
+/**
+ * @file    command_adapter.hpp
+ * @brief   声明领域命令到串口协议值的转换接口。
+ * @details 将命令表示转换为串口协议层所需的数据类型。
+ */
+
 #ifndef MOSAS_ADAPTERS_COMMAND_ADAPTER_HPP
 #define MOSAS_ADAPTERS_COMMAND_ADAPTER_HPP
 

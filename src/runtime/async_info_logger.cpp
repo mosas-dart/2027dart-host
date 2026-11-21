@@ -19,15 +19,17 @@ bool AsyncInfoLogger::start() {
     if (output_ == nullptr || worker_.joinable()) {
         return false;
     }
+
     queue_.reset();
     accepted_count_.store(0, std::memory_order_relaxed);
     dropped_count_.store(0, std::memory_order_relaxed);
     failure_count_.store(0, std::memory_order_relaxed);
     healthy_.store(true, std::memory_order_release);
     {
-        std::lock_guard<std::mutex> lock(error_mutex_);
+        std::lock_guard<std::mutex> error_lock(error_mutex_);
         last_error_.clear();
     }
+
     stop_requested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     try {
@@ -46,11 +48,13 @@ bool AsyncInfoLogger::try_submit(const RuntimeLogEvent& event) noexcept {
         return false;
     }
     try {
-        std::unique_lock<std::mutex> lock(producer_mutex_, std::try_to_lock);
-        if (!lock.owns_lock()) {
+        std::unique_lock<std::mutex> producer_lock(producer_mutex_,
+                                                   std::try_to_lock);
+        if (!producer_lock.owns_lock()) {
             dropped_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        // 首次检查后可能收到停止请求，入队前须在锁内复查。
         if (!running_.load(std::memory_order_acquire) ||
             stop_requested_.load(std::memory_order_acquire)) {
             return false;
@@ -82,28 +86,27 @@ bool AsyncInfoLogger::try_submit_text(TimestampNs timestamp_ns,
 }
 
 SinkDiagnostics AsyncInfoLogger::diagnostics() const noexcept {
-    SinkDiagnostics diagnostics;
-    diagnostics.enabled = output_ != nullptr;
-    diagnostics.healthy = healthy_.load(std::memory_order_acquire);
-    diagnostics.accepted_count =
-        accepted_count_.load(std::memory_order_relaxed);
-    diagnostics.dropped_count = dropped_count_.load(std::memory_order_relaxed);
-    diagnostics.failure_count = failure_count_.load(std::memory_order_relaxed);
-    diagnostics.queue_depth = queue_.size();
-    diagnostics.queue_capacity = queue_.capacity();
+    SinkDiagnostics snapshot;
+    snapshot.enabled = output_ != nullptr;
+    snapshot.healthy = healthy_.load(std::memory_order_acquire);
+    snapshot.accepted_count = accepted_count_.load(std::memory_order_relaxed);
+    snapshot.dropped_count = dropped_count_.load(std::memory_order_relaxed);
+    snapshot.failure_count = failure_count_.load(std::memory_order_relaxed);
+    snapshot.queue_depth = queue_.size();
+    snapshot.queue_capacity = queue_.capacity();
     try {
-        std::lock_guard<std::mutex> lock(error_mutex_);
-        diagnostics.last_error = last_error_;
+        std::lock_guard<std::mutex> error_lock(error_mutex_);
+        snapshot.last_error = last_error_;
     } catch (...) {
     }
-    return diagnostics;
+    return snapshot;
 }
 
 void AsyncInfoLogger::stop_and_flush() noexcept {
     stop_requested_.store(true, std::memory_order_release);
     try {
-        std::unique_lock<std::mutex> lock(producer_mutex_);
-        lock.unlock();
+        // 等待已持锁的提交退出，不持锁等待后台线程。
+        std::lock_guard<std::mutex> producer_lock(producer_mutex_);
     } catch (...) {
     }
     if (worker_.joinable()) {
@@ -117,7 +120,7 @@ void AsyncInfoLogger::set_error(const char* message) noexcept {
         failure_count_.fetch_add(1, std::memory_order_relaxed);
     }
     try {
-        std::lock_guard<std::mutex> lock(error_mutex_);
+        std::lock_guard<std::mutex> error_lock(error_mutex_);
         if (last_error_.empty()) {
             last_error_ = message;
         }
@@ -137,17 +140,22 @@ void AsyncInfoLogger::worker_loop() noexcept {
             continue;
         }
         try {
-            if (event.kind == RuntimeLogEventKind::guidance_command) {
-                *output_ << "[异步日志] timestamp_ns=" << event.timestamp_ns
-                         << " guidance_command=" << event.value0 << ','
-                         << event.value1 << ',' << event.value2 << '\n';
-            } else if (event.kind == RuntimeLogEventKind::text) {
-                *output_ << event.text.data() << '\n';
-            } else {
-                *output_ << "[异步诊断] timestamp_ns=" << event.timestamp_ns
-                         << " count=" << event.count << " values="
-                         << event.value0 << ',' << event.value1 << ','
-                         << event.value2 << '\n';
+            switch (event.kind) {
+                case RuntimeLogEventKind::guidance_command:
+                    *output_ << "[异步日志] timestamp_ns=" << event.timestamp_ns
+                             << " guidance_command=" << event.value0 << ','
+                             << event.value1 << ',' << event.value2 << '\n';
+                    break;
+                case RuntimeLogEventKind::text:
+                    *output_ << event.text.data() << '\n';
+                    break;
+                case RuntimeLogEventKind::diagnostic:
+                default:
+                    *output_ << "[异步诊断] timestamp_ns=" << event.timestamp_ns
+                             << " count=" << event.count << " values="
+                             << event.value0 << ',' << event.value1 << ','
+                             << event.value2 << '\n';
+                    break;
             }
             if (!*output_) {
                 set_error("asynchronous logger write failed");
@@ -156,15 +164,17 @@ void AsyncInfoLogger::worker_loop() noexcept {
             set_error("asynchronous logger write failed");
         }
     }
-    if (output_ != nullptr) {
-        try {
-            output_->flush();
-            if (!*output_) {
-                set_error("asynchronous logger flush failed");
-            }
-        } catch (...) {
+
+    if (output_ == nullptr) {
+        return;
+    }
+    try {
+        output_->flush();
+        if (!*output_) {
             set_error("asynchronous logger flush failed");
         }
+    } catch (...) {
+        set_error("asynchronous logger flush failed");
     }
 }
 

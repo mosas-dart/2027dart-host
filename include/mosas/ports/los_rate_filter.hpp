@@ -1,3 +1,9 @@
+/**
+ * @file    los_rate_filter.hpp
+ * @brief   定义视线变化率滤波端口。
+ * @details 声明滤波更新、结果取样和状态重置接口。
+ */
+
 #ifndef MOSAS_PORTS_LOS_RATE_FILTER_HPP
 #define MOSAS_PORTS_LOS_RATE_FILTER_HPP
 

@@ -1,8 +1,14 @@
+/**
+ * @file    imu_csv_recorder.hpp
+ * @brief   声明 IMU 样本的异步 CSV 记录器。
+ * @details 通过缓冲队列将样本交给写入线程，并暴露记录状态和错误诊断。
+ */
+
 #ifndef MOSAS_OUTPUT_IMU_CSV_RECORDER_HPP
 #define MOSAS_OUTPUT_IMU_CSV_RECORDER_HPP
 
 #include <mosas/runtime/output_ports.hpp>
-#include <mosas/runtime/spsc_ring.hpp>
+#include <mosas/common/spsc_ring.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -54,7 +60,7 @@ private:
 
     std::string recording_base_path_;
     std::string imu_csv_path_;
-    runtime::SpscRing<domain::ImuKinematicSample> sample_queue_;
+    common::SpscRing<domain::ImuKinematicSample> sample_queue_;
     std::ofstream writer_;
     std::thread worker_;
     std::atomic<bool> accepting_samples_{false};

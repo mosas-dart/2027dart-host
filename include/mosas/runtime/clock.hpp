@@ -1,3 +1,9 @@
+/**
+ * @file    clock.hpp
+ * @brief   声明运行时的系统时钟和时间辅助接口。
+ * @details 提供纳秒时间戳类型，以及单调时钟和实时时钟读取接口。
+ */
+
 #ifndef MOSAS_RUNTIME_CLOCK_HPP
 #define MOSAS_RUNTIME_CLOCK_HPP
 

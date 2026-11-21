@@ -1,3 +1,9 @@
+/**
+ * @file    runtime_types.hpp
+ * @brief   定义运行时共享的相机帧及状态类型。
+ * @details 组合图像与帧时间信息，并复用领域层的状态快照和命令类型。
+ */
+
 #ifndef MOSAS_RUNTIME_TYPES_HPP
 #define MOSAS_RUNTIME_TYPES_HPP
 

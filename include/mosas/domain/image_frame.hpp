@@ -1,3 +1,9 @@
+/**
+ * @file    image_frame.hpp
+ * @brief   定义与图像库无关的图像帧和像素视图。
+ * @details 区分带所有权的图像帧与借用存储的图像视图，并校验图像布局。
+ */
+
 #ifndef MOSAS_DOMAIN_IMAGE_FRAME_HPP
 #define MOSAS_DOMAIN_IMAGE_FRAME_HPP
 

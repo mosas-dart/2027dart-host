@@ -1,3 +1,9 @@
+/**
+ * @file    output_dispatcher.hpp
+ * @brief   声明运行时输出调度器。
+ * @details 将处理后的帧分发至各记录或可视化端，汇总各端的输出诊断。
+ */
+
 #ifndef MOSAS_RUNTIME_OUTPUT_DISPATCHER_HPP
 #define MOSAS_RUNTIME_OUTPUT_DISPATCHER_HPP
 

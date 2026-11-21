@@ -1,3 +1,9 @@
+/**
+ * @file    png_calculation_trace.hpp
+ * @brief   定义 PNG 计算跟踪的观察者类型。
+ * @details 回调接收本次计算的输入和跟踪记录，供诊断或审计使用。
+ */
+
 #pragma once
 #include <mosas/guidance/ballistic_png_math.hpp>
 #include <functional>

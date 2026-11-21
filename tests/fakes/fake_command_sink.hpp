@@ -1,3 +1,9 @@
+/**
+ * @file    fake_command_sink.hpp
+ * @brief   定义命令输出端口的测试替身。
+ * @details 收集收到的命令并统计生命周期调用，供测试断言。
+ */
+
 #ifndef MOSAS_TEST_FAKES_FAKE_COMMAND_SINK_HPP
 #define MOSAS_TEST_FAKES_FAKE_COMMAND_SINK_HPP
 

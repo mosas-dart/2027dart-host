@@ -1,3 +1,9 @@
+/**
+ * @file    ballistic_png_math.hpp
+ * @brief   声明 PNG 组件的数值计算接口。
+ * @details 定义计算结果所用的跟踪数据类型。
+ */
+
 #ifndef MOSAS_GUIDANCE_BALLISTIC_PNG_MATH_HPP
 #define MOSAS_GUIDANCE_BALLISTIC_PNG_MATH_HPP
 #include <mosas/domain/contracts.hpp>

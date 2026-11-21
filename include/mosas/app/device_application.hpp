@@ -1,3 +1,9 @@
+/**
+ * @file    device_application.hpp
+ * @brief   声明设备应用的组件与启动辅助接口。
+ * @details 涵盖配置加载、设备数据源初始化、进程停止信号和采集时间报告。
+ */
+
 #ifndef MOSAS_APP_DEVICE_APPLICATION_HPP
 #define MOSAS_APP_DEVICE_APPLICATION_HPP
 

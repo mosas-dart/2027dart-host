@@ -1,3 +1,9 @@
+/**
+ * @file    command_output.hpp
+ * @brief   声明运行时命令输出处理器与发送凭据。
+ * @details 连接映射端口与输出端，保存发送状态快照供观测方查询。
+ */
+
 #ifndef MOSAS_RUNTIME_COMMAND_OUTPUT_HPP
 #define MOSAS_RUNTIME_COMMAND_OUTPUT_HPP
 #include <mosas/ports/command_output_mapper.hpp>

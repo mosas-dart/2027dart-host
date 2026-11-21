@@ -1,3 +1,9 @@
+/**
+ * @file    attitude_estimator.hpp
+ * @brief   声明运行时姿态估计器及其配置。
+ * @details 接收 IMU 样本，返回姿态估计与相关状态。
+ */
+
 #ifndef MOSAS_RUNTIME_ATTITUDE_ESTIMATOR_HPP
 #define MOSAS_RUNTIME_ATTITUDE_ESTIMATOR_HPP
 

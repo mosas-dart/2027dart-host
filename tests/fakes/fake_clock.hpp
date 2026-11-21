@@ -1,3 +1,9 @@
+/**
+ * @file    fake_clock.hpp
+ * @brief   定义可控的单调时钟测试替身。
+ * @details 允许测试设置或推进时钟读数，而无需等待真实时间流逝。
+ */
+
 #ifndef MOSAS_TEST_FAKES_FAKE_CLOCK_HPP
 #define MOSAS_TEST_FAKES_FAKE_CLOCK_HPP
 

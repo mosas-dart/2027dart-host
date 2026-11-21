@@ -652,7 +652,7 @@ void FramePipeline::processing_worker() noexcept {
             const auto current_generation = generation_coordinator_.current();
             if (!initialized_generation.has_value() ||
                 *initialized_generation != current_generation) {
-                log("IMU 静止初始化完成: imu_timestamp_ns=" +
+                log("IMU 静止初始化完成: camera_timestamp_ns=" +
                     std::to_string(timestamp_ns));
                 initialized_generation = current_generation;
             }

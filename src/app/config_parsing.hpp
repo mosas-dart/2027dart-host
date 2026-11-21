@@ -1,3 +1,9 @@
+/**
+ * @file    config_parsing.hpp
+ * @brief   声明应用配置解析的内部辅助接口。
+ * @details 集中提供 INI 读取、数值转换、配置校验及带路径的错误报告。
+ */
+
 #pragma once
 #include <mosas/app/app_config.hpp>
 #include <functional>
