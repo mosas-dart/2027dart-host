@@ -21,6 +21,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,7 +71,7 @@ public:
      * @brief 初始化 Nori SDK 会话、匹配视频模式并启动相机回调。
      * @param config 自由运行或硬件触发采集模式。
      * @return 配置状态和错误文本；SDK/设备配置失败时返回 fatal。
-     * @note 会访问相机 SDK 并建立 realtime 到 monotonic 的当前进程时钟映射；调用前须处于非实时生命周期线程。
+     * @note 会访问相机 SDK；仅自由采集建立 realtime 到 monotonic 映射。须在非实时生命周期线程调用。
      */
     runtime::SourceResult configure(
         const runtime::CameraCaptureConfig& config) override;
@@ -79,7 +80,8 @@ public:
      * @brief 从回调队列取帧、解码为拥有型 BGR8 图像并返回时间戳。
      * @param frame 非空输出指针；成功时图像所有权由返回帧持有。
      * @return 捕获状态；队列等待期间可能阻塞，取消通过 SourceStatus::cancelled 返回。
-     * @note 采样时间由首帧基线及采集序号推算；sensor_time.source_time_ns 保留未加 bias 的 SDK 单调转换值。
+     * @note 硬触发帧只提供 trigger_event，时间由同步引擎生成；自由采集由首帧基线及序号推算。
+     *       自由采集的 sensor_time.source_time_ns 保留未加 bias 的 SDK 单调转换值。
      *       received_timestamp_ns 保留原始主机回调时间，不随序号时钟内部的补偿观察一起平移。
      */
     runtime::SourceResult capture(runtime::CameraFrame* frame) override;
@@ -95,10 +97,11 @@ public:
         acquisition_sync_ = sync;
         timeline_.bind(std::move(sync), 1);
     }
-    /** @return 补偿平移后时钟域中的固定时钟观测；停止后仍保留。
+    /** @return 自由采集固定时钟观测；硬触发模式无独立相机时钟，返回未启用的诊断。
      * @note 接收残差 =（主机原始接收时间 + 补偿量）- 固定采样时间；固定补偿在差值中抵消。
      */
     domain::SequenceTimeDiagnostics time_diagnostics() const noexcept {
+        if (config_.capture_mode == runtime::CameraCaptureMode::hardware_trigger) return {};
         auto result = timeline_.diagnostics();
         result.baseline_compensation_ns = config_.camera_timestamp_bias_ns;
         return result;
@@ -143,11 +146,12 @@ private:
         uint32_t media_type = 0;
         uint32_t width = 0;
         uint32_t height = 0;
-        runtime::TimestampNs timestamp_ns = 0;
+        runtime::TimestampNs timestamp_ns = -1;
         runtime::TimestampNs raw_timestamp_ns = -1; ///< 映射到单调时钟纳秒值的未补偿 SDK 时间。
         std::uint64_t sequence = 0;
         std::uint64_t acquisition_epoch = 0;
         runtime::TimestampNs received_timestamp_ns = 0;
+        std::optional<hard_sync::CameraTriggerEvent> trigger_event;
         std::chrono::steady_clock::time_point enqueued_at{};
         runtime::CameraTimestampSource timestamp_source =
             runtime::CameraTimestampSource::unknown;

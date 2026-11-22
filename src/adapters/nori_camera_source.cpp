@@ -122,21 +122,26 @@ runtime::SourceResult NoriSdkCameraSource::configure(
         return fatal_result();
     }
 
-    const runtime::TimestampNs realtime_now = runtime::realtime_timestamp_ns();
-    const runtime::TimestampNs monotonic_now =
-        runtime::monotonic_timestamp_ns();
-    if (realtime_now < 0 || monotonic_now < 0) {
-        set_error("无法建立相机 realtime 到 monotonic 的时钟映射");
+    if (capture_config.mode == runtime::CameraCaptureMode::hardware_trigger && config_.auto_exposure) {
+        set_error("硬触发曝光中点对齐要求固定曝光；SDK 帧未提供逐帧曝光时长");
         return fatal_result();
     }
-    const auto compensated_start = runtime::apply_camera_timestamp_bias(
-        monotonic_now, config_.camera_timestamp_bias_ns);
-    if (!compensated_start) {
-        set_error("相机时间补偿后的启动时间为负数或溢出");
-        return fatal_result();
+    if (capture_config.mode == runtime::CameraCaptureMode::free_run) {
+        const auto realtime_now = runtime::realtime_timestamp_ns();
+        const auto monotonic_now = runtime::monotonic_timestamp_ns();
+        if (realtime_now < 0 || monotonic_now < 0) {
+            set_error("无法建立相机 realtime 到 monotonic 的时钟映射");
+            return fatal_result();
+        }
+        const auto compensated_start = runtime::apply_camera_timestamp_bias(
+            monotonic_now, config_.camera_timestamp_bias_ns);
+        if (!compensated_start) {
+            set_error("相机时间补偿后的启动时间为负数或溢出");
+            return fatal_result();
+        }
+        camera_clock_mapping_ = {realtime_now, monotonic_now};
+        timeline_.start(*compensated_start);
     }
-    camera_clock_mapping_ = {realtime_now, monotonic_now};
-    timeline_.start(*compensated_start);
     acquisition_sequence_.reset();
     sequence_epoch_ = acquisition_sync_ ? acquisition_sync_->state().epoch : 0;
     previous_sequence_ = 0;
@@ -258,7 +263,8 @@ runtime::SourceResult NoriSdkCameraSource::configure(
         std::lock_guard<std::mutex> callback_lock(callback_context_->mutex);
         callback_context_->cancel_requested.store(false,
                                                    std::memory_order_release);
-        callback_context_->callbacks_enabled = true;
+        callback_context_->callbacks_enabled =
+            capture_config.mode == runtime::CameraCaptureMode::free_run;
     }
     result = sdk_->video_start(device_id_);
     if (result != NORI_OK) {
@@ -274,6 +280,10 @@ runtime::SourceResult NoriSdkCameraSource::configure(
         return fatal_result();
     }
 
+    {
+        std::lock_guard<std::mutex> callback_lock(callback_context_->mutex);
+        callback_context_->callbacks_enabled = true;
+    }
     configured_ = true;
     {
         std::lock_guard<std::mutex> capture_lock(capture_mutex_);
@@ -542,9 +552,13 @@ runtime::SourceResult NoriSdkCameraSource::capture(runtime::CameraFrame* frame) 
     frame->timestamp_source = pending.timestamp_source;
     frame->acquisition_sequence = pending.sequence;
     frame->acquisition_epoch = pending.acquisition_epoch;
-    frame->sensor_time = domain::SensorTime{pending.timestamp_ns, pending.raw_timestamp_ns, -1,
-        domain::ClockDomain::monotonic, domain::TimestampSource::sequence_fixed_period,
-        domain::TimestampQuality::estimated};
+    frame->trigger_event = pending.trigger_event;
+    frame->sensor_time = std::nullopt;
+    if (!pending.trigger_event) {
+        frame->sensor_time = domain::SensorTime{pending.timestamp_ns, pending.raw_timestamp_ns, -1,
+            domain::ClockDomain::monotonic, domain::TimestampSource::sequence_fixed_period,
+            domain::TimestampQuality::estimated};
+    }
     if (!frame->image.is_valid()) {
         set_error("capture 输出图像无效，设备 " + config_.device);
         return fatal_result();
@@ -759,63 +773,72 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
     pending.width = frame->PixFormat.u_Width;
     pending.height = frame->PixFormat.u_Height;
     pending.received_timestamp_ns = runtime::monotonic_timestamp_ns();
-    const auto compensated_receive = runtime::apply_camera_timestamp_bias(
-        pending.received_timestamp_ns, config_.camera_timestamp_bias_ns);
-    if (!compensated_receive) {
-        dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
-        return NORI_OK;
-    }
-    // 保留 SDK 及主机的原始诊断依据；仅序号时钟观测使用相同的补偿量。
-    const runtime::CameraTimestampDomain domain = config_.frame_timestamp_domain;
-    const auto raw_timestamp = runtime::convert_camera_timeval(
-        frame->Frame_Time.tv_sec, frame->Frame_Time.tv_usec, domain, camera_clock_mapping_, 0);
-    const auto timestamp = raw_timestamp
-        ? runtime::apply_camera_timestamp_bias(*raw_timestamp, config_.camera_timestamp_bias_ns)
-        : std::nullopt;
-    const auto state = acquisition_sync_ ? acquisition_sync_->state() : domain::AcquisitionSync::State{0, true, false};
-    if (state.epoch != sequence_epoch_) {
-        acquisition_sequence_.reset();
-        previous_sequence_ = 0;
-        sequence_epoch_ = state.epoch;
-    }
-    const auto sequence = acquisition_sequence_.push(frame->buffer.sequence);
-    if (!sequence) {
-        timeline_.sequence_error();
-        if (!state.launched) {
-            timeline_.discontinuity();
-            if (!acquisition_sync_ || !acquisition_sync_->state().launched) {
-                acquisition_sequence_.reset();
-                previous_sequence_ = 0;
-            }
-        }
-        return NORI_OK;
-    }
-    if (*sequence > previous_sequence_ + 1) timeline_.missing(*sequence - previous_sequence_ - 1);
-    previous_sequence_ = *sequence;
-    // 仅在建立同步时拒绝过期的 SDK 帧；起飞后 SDK 原始时间异常只作为诊断依据，
-    // 不得据此重新确定固定时钟的锚点。
-    const bool fresh_capture = timestamp && std::abs(static_cast<long double>(*timestamp) -
-        *compensated_receive) <= config_.timing.tolerance_ns;
-    const auto candidate = fresh_capture || state.launched ? timestamp.value_or(-1) : -1;
-    const auto warmup_before = timeline_.diagnostics().warmup_discarded;
-    // 同时平移启动、接收及当前时间：固定补偿不改变预热过程或时钟残差。
-    const auto fixed = timeline_.observe(*sequence, candidate, *compensated_receive,
-                                        *compensated_receive);
-    if (!fixed) {
-        // 正常同步等待不属于时间戳错误；SDK 时间无效或预热之外的拒绝
-        // 仍必须使标定采集失效。
-        const bool warming_up = timeline_.diagnostics().warmup_discarded != warmup_before;
-        if (!warming_up || !fresh_capture) {
+    if (config_.capture_mode == runtime::CameraCaptureMode::hardware_trigger) {
+        pending.trigger_event = hard_sync::CameraTriggerEvent{
+            frame->buffer.sequence, false, sdk_configuration_.exposure_us,
+            static_cast<double>(pending.received_timestamp_ns) / 1e6, {}};
+        pending.sequence = frame->buffer.sequence;
+        pending.acquisition_epoch = acquisition_sync_ ? acquisition_sync_->state().epoch : 0;
+        if (acquisition_sync_) acquisition_sync_->ready(1, pending.acquisition_epoch);
+    } else {
+        const auto compensated_receive = runtime::apply_camera_timestamp_bias(
+            pending.received_timestamp_ns, config_.camera_timestamp_bias_ns);
+        if (!compensated_receive) {
             dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
+            return NORI_OK;
         }
-        return NORI_OK;
+        // 保留 SDK 及主机的原始诊断依据；仅序号时钟观测使用相同的补偿量。
+        const runtime::CameraTimestampDomain domain = config_.frame_timestamp_domain;
+        const auto raw_timestamp = runtime::convert_camera_timeval(
+            frame->Frame_Time.tv_sec, frame->Frame_Time.tv_usec, domain, camera_clock_mapping_, 0);
+        const auto timestamp = raw_timestamp
+            ? runtime::apply_camera_timestamp_bias(*raw_timestamp, config_.camera_timestamp_bias_ns)
+            : std::nullopt;
+        const auto state = acquisition_sync_ ? acquisition_sync_->state() : domain::AcquisitionSync::State{0, true, false};
+        if (state.epoch != sequence_epoch_) {
+            acquisition_sequence_.reset();
+            previous_sequence_ = 0;
+            sequence_epoch_ = state.epoch;
+        }
+        const auto sequence = acquisition_sequence_.push(frame->buffer.sequence);
+        if (!sequence) {
+            timeline_.sequence_error();
+            if (!state.launched) {
+                timeline_.discontinuity();
+                if (!acquisition_sync_ || !acquisition_sync_->state().launched) {
+                    acquisition_sequence_.reset();
+                    previous_sequence_ = 0;
+                }
+            }
+            return NORI_OK;
+        }
+        if (*sequence > previous_sequence_ + 1) timeline_.missing(*sequence - previous_sequence_ - 1);
+        previous_sequence_ = *sequence;
+        // 仅在建立同步时拒绝过期的 SDK 帧；起飞后 SDK 原始时间异常只作为诊断依据，
+        // 不得据此重新确定固定时钟的锚点。
+        const bool fresh_capture = timestamp && std::abs(static_cast<long double>(*timestamp) -
+            *compensated_receive) <= config_.timing.tolerance_ns;
+        const auto candidate = fresh_capture || state.launched ? timestamp.value_or(-1) : -1;
+        const auto warmup_before = timeline_.diagnostics().warmup_discarded;
+        // 同时平移启动、接收及当前时间：固定补偿不改变预热过程或时钟残差。
+        const auto fixed = timeline_.observe(*sequence, candidate, *compensated_receive,
+                                            *compensated_receive);
+        if (!fixed) {
+            // 正常同步等待不属于时间戳错误；SDK 时间无效或预热之外的拒绝
+            // 仍必须使标定采集失效。
+            const bool warming_up = timeline_.diagnostics().warmup_discarded != warmup_before;
+            if (!warming_up || !fresh_capture) {
+                dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
+            }
+            return NORI_OK;
+        }
+        timeline_.observe_capture_time(timestamp.value_or(-1), fixed->timestamp_ns);
+        pending.timestamp_ns = fixed->timestamp_ns;
+        pending.raw_timestamp_ns = raw_timestamp.value_or(-1);
+        pending.sequence = *sequence;
+        pending.acquisition_epoch = fixed->epoch;
+        pending.timestamp_source = timestamp_source(domain);
     }
-    timeline_.observe_capture_time(timestamp.value_or(-1), fixed->timestamp_ns);
-    pending.timestamp_ns = fixed->timestamp_ns;
-    pending.raw_timestamp_ns = raw_timestamp.value_or(-1);
-    pending.sequence = *sequence;
-    pending.acquisition_epoch = fixed->epoch;
-    pending.timestamp_source = timestamp_source(domain);
     pending.enqueued_at = std::chrono::steady_clock::now();
 
     {

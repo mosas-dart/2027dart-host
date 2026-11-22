@@ -125,6 +125,7 @@ void ImuStreamDecoder::consume(const runtime::RawSerialChunk& chunk, runtime::Ti
         sample.outer_loop_p_rad_s = values.outer_loop_p_rad_s;
         sample.imu_index = values.imu_index;
         sample.trigger_flag = values.trigger_flag;
+        sample.received_timestamp_ns = buffer_first_timestamp_ns_;
         if (!publish(sample)) {
             dropped_sample_count_.fetch_add(1, std::memory_order_relaxed);
         }

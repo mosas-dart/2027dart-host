@@ -26,6 +26,8 @@ const char* camera_timestamp_source_name(CameraTimestampSource source) {
             return "sdk_realtime_converted";
         case CameraTimestampSource::simulation:
             return "simulation";
+        case CameraTimestampSource::hardware_sync:
+            return "hardware_sync";
         case CameraTimestampSource::unknown:
         default:
             return "unknown";
@@ -309,19 +311,24 @@ void FramePipeline::capture_worker() noexcept {
             if (callbacks_.stop_requested()) {
                 return;
             }
-            if (frame.timestamp_ns < 0 || !frame.image.is_valid()) {
+            const bool hardware_trigger =
+                config_.camera_capture.mode == CameraCaptureMode::hardware_trigger;
+            if ((!hardware_trigger && frame.timestamp_ns < 0) || !frame.image.is_valid() ||
+                (hardware_trigger && !frame.trigger_event)) {
                 report_fault(
                     "camera source capture returned ok with invalid frame");
                 return;
             }
-            const auto capture_time = detail::resolve_sensor_time(frame.timestamp_ns, frame.sensor_time);
-            if ((frame.timestamp_source == CameraTimestampSource::simulation) !=
-                (capture_time.source == domain::TimestampSource::simulation)) {
+            const auto capture_time = hardware_trigger ? domain::SensorTime{} :
+                detail::resolve_sensor_time(frame.timestamp_ns, frame.sensor_time);
+            if (!hardware_trigger &&
+                ((frame.timestamp_source == CameraTimestampSource::simulation) !=
+                 (capture_time.source == domain::TimestampSource::simulation))) {
                 report_fault("camera simulation label and sensor metadata disagree");
                 return;
             }
             frame.source_frame_id = next_frame_id++;
-            if (frame.received_timestamp_ns >= 0 &&
+            if (!hardware_trigger && frame.received_timestamp_ns >= 0 &&
                 frame.timestamp_source != CameraTimestampSource::unknown &&
                 !validate_camera_timestamp(
                     frame.timestamp_ns, frame.received_timestamp_ns, -1,
@@ -467,6 +474,38 @@ void FramePipeline::processing_worker() noexcept {
                 result = ProcessedFrame{};
                 continue;
             }
+            hard_sync::CameraTriggerEvent trigger_event;
+            const bool hardware_trigger =
+                config_.camera_capture.mode == CameraCaptureMode::hardware_trigger;
+            if (hardware_trigger) {
+                trigger_event = *result.frame.trigger_event;
+            } else {
+                trigger_event.capture_time = detail::resolve_sensor_time(
+                    result.frame.timestamp_ns, result.frame.sensor_time);
+            }
+            const auto aligned = hard_sync_engine_->align_camera_frame(trigger_event);
+            if (hardware_trigger) {
+                if (!aligned.time.is_valid()) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= next_imu_match_log) {
+                        log("硬同步时间不可用，丢弃图像：状态=" +
+                            std::to_string(static_cast<int>(aligned.status)));
+                        next_imu_match_log = now + std::chrono::seconds(1);
+                    }
+                    reset_rate_segment();
+                    result = ProcessedFrame{};
+                    continue;
+                }
+                result.frame.timestamp_ns = aligned.time.monotonic_ns;
+                result.frame.sensor_time = aligned.time;
+                result.frame.timestamp_source = CameraTimestampSource::hardware_sync;
+                if (!validate_camera_timestamp(result.frame.timestamp_ns,
+                        result.frame.received_timestamp_ns, -1,
+                        config_.max_camera_future_ns, config_.max_camera_age_ns)) {
+                    report_fault("hard sync returned an invalid exposure timestamp");
+                    return;
+                }
+            }
             const auto processing_started = std::chrono::steady_clock::now();
             const auto prepare_started = std::chrono::steady_clock::now();
             const SourceResult prepare_result =
@@ -548,25 +587,6 @@ void FramePipeline::processing_worker() noexcept {
                 result = ProcessedFrame{};
                 continue;
             }
-
-            const auto hw_frame_cnt = static_cast<std::uint32_t>(
-                result.frame.acquisition_sequence != 0
-                    ? result.frame.acquisition_sequence
-                    : result.frame.source_frame_id);
-            constexpr std::uint32_t kDefaultExposureUs = 2000;
-            const double host_rx_ms =
-                result.frame.received_timestamp_ns >= 0
-                    ? static_cast<double>(result.frame.received_timestamp_ns) / 1e6
-                    : static_cast<double>(timestamp_ns) / 1e6;
-
-            const hard_sync::CameraTriggerEvent trigger_event{
-                hw_frame_cnt,
-                true,
-                kDefaultExposureUs,
-                host_rx_ms};
-
-            const hard_sync::SyncAlignedPose aligned =
-                hard_sync_engine_->align_camera_frame(trigger_event);
 
             if (aligned.status == hard_sync::AlignStatus::discarded_pre_trigger_dirty_frame) {
                 reset_rate_segment();

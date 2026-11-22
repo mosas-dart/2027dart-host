@@ -25,6 +25,7 @@ enum class CameraTimestampSource {
     sdk_monotonic,
     sdk_realtime_converted,
     simulation,
+    hardware_sync,
 };
 
 struct CameraClockMapping {

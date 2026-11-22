@@ -97,7 +97,7 @@ int main() {
     callbacks.try_record_sample = [&](const domain::ImuKinematicSample&) { ++records; return true; };
     callbacks.acquisition_sync = sync;
     callbacks.acquisition_reset = [&] { generation.advance(sink); };
-    runtime::ImuPipeline pipeline(std::move(source), estimator, 8, generation, callbacks);
+    runtime::ImuPipeline pipeline(std::move(source), estimator, generation, callbacks);
     CHECK(pipeline.start_source().status == runtime::SourceStatus::ok);
     pipeline.reset(); pipeline.start_worker();
     CHECK(wait([&] { return input->waits >= 1; }));
@@ -115,7 +115,7 @@ int main() {
     CHECK(wait([&] { return input->popped == 3 && state->resets >= 2; }));
     input->push(400, 1);
     CHECK(wait([&] { return records == 2; }));
-    CHECK(pipeline.angular_velocity_history_size() == 1);
+    CHECK(pipeline.latest_state()->time.monotonic_ns == 400);
     CHECK(generation.current() == 1);
     state->launch = true;
     input->push(500, 1);

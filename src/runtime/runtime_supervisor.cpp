@@ -104,8 +104,9 @@ class FlightStateEstimatorHardSyncAdapter final : public hard_sync::IHardSyncEng
 public:
     explicit FlightStateEstimatorHardSyncAdapter(
         std::unique_ptr<ports::IFlightStateEstimator> estimator,
-        const hard_sync::HardSyncConfig& config)
-        : estimator_(std::move(estimator)), config_(config) {
+        const hard_sync::HardSyncConfig& config, std::size_t history_capacity)
+        : estimator_(std::move(estimator)), config_(config),
+          history_capacity_(history_capacity) {
         r_body_from_cam_ = hard_sync::math::to_matrix(
             hard_sync::math::from_euler(config_.cam_to_body_roll_rad,
                                         config_.cam_to_body_pitch_rad,
@@ -123,11 +124,11 @@ public:
             }
         } else {
             domain::ImuKinematicSample sample{};
-            sample.time.monotonic_ns = static_cast<TimestampNs>(std::llround(packet.host_rx_ms * 1e6));
+            sample.time = packet.sample_time;
             sample.acceleration = {packet.acc_mps2[0], packet.acc_mps2[1], packet.acc_mps2[2]};
             sample.angular_velocity = {packet.gyro_rad_s[0], packet.gyro_rad_s[1], packet.gyro_rad_s[2]};
             sample.imu_index = packet.imu_seq;
-            sample.trigger_flag = packet.last_trig_seq;
+            sample.last_trig_seq = packet.last_trig_seq;
             last_snapshot_ = estimator_->update(sample);
             if (last_snapshot_.has_value()) {
                 last_snapshot_->time = sample.time;
@@ -136,8 +137,9 @@ public:
         }
         if (last_snapshot_.has_value()) {
             history_.push_back(*last_snapshot_);
-            if (history_.size() > 512) {
-                history_.erase(history_.begin(), history_.begin() + 128);
+            if (history_.size() > history_capacity_) {
+                history_.erase(history_.begin(), history_.begin() +
+                               (history_.size() - history_capacity_));
             }
         }
     }
@@ -159,7 +161,7 @@ public:
             pose.status = hard_sync::AlignStatus::attitude_not_initialized;
             return pose;
         }
-        const auto target_ns = static_cast<TimestampNs>(std::llround(event.host_rx_ms * 1e6));
+        const auto target_ns = event.capture_time.monotonic_ns;
         if (target_ns < history_.front().time.monotonic_ns ||
             target_ns > history_.back().time.monotonic_ns) {
             hard_sync::SyncAlignedPose pose{};
@@ -193,6 +195,7 @@ public:
         const double dt = static_cast<double>(curr.time.monotonic_ns - prev.time.monotonic_ns);
         const double alpha = dt > 0.0 ? std::clamp(static_cast<double>(target_ns - prev.time.monotonic_ns) / dt, 0.0, 1.0) : 0.0;
         auto pose = snapshot_to_pose(curr);
+        pose.time = event.capture_time;
         const bool is_launched =
             (curr.launch.phase == domain::LaunchPhase::launched) &&
             (curr.launch.transition_time.monotonic_ns >= 0) &&
@@ -258,8 +261,7 @@ private:
         pose.status = snapshot.attitude.valid
                           ? hard_sync::AlignStatus::ok
                           : hard_sync::AlignStatus::attitude_not_initialized;
-        pose.target_imu_seq_ms =
-            static_cast<double>(snapshot.time.monotonic_ns) / 1e6;
+        pose.time = snapshot.time;
         return pose;
     }
 
@@ -269,6 +271,7 @@ private:
     mutable std::mutex mutex_;
     std::optional<domain::FlightStateSnapshot> last_snapshot_;
     std::vector<domain::FlightStateSnapshot> history_;
+    const std::size_t history_capacity_;
 };
 
 }  // namespace
@@ -342,16 +345,18 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
 
     if (dependencies.hard_sync_engine != nullptr) {
         hard_sync_engine_ = std::move(dependencies.hard_sync_engine);
-    } else if (dependencies.flight_state_estimator != nullptr) {
+    } else if (config_.camera_capture.mode == CameraCaptureMode::free_run &&
+               dependencies.flight_state_estimator != nullptr) {
         hard_sync_engine_ = std::make_shared<FlightStateEstimatorHardSyncAdapter>(
-            std::move(dependencies.flight_state_estimator), config_.hard_sync);
+            std::move(dependencies.flight_state_estimator), config_.hard_sync,
+            config_.history_capacity);
     } else {
         hard_sync_engine_ = hard_sync::create_hard_sync_engine(
             config_.hard_sync, [this](const std::string& message) { log(message); });
     }
     imu_pipeline_ = std::make_unique<ImuPipeline>(
         std::move(imu_source), hard_sync_engine_,
-        config_.history_capacity, *generation_coordinator_,
+        *generation_coordinator_,
         std::move(imu_callbacks));
 
     if (command_sink_ && monotonic_clock_ && dependencies.command_mapper) {

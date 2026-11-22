@@ -34,6 +34,8 @@ struct ImuKinematicSample {
     /** @brief 原始设备帧号；不提供帧号的模拟源保持为空。 */
     std::optional<std::uint32_t> imu_index = std::nullopt;
     std::uint8_t trigger_flag = 0;
+    /** @brief 硬触发计数；空值表示输入协议尚未提供。 */
+    std::optional<std::uint16_t> last_trig_seq = std::nullopt;
 };
 
 struct TargetObservation {

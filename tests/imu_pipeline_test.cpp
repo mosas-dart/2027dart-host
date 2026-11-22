@@ -116,7 +116,7 @@ int main() {
     };
     runtime::ImuPipeline pipeline(
         std::move(bad_source),
-        hard_sync::create_hard_sync_engine({}), 8,
+        hard_sync::create_hard_sync_engine({}),
         generation_coordinator, callbacks);
     CHECK(pipeline.start_source().status == runtime::SourceStatus::ok);
     pipeline.reset();
@@ -130,7 +130,6 @@ int main() {
               "imu source returned an invalid kinematic sample");
     }
     CHECK(!pipeline.latest_state().has_value());
-    CHECK(pipeline.angular_velocity_history_size() == 0);
     pipeline.cancel_source();
     pipeline.join_worker();
     pipeline.stop_source();
@@ -146,6 +145,7 @@ int main() {
     recording_sample.outer_loop_p_rad_s = 2.345;
     recording_sample.imu_index = UINT32_MAX;
     recording_sample.trigger_flag = 1;
+    recording_sample.last_trig_seq = 321;
     auto recording_failure_source = std::make_unique<test::FakeImuSource>(
         std::vector<runtime::ImuAngularVelocitySample>{recording_sample});
     auto* recording_failure_source_control = recording_failure_source.get();
@@ -156,7 +156,8 @@ int main() {
     recording_failure_callbacks.try_record_sample =
         [&](const domain::ImuKinematicSample& sample) {
             recording_metadata_preserved = sample.imu_index == UINT32_MAX &&
-                sample.trigger_flag == 1 && sample.outer_loop_y_rad_s == -1.234 &&
+                sample.trigger_flag == 1 && sample.last_trig_seq == 321 &&
+                sample.outer_loop_y_rad_s == -1.234 &&
                 sample.outer_loop_p_rad_s == 2.345;
             return false;
         };
@@ -169,7 +170,7 @@ int main() {
     };
     runtime::ImuPipeline recording_failure_pipeline(
         std::move(recording_failure_source),
-        hard_sync::create_hard_sync_engine({}), 8,
+        hard_sync::create_hard_sync_engine({}),
         generation_coordinator, std::move(recording_failure_callbacks));
     CHECK(recording_failure_pipeline.start_source().status ==
           runtime::SourceStatus::ok);
@@ -190,6 +191,7 @@ int main() {
     CHECK(recorded_state.has_value());
     CHECK(recorded_state->imu_sample.imu_index == UINT32_MAX);
     CHECK(recorded_state->imu_sample.trigger_flag == 1);
+    CHECK(recorded_state->imu_sample.last_trig_seq == 321);
     CHECK_NEAR(recorded_state->imu_sample.outer_loop_y_rad_s, -1.234, 1e-12);
     CHECK_NEAR(recorded_state->imu_sample.outer_loop_p_rad_s, 2.345, 1e-12);
 
@@ -210,7 +212,7 @@ int main() {
     };
     runtime::ImuPipeline blocked_pipeline(
         std::move(blocked_source),
-        hard_sync::create_hard_sync_engine({}), 8,
+        hard_sync::create_hard_sync_engine({}),
         generation_coordinator, std::move(blocked_callbacks));
     CHECK(blocked_pipeline.start_source().status == runtime::SourceStatus::ok);
     blocked_pipeline.reset();

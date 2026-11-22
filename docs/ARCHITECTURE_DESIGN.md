@@ -101,7 +101,7 @@ Domain/Ports 不依赖 Nori SDK、串口类、FFmpeg、OpenCV UI 类型或具体
 |---|---|---|
 | `CameraSource` | 获取拥有生命周期的图像帧及 SDK 时间戳、接收时间 | Nori 实现 / Fake / 回放 |
 | `ImuSource` | 接收原始字节、解码固定协议并产生带时间质量的 IMU 样本 | 串口实现 / Fake / 文件回放 |
-| `TimeSync` | SDK 时钟域转单调时钟；IMU 接收时间回推；报告质量和不确定度 | 软件估时 / 将来的硬触发同步 |
+| `TimeSync` | IMU 序号时间轴；触发帧曝光中点对齐；报告时间来源和质量 | 自由采集软件估时 / `IHardSyncEngine` |
 | `VisionDetector` | 单帧目标识别，输出像素目标观测；不访问串口、日志或界面 | 当前识别器 / 替代识别器 |
 | `FlightStateEstimator` | 每个 IMU 样本输出同步姿态、纵向速度与实际起飞状态 | 第一版适配现有组合式 `AttitudeEstimator`，避免重复消费 IMU |
 | `AttitudeEstimator` / `LaunchDetector` | 可独立替换的姿态和起飞判据子模块 | 在行为回归通过后拆开组合；起飞判据先保持不变 |
@@ -172,9 +172,13 @@ Observation queues (bounded, independent)
 - IMU 周期由 `[imu].sample_rate_hz` 配置（默认 1000 Hz，即 1 ms），序号差用于确认丢帧及统计采样间隔/频率。丢失采样槽保留对应时长，不随主机接收抖动逐帧修正。
 - `Frame_Time` 时钟域、相机曝光参考偏置、IMU 测量到主机接收延迟均列为目标板校准项目。配置默认值不能被当作已校准值。
 
-### 未来硬触发
+### 硬触发统一时间轴
 
-Nori SDK 有外部硬件触发模式入口。保留 `ISyncProvider`/`ITriggerEventSource` 扩展点；当前只实现软件映射。未来要声称相机和 IMU 硬同步，触发事件/相位必须同时对下位机 IMU 时间模型可见。当前上行帧虽已提供 `imu_index` 和 `trigger_flag`，但触发标志仅记录，不足以证明 IMU 与曝光硬同步。物理连线、触发相位和 MCU 对触发脉冲的观测方式仍留待硬触发阶段设计。
+`hardware_trigger` 模式使用 `IHardSyncEngine`，不走自由采集估计器，也不在相机侧建立帧率时钟。已确认下位机在 `imu_seq % trig_div == 0` 触发，SDK 帧号与物理曝光一一对应。IMU 源只建立一次基于设备序号的单调时间轴；引擎用独立的 `last_trig_seq` 将相机原始帧号映射到触发沿，再加半曝光时间和 `dt_cal_ms` 得到曝光中点的 `SensorTime`。姿态、识别、LOS 滤波 dt、制导请求、遥测和录像均使用该时间，不使用 SDK 时间或接收时间替代。
+
+Nori 输入传递原始 32 位 `buffer.sequence`、SDK 读回的固定曝光和原始接收时间；硬触发不支持缺少逐帧曝光元数据的自动曝光。主机接收时间仅用于首帧校验和延迟诊断。标定完成前时间质量仍为 `estimated`，不宣称实测硬同步精度。
+
+现有 29-byte 上行协议保持不变，`trigger_flag` 继续仅作记录。内部 `last_trig_seq` 为空表示协议尚未提供，0 表示待机，1..65535 为循环触发计数。缺少计数返回 `trigger_metadata_unavailable`，IMU 姿态继续更新，但图像不进入制导和输出；不退回软件同步。协议升级和实机标定另行进行。
 
 ## 7. 坐标与物理量规范
 
@@ -240,7 +244,7 @@ Nori SDK 有外部硬件触发模式入口。保留 `ISyncProvider`/`ITriggerEve
 - 用逻辑分析仪或同步 GPIO 测量 IMU 测量时刻到 UART 首字节/主机接收的延迟和抖动，填写补偿值。
 - 在 640×480、120 FPS、IMU 200 Hz、日志/录像/无线满负载下记录处理阶段 P50/P95/P99/max、队列峰值/丢弃、CPU/内存。
 - 检验 capture→command-submit 首轮目标约 8.33 ms；同时报告 UART write completion 延迟，不把提交时间当作物理到达时间。
-- 硬触发实现另开阶段；先确认相机脉冲和 MCU/IMU 对共同触发的观测线路，再开发 `ISyncProvider` 实现。
+- 硬触发接口及统一时间轴已接入；后续升级上行协议以提供 `last_trig_seq`，再标定 `dt_cal_ms`、`t_net_ms` 及绝对时间基线。
 
 **验收门**：时间质量、对齐误差和延迟指标有实测报告；触发失败、时钟异常、串口积压、丢帧恢复和输出满载均按状态契约处理。
 
@@ -251,4 +255,4 @@ Nori SDK 有外部硬件触发模式入口。保留 `ISyncProvider`/`ITriggerEve
 3. IMU 测量时刻到串口首字节和主机接收时间的固定延迟/抖动；协议提供采样序号但没有 MCU 绝对时间戳，基线仍需标定。
 4. IMU/相机同步允许误差门限；首轮先采集数据，再由实测确定门限。
 5. 下位机在无新过载命令、主机退出或串口断线时的实际行为。
-6. 未来硬触发脉冲如何同时进入相机及 MCU/IMU 时间模型；当前 `trigger_flag` 不参与同步和控制。
+6. 硬触发上行计数协议升级后的联调和同步精度标定；当前 `trigger_flag` 不参与同步和控制。

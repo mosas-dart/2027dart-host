@@ -43,6 +43,9 @@ int main() {
                 static_cast<std::int64_t>(sample.sample_sequence - previous_sequence) * 5'000'000);
             else CHECK(sync->latch_launch(sample.acquisition_epoch));
             CHECK(sample.imu_index.has_value());
+            CHECK(!sample.last_trig_seq.has_value());
+            CHECK(sample.received_timestamp_ns >= 0);
+            CHECK(sample.sensor_time->source_time_ns == sample.received_timestamp_ns - 1'000'000);
             CHECK_NEAR(sample.outer_loop_y_rad_s, -1.234, 1e-12);
             CHECK_NEAR(sample.outer_loop_p_rad_s, 2.345, 1e-12);
             have_sample = true; ++delivered;

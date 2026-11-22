@@ -7,6 +7,8 @@
 #ifndef MOSAS_HARD_SYNC_HARD_SYNC_INTERFACE_HPP
 #define MOSAS_HARD_SYNC_HARD_SYNC_INTERFACE_HPP
 
+#include <mosas/domain/time.hpp>
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -41,11 +43,12 @@ using Mat3d = std::array<double, 9>;
 /** @brief IMU 同步输入包。 */
 struct ImuSyncPacket {
     std::uint32_t imu_seq = 0;                  ///< 1000 Hz 递增序号（1 ms 虚拟时钟，允许 uint32 回绕）。
-    std::uint16_t last_trig_seq = 0;            ///< 0=未触发/待机；首个脉冲=1；运行态 65535 -> 1 回绕。
+    std::optional<std::uint16_t> last_trig_seq = std::nullopt; ///< 空=协议未提供；0=待机；1..65535 循环。
     double gyro_rad_s[3] = {0.0, 0.0, 0.0};     ///< 机体系三轴角速度 [x, y, z]，单位：rad/s。
     double acc_mps2[3] = {0.0, 0.0, 0.0};       ///< 机体系三轴比力 [x, y, z]，单位：m/s²。
     double host_rx_ms = 0.0;                    ///< 上位机单调时钟接收时刻（ms），用于首帧校验与延迟统计。
     const domain::ImuKinematicSample* raw_sample = nullptr;  ///< 原始领域样本指针（可选）。
+    domain::SensorTime sample_time{};           ///< 唯一 IMU 序号时间轴上的采样时间，不是接收时间。
 };
 
 /** @brief 相机硬件触发事件。 */
@@ -54,6 +57,7 @@ struct CameraTriggerEvent {
     bool hw_frame_cnt_is_16bit = false;  ///< true 时按 65536 回绕展开；false 按 uint32 展开。
     std::uint32_t exposure_us = 0;       ///< 本帧实际曝光时长，单位：微秒。
     double host_rx_ms = 0.0;             ///< 相机回调/取帧的上位机单调时钟时刻（ms）。
+    domain::SensorTime capture_time{};   ///< 仅自由采集/仿真估计器使用；硬同步忽略此值。
 };
 
 /** @brief 硬同步参数配置。 */
@@ -104,6 +108,7 @@ enum class AlignStatus : std::uint8_t {
     imu_ring_out_of_range_or_timeout,
     attitude_not_initialized,
     invalid_input,
+    trigger_metadata_unavailable,
 };
 
 /** @brief 与相机曝光中点时间对齐的位姿与运动状态。 */
@@ -111,7 +116,7 @@ struct SyncAlignedPose {
     AlignStatus status = AlignStatus::invalid_input;
     std::uint64_t matched_trig_seq = 0;
     std::uint32_t trig_imu_seq = 0;
-    double target_imu_seq_ms = 0.0;
+    domain::SensorTime time{};          ///< 曝光中点或 IMU 采样时间；下游计算、记录和命令共用。
     Quatd q_w_from_b{};
     Mat3d r_w_from_b{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     Vec3d gyro_unbiased_rad_s{};

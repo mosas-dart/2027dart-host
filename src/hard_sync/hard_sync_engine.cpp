@@ -44,6 +44,8 @@ struct PoseSample {
     Vec3d gyro;
     double speed_mps = 0.0;
     AttitudeMode mode = AttitudeMode::static_calib;
+    domain::SensorTime time{};
+    std::int64_t launch_transition_time_ns = -1;
 };
 
 void store_attitude(SyncAlignedPose& pose, const Quatd& q, const Vec3d& gyro,
@@ -138,7 +140,15 @@ public:
 
     Update observe(const ImuSyncPacket& packet, const HardSyncConfig& cfg,
                    HardSyncDiagnostics& diag) noexcept {
-        const auto raw = packet.last_trig_seq;
+        available_ = packet.last_trig_seq.has_value();
+        if (!available_) {
+            records_.fill({});
+            last_raw_ = 0;
+            unwrapped_ = 0;
+            ++generation_;
+            return Update::standby;
+        }
+        const auto raw = *packet.last_trig_seq;
         if (raw == last_raw_) {
             return Update::unchanged;
         }
@@ -163,7 +173,10 @@ public:
         for (auto remaining = count; remaining != 0; --remaining) {
             const auto j = remaining - 1;
             const auto trig = unwrapped_ - j;
-            records_[trig % records_.size()] = {trig, edge - static_cast<std::uint32_t>(j) * cfg.trig_div};
+            const auto back_ms = phase + static_cast<std::uint32_t>(j) * cfg.trig_div;
+            records_[trig % records_.size()] = {
+                trig, edge - static_cast<std::uint32_t>(j) * cfg.trig_div,
+                packet.sample_time.monotonic_ns - static_cast<std::int64_t>(back_ms) * 1'000'000};
         }
         if (count > 1) {
             diag.trig_backfill_count += count - 1;
@@ -171,24 +184,27 @@ public:
         return Update::advanced;
     }
 
-    std::optional<std::uint32_t> find(std::uint64_t trig) const noexcept {
+    struct Record {
+        std::uint64_t trig = 0;
+        std::uint32_t imu = 0;
+        std::int64_t timestamp_ns = -1;
+    };
+
+    std::optional<Record> find(std::uint64_t trig) const noexcept {
         const auto& record = records_[trig % records_.size()];
         if (trig != 0 && record.trig == trig) {
-            return record.imu;
+            return record;
         }
         return std::nullopt;
     }
 
+    bool available() const noexcept { return available_; }
     bool active() const noexcept { return last_raw_ != 0; }
     double first_host_ms() const noexcept { return first_host_ms_; }
     std::uint64_t generation() const noexcept { return generation_; }
 
 private:
-    struct Record {
-        std::uint64_t trig = 0;
-        std::uint32_t imu = 0;
-    };
-
+    bool available_ = false;
     std::array<Record, 64> records_{};
     std::uint16_t last_raw_ = 0;
     std::uint64_t unwrapped_ = 0;
@@ -214,13 +230,15 @@ public:
         speed_mps_ = 0.0;
         previous_.reset();
         previous_high_ = false;
+        launch_transition_time_ns_ = -1;
         diag.attitude_initialized = false;
         diag.mode = AttitudeMode::static_calib;
     }
 
     ImuUpdate update(std::uint32_t seq, const Vec3d& gyro, const Vec3d& acc,
+                     const domain::SensorTime& time,
                      ImuSyncBuffer& imu, HardSyncDiagnostics& diag) noexcept {
-        const ImuKinSample curr{seq, gyro, acc};
+        const ImuKinSample curr{seq, gyro, acc, time};
         const auto d_seq = previous_ ? valid_step(*previous_, curr) : 0U;
         ImuUpdate result;
         result.gap = previous_.has_value() && d_seq == 0;
@@ -242,6 +260,7 @@ public:
             const bool high = motion_acc > cfg_.motion_start_acc_threshold_mps2;
             if (high && previous_high_ && diag.attitude_initialized) {
                 diag.mode = AttitudeMode::dynamic_integration;
+                launch_transition_time_ns_ = time.monotonic_ns;
                 replay(imu);
             }
             previous_high_ = high;
@@ -250,7 +269,8 @@ public:
         }
         previous_ = curr;
         if (diag.attitude_initialized) {
-            imu.push({seq, q_, gyro - bias_, speed_mps_, diag.mode});
+            imu.push({seq, q_, gyro - bias_, speed_mps_, diag.mode, time,
+                      launch_transition_time_ns_});
             result.wrote_pose = true;
         }
         return result;
@@ -261,6 +281,7 @@ private:
         std::uint32_t seq = 0;
         Vec3d gyro;
         Vec3d acc;
+        domain::SensorTime time;
     };
     struct StaticSample {
         Vec3d gyro;
@@ -318,7 +339,8 @@ private:
         for (; back != 0; --back) {
             const auto& a = before_current(back);
             const auto& b = before_current(back - 1);
-            imu.rewrite({a.seq, q_, a.gyro - bias_, speed_mps_, AttitudeMode::dynamic_integration});
+            imu.rewrite({a.seq, q_, a.gyro - bias_, speed_mps_, AttitudeMode::dynamic_integration,
+                         a.time, launch_transition_time_ns_});
             if (const auto d_seq = valid_step(a, b); d_seq != 0) {
                 integrate(a, b, d_seq);
             }
@@ -339,6 +361,7 @@ private:
     double speed_mps_ = 0.0;
     std::optional<ImuKinSample> previous_;
     bool previous_high_ = false;
+    std::int64_t launch_transition_time_ns_ = -1;
 };
 
 struct CameraUpdate {
@@ -365,12 +388,17 @@ public:
                        HardSyncDiagnostics& diag, std::unique_lock<std::mutex>& lock) noexcept {
         CameraUpdate update;
         auto& pose = update.pose;
+        if (!trigs.available()) {
+            pose.status = AlignStatus::trigger_metadata_unavailable;
+            return update;
+        }
         const double offset = (static_cast<double>(event.exposure_us) * 1e-3) * 0.5 + cfg_.dt_cal_ms;
         const double whole = std::floor(offset);
         const bool host_time_used = cfg_.enable_latency_profiling ||
                                     (!diag.sync_locked && cfg_.enable_first_frame_check);
-        if ((host_time_used && (!std::isfinite(event.host_rx_ms) ||
-                                (trigs.active() && !std::isfinite(trigs.first_host_ms())))) ||
+        if ((host_time_used && (!std::isfinite(event.host_rx_ms) || event.host_rx_ms < 0.0 ||
+                                (trigs.active() && (!std::isfinite(trigs.first_host_ms()) ||
+                                                    trigs.first_host_ms() < 0.0)))) ||
             whole < std::numeric_limits<std::int32_t>::min() ||
             whole > std::numeric_limits<std::int32_t>::max()) {
             return update;
@@ -404,7 +432,7 @@ public:
         }
 
         const auto generation = trigs.generation();
-        std::optional<std::uint32_t> edge;
+        std::optional<TrigSeqMap::Record> edge;
         const auto mapped = [&] {
             if (generation != trigs.generation()) {
                 return true;
@@ -417,10 +445,16 @@ public:
             pose.status = AlignStatus::trig_seq_not_found_timeout;
             return update;
         }
-        pose.trig_imu_seq = *edge;
-        const std::uint32_t lo = *edge + static_cast<std::uint32_t>(whole_ms);
+        pose.trig_imu_seq = edge->imu;
+        const auto target_ns = static_cast<long double>(edge->timestamp_ns) + offset * 1e6L;
+        if (target_ns < 0 || target_ns > std::numeric_limits<std::int64_t>::max()) {
+            return update;
+        }
+        pose.time = {static_cast<std::int64_t>(std::round(target_ns)), -1, -1,
+                     domain::ClockDomain::device, domain::TimestampSource::hardware_sync,
+                     domain::TimestampQuality::estimated};
+        const std::uint32_t lo = edge->imu + static_cast<std::uint32_t>(whole_ms);
         const std::uint32_t hi = frac_ms > 1e-9 ? lo + 1U : lo;
-        pose.target_imu_seq_ms = static_cast<double>(lo) + frac_ms;
         if (!diag.attitude_initialized) {
             pose.status = AlignStatus::attitude_not_initialized;
             return update;
@@ -451,6 +485,10 @@ public:
                        a.gyro + (b.gyro - a.gyro) * alpha,
                        a.speed_mps + (b.speed_mps - a.speed_mps) * alpha,
                        a.mode);
+        pose.launch_transition_time_ns = b.launch_transition_time_ns;
+        pose.mode = pose.launch_transition_time_ns >= 0 &&
+                    pose.time.monotonic_ns >= pose.launch_transition_time_ns
+                        ? AttitudeMode::dynamic_integration : AttitudeMode::static_calib;
         return update;
     }
 
@@ -521,7 +559,7 @@ public:
             const std::lock_guard<std::mutex> lock(mutex_);
             ++diag_.imu_packets_total;
             if (finite(gyro) && finite(acc)) {
-                sample = attitude_.update(packet.imu_seq, gyro, acc, imu_, diag_);
+                sample = attitude_.update(packet.imu_seq, gyro, acc, packet.sample_time, imu_, diag_);
             }
             trigger = trigs_.observe(packet, cfg_, diag_);
             if (trigger == TrigSeqMap::Update::standby) {
@@ -590,7 +628,8 @@ public:
         }
         const auto& sample = imu_.newest();
         SyncAlignedPose pose;
-        pose.target_imu_seq_ms = sample.imu_seq;
+        pose.time = sample.time;
+        pose.launch_transition_time_ns = sample.launch_transition_time_ns;
         pose.camera_dropped_frames = diag_.camera_dropped_frames;
         store_attitude(pose, sample.q, sample.gyro, sample.speed_mps, sample.mode);
         if (!diag_.attitude_initialized) {

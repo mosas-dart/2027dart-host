@@ -32,6 +32,10 @@ struct ImuAngularVelocitySample {
     /** @brief 原始设备帧号；非串口数据源未提供时为空。 */
     std::optional<std::uint32_t> imu_index = std::nullopt;
     std::uint8_t trigger_flag = 0;
+    /** @brief 独立的硬触发计数；旧协议未提供，不从 trigger_flag 推导。 */
+    std::optional<std::uint16_t> last_trig_seq = std::nullopt;
+    /** @brief 原始串口帧首字节的主机接收时间，仅用于延迟诊断。 */
+    TimestampNs received_timestamp_ns = -1;
 };
 
 }  // namespace mosas::runtime

@@ -211,6 +211,42 @@ int compensated_warmup(std::int64_t bias) {
     return 0;
 }
 
+/** @return 硬触发只传递原始计数和 SDK 固定曝光，不再建立相机独立时钟。 */
+int hardware_trigger_metadata() {
+    using namespace mosas;
+    app::CameraAppConfig config;
+    config.width = config.height = 2;
+    config.fps = 100;
+    config.pixel_format = "YUYV";
+    config.auto_exposure = false;
+    config.camera_timestamp_bias_ns = std::numeric_limits<std::int64_t>::max();
+    auto sdk = std::make_shared<CameraSdk>();
+    auto sync = std::make_shared<domain::AcquisitionSync>(1);
+    app::NoriSdkCameraSource camera(config, sdk);
+    camera.bind_acquisition_sync(sync);
+    CHECK(camera.configure({runtime::CameraCaptureMode::hardware_trigger}).status == runtime::SourceStatus::ok);
+    sdk->emit(0, 1'000'000'000);
+    runtime::CameraFrame frame;
+    CHECK(camera.capture(&frame).status == runtime::SourceStatus::ok);
+    CHECK(frame.timestamp_ns == -1 && !frame.sensor_time);
+    CHECK(frame.trigger_event.has_value());
+    CHECK(frame.trigger_event->hw_frame_cnt == 0);
+    CHECK(!frame.trigger_event->hw_frame_cnt_is_16bit);
+    CHECK(frame.trigger_event->exposure_us == 1000);
+    CHECK_NEAR(frame.trigger_event->host_rx_ms, frame.received_timestamp_ns / 1e6, 1e-6);
+    CHECK(sync->state().ready);
+    CHECK(camera.time_diagnostics().baselines == 0);
+    sdk->emit(65536);
+    CHECK(camera.capture(&frame).status == runtime::SourceStatus::ok);
+    CHECK(frame.trigger_event->hw_frame_cnt == 65536);
+    camera.stop();
+
+    config.auto_exposure = true;
+    app::NoriSdkCameraSource automatic_camera(config, sdk);
+    CHECK(automatic_camera.configure({runtime::CameraCaptureMode::hardware_trigger}).status == runtime::SourceStatus::fatal);
+    return 0;
+}
+
 /** @return Zero if impossible compensated host clocks fail before synchronization or publication. */
 int invalid_compensation() {
     using namespace mosas;
@@ -279,5 +315,6 @@ int main() {
         CHECK(compensated_warmup(bias) == 0);
     }
     CHECK(invalid_compensation() == 0);
+    CHECK(hardware_trigger_metadata() == 0);
     return 0;
 }

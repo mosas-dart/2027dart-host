@@ -3,9 +3,6 @@
 #include "launch_generation_coordinator.hpp"
 #include "runtime_value_helpers.hpp"
 
-#include <mosas/runtime/rotation_matrix3.hpp>
-#include <mosas/runtime/vector3.hpp>
-
 #include <cmath>
 #include <exception>
 #include <stdexcept>
@@ -20,33 +17,17 @@ bool is_finite(const Vector3& value) noexcept {
     return is_finite(value.x) && is_finite(value.y) && is_finite(value.z);
 }
 
-Vector3 to_runtime_vector(
-    const domain::AngularVelocityDartRadPerSec& value) {
-    return {value.x, value.y, value.z};
-}
-
-RotationMatrix3 to_runtime_rotation(
-    const domain::Rotation3<domain::NavigationFrameTag,
-                            domain::DartFrameTag>& rotation) {
-    const auto& matrix = rotation.matrix();
-    return {matrix[0], matrix[1], matrix[2], matrix[3], matrix[4],
-            matrix[5], matrix[6], matrix[7], matrix[8]};
-}
-
 }  // namespace
 
 ImuPipeline::ImuPipeline(
     std::unique_ptr<ImuSource> source,
     std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine,
-    std::size_t history_capacity,
     LaunchGenerationCoordinator& generation_coordinator,
     ImuPipelineCallbacks callbacks)
     : source_(std::move(source)),
       hard_sync_engine_(std::move(hard_sync_engine)),
       generation_coordinator_(generation_coordinator),
-      callbacks_(std::move(callbacks)),
-      angular_velocity_history_(history_capacity),
-      attitude_history_(history_capacity) {}
+      callbacks_(std::move(callbacks)) {}
 
 ImuPipeline::~ImuPipeline() = default;
 
@@ -63,8 +44,7 @@ SourceResult ImuPipeline::start_source() {
 
 void ImuPipeline::reset() noexcept {
     const auto epoch = acquisition_state().epoch;
-    angular_velocity_history_.reset();
-    attitude_history_.reset();
+    previous_sample_timestamp_ns_ = -1;
     fallback_imu_seq_ = 0;
     if (hard_sync_engine_ != nullptr) {
         hard_sync_engine_->reset_to_static_calib();
@@ -104,28 +84,6 @@ std::optional<ImuStateSnapshot> ImuPipeline::latest_state() const {
     const auto sync = acquisition_state();
     if (!sync.ready || sync.epoch != acquisition_epoch_.load()) return std::nullopt;
     return latest_state_;
-}
-
-std::optional<ImuAngularVelocityLookup> ImuPipeline::angular_velocity_at(
-    TimestampNs timestamp_ns) const noexcept {
-    const auto sync = acquisition_state();
-    if (!sync.ready || sync.epoch != acquisition_epoch_.load()) return std::nullopt;
-    const auto result = angular_velocity_history_.find_interpolated(timestamp_ns);
-    const auto after = acquisition_state();
-    return after.ready && after.epoch == sync.epoch ? result : std::nullopt;
-}
-
-std::optional<AttitudeLookup> ImuPipeline::attitude_at(
-    TimestampNs timestamp_ns) const noexcept {
-    const auto sync = acquisition_state();
-    if (!sync.ready || sync.epoch != acquisition_epoch_.load()) return std::nullopt;
-    const auto result = attitude_history_.find_interpolated(timestamp_ns);
-    const auto after = acquisition_state();
-    return after.ready && after.epoch == sync.epoch ? result : std::nullopt;
-}
-
-std::size_t ImuPipeline::angular_velocity_history_size() const noexcept {
-    return angular_velocity_history_.size();
 }
 
 ImuSourceDiagnostics ImuPipeline::diagnostics() const noexcept {
@@ -184,6 +142,11 @@ void ImuPipeline::worker_loop() noexcept {
                 return;
             }
 
+            if (sample.timestamp_ns <= previous_sample_timestamp_ns_) {
+                report_fault("imu sample timestamp is not increasing");
+                return;
+            }
+
             domain::ImuKinematicSample domain_sample{};
             domain_sample.time = detail::resolve_sensor_time(sample.timestamp_ns, sample.sensor_time);
             domain_sample.acceleration = {sample.acceleration.x,
@@ -200,21 +163,22 @@ void ImuPipeline::worker_loop() noexcept {
             domain_sample.outer_loop_p_rad_s = sample.outer_loop_p_rad_s;
             domain_sample.imu_index = sample.imu_index;
             domain_sample.trigger_flag = sample.trigger_flag;
+            domain_sample.last_trig_seq = sample.last_trig_seq;
 
             hard_sync::ImuSyncPacket packet{};
             packet.imu_seq = sample.imu_index.value_or(fallback_imu_seq_++);
-            packet.last_trig_seq = static_cast<std::uint16_t>(sample.trigger_flag);
+            packet.last_trig_seq = sample.last_trig_seq;
             packet.gyro_rad_s[0] = sample.angular_velocity.x;
             packet.gyro_rad_s[1] = sample.angular_velocity.y;
             packet.gyro_rad_s[2] = sample.angular_velocity.z;
             packet.acc_mps2[0] = sample.acceleration.x;
             packet.acc_mps2[1] = sample.acceleration.y;
             packet.acc_mps2[2] = sample.acceleration.z;
-            packet.host_rx_ms = static_cast<double>(sample.timestamp_ns) / 1e6;
+            packet.host_rx_ms = static_cast<double>(sample.received_timestamp_ns) / 1e6;
             packet.raw_sample = &domain_sample;
+            packet.sample_time = domain_sample.time;
 
             domain::FlightStateSnapshot snapshot{};
-            const char* history_error = nullptr;
             generation_coordinator_.with_generation(
                 [&](std::uint64_t active_generation) {
                     if (active_generation != estimator_generation) {
@@ -290,39 +254,10 @@ void ImuPipeline::worker_loop() noexcept {
 
                     snapshot.imu_sample.angular_velocity =
                         snapshot.attitude.corrected_angular_velocity;
-
-                    const ImuAngularVelocitySample corrected_sample{
-                        sample.timestamp_ns, sample.acceleration,
-                        to_runtime_vector(
-                            snapshot.attitude.corrected_angular_velocity),
-                        sample.servo_control_p_normalized,
-                        sample.servo_control_y_normalized, sample.sensor_time};
-                    if (!angular_velocity_history_.push(corrected_sample)) {
-                        history_error =
-                            "imu angular velocity timestamp is not increasing";
-                    }
-                    if (history_error == nullptr && snapshot.attitude.valid &&
-                        !attitude_history_.push(
-                            {sample.timestamp_ns,
-                             snapshot.attitude.pitch_rad.value,
-                             snapshot.attitude.roll_rad.value,
-                             snapshot.speed_mps.value,
-                             to_runtime_rotation(
-                                 snapshot.attitude.navigation_from_dart),
-                             snapshot.launch.phase ==
-                                 domain::LaunchPhase::launched,
-                             snapshot.launch.transition_time.monotonic_ns,
-                             estimator_generation})) {
-                        history_error =
-                            "imu attitude/speed state is invalid or timestamp is not increasing";
-                    }
                 });
             const auto after = acquisition_state();
             if (!after.ready || after.epoch != sync.epoch) continue;
-            if (history_error != nullptr) {
-                report_fault(history_error);
-                return;
-            }
+            previous_sample_timestamp_ns_ = sample.timestamp_ns;
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 latest_state_ = snapshot;

@@ -27,10 +27,12 @@ public:
     void reset() noexcept override {
         std::lock_guard<std::mutex> lock(mutex_);
         overlays_.clear();
+        frames_.clear();
     }
     bool record(const mosas::runtime::ProcessedFrame& frame) override {
         std::lock_guard<std::mutex> lock(mutex_);
         overlays_.push_back(frame.overlay);
+        frames_.push_back(frame);
         return true;
     }
     void cancel() noexcept override {}
@@ -43,9 +45,16 @@ public:
         return overlays_;
     }
 
+    /** @return 输出端收到的完整帧快照，用于检查统一时间戳。 */
+    std::vector<mosas::runtime::ProcessedFrame> frames() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return frames_;
+    }
+
 private:
     mutable std::mutex mutex_;
     std::vector<mosas::domain::GuidanceOverlay> overlays_;
+    std::vector<mosas::runtime::ProcessedFrame> frames_;
 };
 
 /** @brief 创建有效的拥有型测试帧，不依赖 OpenCV 或相机 SDK。 */
@@ -186,6 +195,110 @@ int verify_dynamic_speed(mosas::runtime::LaunchDetectionMode mode) {
     return 0;
 }
 
+/** @brief 硬触发曝光中点必须贯穿识别、姿态、滤波、命令及录像，忽略 SDK 和接收抖动。 */
+int verify_hard_sync_time() {
+    using namespace mosas;
+    constexpr std::int64_t origin = 1'000'000'000;
+    std::vector<runtime::ImuAngularVelocitySample> samples;
+    for (std::uint32_t seq = 0; seq <= 40; ++seq) {
+        runtime::ImuAngularVelocitySample sample{
+            origin + seq * 1'000'000, {0.0, 9.80665, 0.0}, {}, 0.0, 0.0};
+        if (seq == 4 || seq == 5) sample.acceleration.x = 40.0;
+        sample.imu_index = seq;
+        sample.last_trig_seq = seq / 8;
+        sample.trigger_flag = 1;
+        sample.received_timestamp_ns = sample.timestamp_ns + 10'000'000 + (seq % 8) * 1'000'000;
+        samples.push_back(sample);
+    }
+    std::vector<runtime::CameraFrame> frames;
+    const std::array<std::uint32_t, 3> exposures{1000, 3000, 1000};
+    const std::array<std::int64_t, 3> targets{origin + 8'500'000,
+                                           origin + 17'500'000,
+                                           origin + 24'500'000};
+    for (unsigned i = 0; i < exposures.size(); ++i) {
+        auto frame = make_frame(i == 0 ? -1 : 9'000'000'000);
+        frame.received_timestamp_ns = origin + (i + 1) * 8'000'000 + 13'000'000 + i * 1'000'000;
+        frame.trigger_event = hard_sync::CameraTriggerEvent{
+            65535 + i, false, exposures[i], frame.received_timestamp_ns / 1e6, {}};
+        frames.push_back(frame);
+    }
+    auto imu = std::make_unique<test::FakeImuSource>(samples);
+    auto* imu_control = imu.get();
+    auto camera = std::make_unique<test::FakeCameraSource>(frames);
+    auto* camera_control = camera.get();
+    auto commands = std::make_unique<test::FakeCommandSink>();
+    auto* command_control = commands.get();
+    auto vision = std::make_unique<test::FakeVisionDetector>();
+    auto* vision_control = vision.get();
+    auto los = std::make_unique<test::FakeLosEstimator>();
+    auto* los_control = los.get();
+    auto rate = std::make_unique<test::FakeLosRateFilter>();
+    auto* rate_control = rate.get();
+    auto dependencies = test::mapped_dependencies();
+    // 硬触发配置不能误选默认的软件估计器。
+    dependencies.flight_state_estimator =
+        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>();
+    dependencies.monotonic_clock = std::make_unique<test::FakeClock>(origin + 40'000'000);
+    dependencies.vision_detector = std::move(vision);
+    dependencies.los_estimator = std::move(los);
+    dependencies.los_rate_filter = std::move(rate);
+    dependencies.guidance_law = std::make_unique<guidance::BallisticPngGuidance>();
+    runtime::RuntimeSupervisorConfig config;
+    config.camera_capture.mode = runtime::CameraCaptureMode::hardware_trigger;
+    config.hard_sync.t_net_ms = 3.0;
+    config.capture_queue_capacity = config.output_queue_capacity = 3;
+    auto video = std::make_unique<CapturingVideoRecorder>();
+    auto* video_control = video.get();
+    runtime::RuntimeOutputPorts outputs;
+    outputs.video = std::move(video);
+    runtime::RuntimeSupervisor runtime(std::move(imu), std::move(camera), std::move(commands),
+                                       config, std::move(dependencies), std::move(outputs));
+    CHECK(runtime.start());
+    for (unsigned i = 0; i < targets.size(); ++i) {
+        domain::VisionDetection detection;
+        detection.observation.valid = true;
+        vision_control->push(detection);
+    }
+    los_control->set_result({true, {1.0, 0.0, 0.0}});
+    rate_control->set_result({true, {true, {0.2}, {0.0}},
+                             {true, {1.0, 0.0, 0.0}, {0.0, 0.2, 0.0}}});
+    imu_control->release();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (const auto latest = runtime.latest_state(); latest && latest->time.monotonic_ns == origin + 40'000'000)
+            break;
+        std::this_thread::yield();
+    }
+    CHECK(runtime.latest_state().has_value());
+    CHECK(runtime.latest_state()->time.monotonic_ns == origin + 40'000'000);
+    CHECK(runtime.latest_state()->launch.transition_time.monotonic_ns == origin + 5'000'000);
+    camera_control->release();
+    while (std::chrono::steady_clock::now() < deadline && video_control->frames().size() < targets.size()) {
+        CHECK(!runtime.faulted());
+        std::this_thread::yield();
+    }
+    runtime.stop();
+    CHECK(!runtime.faulted());
+    const auto recorded = video_control->frames();
+    const auto submitted = command_control->commands();
+    CHECK(recorded.size() == targets.size());
+    CHECK(submitted.size() == targets.size());
+    CHECK(rate_control->inputs().size() == targets.size());
+    for (unsigned i = 0; i < targets.size(); ++i) {
+        CHECK(recorded[i].frame.timestamp_ns == targets[i]);
+        CHECK(recorded[i].frame.sensor_time->source == domain::TimestampSource::hardware_sync);
+        CHECK(recorded[i].vision_detection.observation.time.monotonic_ns == targets[i]);
+        CHECK(recorded[i].flight_state.time.monotonic_ns == targets[i]);
+        CHECK(recorded[i].flight_state.attitude.time.monotonic_ns == targets[i]);
+        CHECK(recorded[i].guidance.command.source_time.monotonic_ns == targets[i]);
+        CHECK(submitted[i].source_time.monotonic_ns == targets[i]);
+        CHECK(rate_control->inputs()[i].attitude.time.monotonic_ns == targets[i]);
+        CHECK_NEAR(rate_control->inputs()[i].dt_seconds,
+                   i == 0 ? 1.0 : (targets[i] - targets[i - 1]) * 1e-9, 1e-12);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -302,5 +415,6 @@ int main() {
                             runtime::LaunchDetectionMode::two_stage}) {
         CHECK(verify_dynamic_speed(mode) == 0);
     }
+    CHECK(verify_hard_sync_time() == 0);
     return 0;
 }
