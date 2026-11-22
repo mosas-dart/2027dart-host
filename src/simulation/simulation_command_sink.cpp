@@ -1,5 +1,5 @@
-#include <mosas/adapters/simulation_command_sink.hpp>
-#include <mosas/adapters/simulation_audit.hpp>
+#include <mosas/simulation/simulation_command_sink.hpp>
+#include <mosas/simulation/simulation_audit.hpp>
 #include <cmath>
 
 namespace mosas::adapters {

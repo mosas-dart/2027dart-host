@@ -5,7 +5,7 @@
  */
 
 #pragma once
-#include <mosas/adapters/simulation_session.hpp>
+#include <mosas/simulation/simulation_session.hpp>
 
 namespace mosas::adapters {
 class SimulationAudit;

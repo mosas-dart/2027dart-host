@@ -1,4 +1,4 @@
-#include <mosas/adapters/simulation_sources.hpp>
+#include <mosas/simulation/simulation_sources.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 #include <mosas/runtime/legacy_flight_state_adapter.hpp>
 #include "fakes/fake_algorithm_ports.hpp"

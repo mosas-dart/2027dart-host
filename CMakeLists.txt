@@ -131,7 +131,6 @@ endif()
 if(MOSAS_BUILD_APPLICATION OR MOSAS_BUILD_OPENCV_ADAPTERS)
     add_library(mosas_app_core STATIC
         src/app/app_config.cpp
-    src/app/acquisition_time_report.cpp
         src/app/camera_imu_sync_session.cpp
         src/app/camera_imu_sync_sources.cpp
         src/app/config_parsing.cpp
@@ -598,7 +597,7 @@ if(BUILD_TESTING)
         target_link_libraries(command_adapter_test PRIVATE mosas_app)
         add_test(NAME command_adapter_test COMMAND command_adapter_test)
 
-        foreach(test nori_sequence_time_test serial_sequence_time_test device_time_report_test)
+        foreach(test nori_sequence_time_test serial_sequence_time_test)
             add_executable(${test} tests/${test}.cpp)
             configure_mosas_target(${test})
             target_link_libraries(${test} PRIVATE mosas_app)
@@ -635,11 +634,6 @@ if(BUILD_TESTING)
         target_compile_definitions(hard_sync_config_test PRIVATE MOSAS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
         target_link_libraries(hard_sync_config_test PRIVATE mosas_app_core)
         add_test(NAME hard_sync_config_test COMMAND hard_sync_config_test)
-
-        add_executable(acquisition_time_report_test tests/acquisition_time_report_test.cpp)
-        configure_mosas_target(acquisition_time_report_test)
-        target_link_libraries(acquisition_time_report_test PRIVATE mosas_app_core)
-        add_test(NAME acquisition_time_report_test COMMAND acquisition_time_report_test)
 
         add_executable(simulation_config_test tests/simulation_config_test.cpp)
         configure_mosas_target(simulation_config_test)

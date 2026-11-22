@@ -1,9 +1,9 @@
-#include <mosas/app/simulation_runner.hpp>
+#include <mosas/simulation/simulation_runner.hpp>
 #include <mosas/app/default_guidance_algorithms.hpp>
 #include <mosas/app/output_factory.hpp>
-#include <mosas/app/simulation_contract.hpp>
-#include <mosas/adapters/simulation_command_sink.hpp>
-#include <mosas/adapters/simulation_vision_audit.hpp>
+#include <mosas/simulation/simulation_contract.hpp>
+#include <mosas/simulation/simulation_command_sink.hpp>
+#include <mosas/simulation/simulation_vision_audit.hpp>
 #include <algorithm>
 #include <cmath>
 #include <iostream>

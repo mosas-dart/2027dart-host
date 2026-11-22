@@ -1,5 +1,5 @@
-#include <mosas/app/simulation_contract.hpp>
-#include <mosas/adapters/simulation_session.hpp>
+#include <mosas/simulation/simulation_contract.hpp>
+#include <mosas/simulation/simulation_session.hpp>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>

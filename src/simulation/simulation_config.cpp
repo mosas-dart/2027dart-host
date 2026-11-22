@@ -1,4 +1,4 @@
-#include <mosas/app/simulation_config.hpp>
+#include <mosas/simulation/simulation_config.hpp>
 
 #include "../app/config_parsing.hpp"
 

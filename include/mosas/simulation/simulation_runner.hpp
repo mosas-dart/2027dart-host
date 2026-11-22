@@ -5,9 +5,9 @@
  */
 
 #pragma once
-#include <mosas/app/simulation_config.hpp>
-#include <mosas/adapters/simulation_sources.hpp>
-#include <mosas/adapters/simulation_audit.hpp>
+#include <mosas/simulation/simulation_config.hpp>
+#include <mosas/simulation/simulation_sources.hpp>
+#include <mosas/simulation/simulation_audit.hpp>
 #include <mutex>
 #include <set>
 

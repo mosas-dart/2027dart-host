@@ -1,4 +1,4 @@
-#include <mosas/adapters/simulation_sources.hpp>
+#include <mosas/simulation/simulation_sources.hpp>
 #include <dart_sim_transport/endpoint.hpp>
 #include "test_support.hpp"
 #include <filesystem>

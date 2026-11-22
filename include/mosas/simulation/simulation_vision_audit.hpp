@@ -5,7 +5,7 @@
  */
 
 #pragma once
-#include <mosas/adapters/simulation_audit.hpp>
+#include <mosas/simulation/simulation_audit.hpp>
 #include <mosas/ports/vision_detector.hpp>
 namespace mosas::adapters {
 /** @brief 只观察原检测结果的审计装饰器；绝不生成或提交控制请求。 */

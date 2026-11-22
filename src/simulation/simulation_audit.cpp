@@ -1,4 +1,4 @@
-#include <mosas/adapters/simulation_audit.hpp>
+#include <mosas/simulation/simulation_audit.hpp>
 #include <mosas/common/spsc_ring.hpp>
 #include <algorithm>
 #include <atomic>

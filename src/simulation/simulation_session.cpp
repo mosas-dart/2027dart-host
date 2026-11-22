@@ -1,4 +1,4 @@
-#include <mosas/adapters/simulation_session.hpp>
+#include <mosas/simulation/simulation_session.hpp>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>

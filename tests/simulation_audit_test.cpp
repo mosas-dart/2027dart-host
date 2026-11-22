@@ -1,4 +1,4 @@
-#include <mosas/adapters/simulation_audit.hpp>
+#include <mosas/simulation/simulation_audit.hpp>
 #include <mosas/guidance/command_output_mapper.hpp>
 #include "command_output_test_support.hpp"
 #include "test_support.hpp"

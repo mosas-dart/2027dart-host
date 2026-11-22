@@ -1,4 +1,4 @@
-#include <mosas/adapters/simulation_command_sink.hpp>
+#include <mosas/simulation/simulation_command_sink.hpp>
 #include <dart_sim_transport/endpoint.hpp>
 #include "test_support.hpp"
 #include "command_output_test_support.hpp"

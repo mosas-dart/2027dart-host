@@ -1,7 +1,7 @@
 /**
  * @file    device_application.hpp
  * @brief   声明设备应用的组件与启动辅助接口。
- * @details 涵盖配置加载、设备数据源初始化、进程停止信号和采集时间报告。
+ * @details 涵盖配置加载、设备数据源初始化、进程停止信号和退出统计。
  */
 
 #ifndef MOSAS_APP_DEVICE_APPLICATION_HPP
@@ -24,11 +24,8 @@ namespace mosas::app {
  *       命令输出端由各入口显式选择，公共设备支持不决定是否允许控制输出。
  */
 struct DeviceApplicationComponents {
-    /** @brief 即使提前返回或异常展开，也停止生产者并报告时间统计。 */
+    /** @brief 即使提前返回或异常展开，也停止生产者。 */
     ~DeviceApplicationComponents() noexcept;
-    /** @brief 同步输出一次最终时间诊断；仅在生产者停止后调用。 */
-    void report_acquisition_time() noexcept;
-    bool acquisition_time_reported = false;
     std::shared_ptr<serial_package::SerialPort> serial_port;
     SerialImuSource* serial_imu_source = nullptr;
     NoriSdkCameraSource* camera_source_status = nullptr;

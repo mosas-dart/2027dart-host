@@ -1,4 +1,4 @@
-#include <mosas/app/simulation_runner.hpp>
+#include <mosas/simulation/simulation_runner.hpp>
 #include <csignal>
 #include <iostream>
 #include <thread>

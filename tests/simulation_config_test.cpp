@@ -1,5 +1,5 @@
 #include <mosas/app/default_guidance_algorithms.hpp>
-#include <mosas/app/simulation_config.hpp>
+#include <mosas/simulation/simulation_config.hpp>
 #include "test_support.hpp"
 #include "command_output_test_support.hpp"
 #include <cmath>

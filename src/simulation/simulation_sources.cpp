@@ -1,4 +1,4 @@
-#include <mosas/adapters/simulation_sources.hpp>
+#include <mosas/simulation/simulation_sources.hpp>
 #include <opencv2/imgproc.hpp>
 #include <mosas/vision/opencv_image_frame.hpp>
 #include <stdexcept>

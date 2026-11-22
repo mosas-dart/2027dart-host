@@ -1,4 +1,4 @@
-#include <mosas/app/simulation_runner.hpp>
+#include <mosas/simulation/simulation_runner.hpp>
 #include <dart_sim_transport/endpoint.hpp>
 #include "test_support.hpp"
 #include <atomic>

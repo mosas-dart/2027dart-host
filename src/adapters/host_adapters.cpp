@@ -17,7 +17,9 @@ SerialCommandSink::SerialCommandSink(
 SerialCommandSink::~SerialCommandSink() { stop(); }
 
 bool SerialCommandSink::start() {
-    if (!command_output_.configured()) return fail("输出映射依赖未绑定");
+    if (!command_output_.configured()) {
+        return fail("输出映射依赖未绑定");
+    }
     if (port_ == nullptr) {
         return fail("串口对象为空");
     }
@@ -65,9 +67,11 @@ bool SerialCommandSink::try_submit(
 
 std::shared_ptr<runtime::CommandEmissionReceipt> SerialCommandSink::track_emission(
     const runtime::GuidanceCommand& command) {
-    const auto period = std::chrono::nanoseconds(1'000'000'000 / config_.send_rate_hz);
+    const auto period =
+        std::chrono::nanoseconds(1'000'000'000 / config_.send_rate_hz);
     // 提交可能撞上旧帧的在途写入；为旧写入和本次写入各留一个写超时。
-    const auto write_timeout = std::chrono::milliseconds(port_->config().write_timeout_ms);
+    const auto write_timeout =
+        std::chrono::milliseconds(port_->config().write_timeout_ms);
     return command_output_.track_emission(command, period + 2 * write_timeout);
 }
 
@@ -109,8 +113,11 @@ runtime::CommandSink::Diagnostics SerialCommandSink::diagnostics() const noexcep
 
 void SerialCommandSink::worker_loop() noexcept {
     using Clock = std::chrono::steady_clock;
-    const auto period = std::chrono::nanoseconds(1'000'000'000 / config_.send_rate_hz);
-    const auto timeout = std::chrono::milliseconds(config_.command_timeout_ms);
+    const auto period =
+        std::chrono::nanoseconds(1'000'000'000 / config_.send_rate_hz);
+    const auto command_timeout =
+        std::chrono::milliseconds(config_.command_timeout_ms);
+    constexpr double overload_step_g = 1.0 / serial_package::kControlOverloadScale;
     auto next_send_at = Clock::now();
     PendingCommand latest{};
     const auto cancelled = [this] {
@@ -126,11 +133,13 @@ void SerialCommandSink::worker_loop() noexcept {
             }
         }
         {
+            // 切代必须等待映射、写入和凭据发布全部完成，避免发布旧代际结果。
             std::lock_guard<std::mutex> send_lock(send_mutex_);
             if (cancelled()) {
                 return;
             }
-            const auto generation = active_generation_.load(std::memory_order_acquire);
+            const auto generation =
+                active_generation_.load(std::memory_order_acquire);
             if (latest.command.generation != generation) {
                 latest = {};
                 latest.command.generation = generation;
@@ -141,21 +150,29 @@ void SerialCommandSink::worker_loop() noexcept {
                 latest = pending;
             }
 
-            const bool expired = latest.submitted_at == Clock::time_point{} ||
-                                 Clock::now() - latest.submitted_at >= timeout;
+            // 周期重发不刷新提交时间；从未收到命令时也按过期处理。
+            const bool expired =
+                latest.submitted_at == Clock::time_point{} ||
+                Clock::now() - latest.submitted_at >= command_timeout;
             auto attempt = command_output_.prepare(
-                latest.command, generation, expired, 1.0 / serial_package::kControlOverloadScale);
-            if (cancelled()) return;
+                latest.command, generation, expired, overload_step_g);
+            if (cancelled()) {
+                return;
+            }
+
             const bool written = send_command(attempt.mapping.command);
-            command_output_.complete(std::move(attempt), written ? domain::CommandEmissionDisposition::serial_written
-                                                               : domain::CommandEmissionDisposition::io_rejected);
+            const auto disposition =
+                written ? domain::CommandEmissionDisposition::serial_written
+                        : domain::CommandEmissionDisposition::io_rejected;
+            command_output_.complete(std::move(attempt), disposition);
         }
 
         next_send_at += period;
         const auto now = Clock::now();
         if (next_send_at <= now) {
             // 维持周期相位，跳过已错过的时隙，不在阻塞恢复后突发补发。
-            next_send_at += period * ((now - next_send_at) / period + 1);
+            const auto missed_periods = (now - next_send_at) / period + 1;
+            next_send_at += period * missed_periods;
         }
     }
 }
@@ -169,8 +186,13 @@ bool SerialCommandSink::send_command(
         !port_->write_all(frame.data(), frame.size())) {
         send_failure_count_.fetch_add(1, std::memory_order_relaxed);
         const std::string port_error = port_->last_error();
-        fail(error.empty() ? (port_error.empty() ? "控制帧发送失败" : port_error)
-                           : error);
+        if (error.empty()) {
+            error = port_error;
+        }
+        if (error.empty()) {
+            error = "控制帧发送失败";
+        }
+        fail(error);
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);

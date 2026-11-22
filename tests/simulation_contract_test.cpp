@@ -1,4 +1,4 @@
-#include <mosas/app/simulation_contract.hpp>
+#include <mosas/simulation/simulation_contract.hpp>
 #include "test_support.hpp"
 #include <limits>
 
