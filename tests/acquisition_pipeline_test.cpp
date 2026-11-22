@@ -46,7 +46,8 @@ public:
     std::atomic<unsigned> resets{0}, updates{0};
     std::atomic<bool> launch{false};
 
-    void on_imu_packet(const hard_sync::ImuSyncPacket&) noexcept override {
+    void on_imu_packet(const hard_sync::ImuSyncPacket& packet) noexcept override {
+        time_ = packet.sample_time;
         ++updates;
     }
     hard_sync::SyncAlignedPose align_camera_frame(const hard_sync::CameraTriggerEvent&) noexcept override {
@@ -59,6 +60,7 @@ public:
         if (updates == 0) return std::nullopt;
         hard_sync::SyncAlignedPose pose;
         pose.status = hard_sync::AlignStatus::ok;
+        pose.time = time_;
         pose.mode = launch ? hard_sync::AttitudeMode::dynamic_integration
                            : hard_sync::AttitudeMode::static_calib;
         return pose;
@@ -69,6 +71,8 @@ public:
     hard_sync::HardSyncDiagnostics diagnostics() const noexcept override {
         return {};
     }
+private:
+    domain::SensorTime time_;
 };
 class Sink final : public runtime::CommandSink {
 public:

@@ -32,9 +32,11 @@ void imu(IHardSyncEngine& engine, std::uint64_t seq, std::optional<std::uint16_t
     engine.on_imu_packet(packet);
 }
 
-SyncAlignedPose frame(IHardSyncEngine& engine, std::uint32_t hw_count, double rx,
+SyncAlignedPose frame(IHardSyncEngine& engine, std::uint32_t hw_count, double capture_ms, double rx,
                       std::uint32_t exposure_us = 0, bool count_is_16bit = false) {
-    return engine.align_camera_frame({hw_count, count_is_16bit, exposure_us, rx});
+    CameraTriggerEvent event{hw_count, count_is_16bit, exposure_us, rx};
+    event.capture_time.monotonic_ns = static_cast<std::int64_t>(capture_ms * 1e6);
+    return engine.align_camera_frame(event);
 }
 
 // Analytic R_Z(pitch) R_X(roll) R_Z(angle) for a body spinning about +Z.
@@ -56,13 +58,13 @@ double rotation_error(const Quatd& a, const Quatd& b) {
 void missing_trigger_metadata() {
     auto engine = create_hard_sync_engine({});
     imu(*engine, 0, std::nullopt, host_origin_ms);
-    CHECK(engine->latest_imu_pose().has_value());
-    CHECK(frame(*engine, 1, host_origin_ms).status == AlignStatus::trigger_metadata_unavailable);
+    CHECK(engine->diagnostics().attitude_initialized && !engine->latest_imu_pose());
+    CHECK(frame(*engine, 1, host_origin_ms, host_origin_ms).status == AlignStatus::trigger_metadata_unavailable);
     CHECK(!engine->diagnostics().sync_locked);
     imu(*engine, 8, 1, host_origin_ms + 8);
-    CHECK(frame(*engine, 1, host_origin_ms + 8).status == AlignStatus::ok);
+    CHECK(frame(*engine, 1, host_origin_ms + 8, host_origin_ms + 8).status == AlignStatus::ok);
     imu(*engine, 9, std::nullopt, host_origin_ms + 9);
-    CHECK(frame(*engine, 2, host_origin_ms + 9).status == AlignStatus::trigger_metadata_unavailable);
+    CHECK(frame(*engine, 2, host_origin_ms + 9, host_origin_ms + 9).status == AlignStatus::trigger_metadata_unavailable);
     CHECK(!engine->diagnostics().sync_locked);
 }
 
@@ -96,16 +98,13 @@ void normal_alignment() {
         const double rx = host_origin_ms + seq + (seq == first_edge ? 0.0 : (seq % 5) * 3.0);
         imu(*engine, seq, trig, rx, {0.0, 0.0, bias + rate}, acc);
         if (seq == motion_gyro - 1) {
-            const auto calibrated = engine->latest_imu_pose();
-            CHECK(calibrated && calibrated->mode == AttitudeMode::static_calib);
-            CHECK(near(calibrated->gyro_unbiased_rad_s.z, 0.0));
-            const auto& r = calibrated->r_w_from_b;
-            CHECK(near(r[3] * still.x + r[4] * still.y + r[5] * still.z, gravity, 1e-6));
-            CHECK(rotation_error(calibrated->q_w_from_b, expected_spin(roll, pitch, 0.0)) < 1e-6);
+            CHECK(engine->diagnostics().attitude_initialized);
+            CHECK(engine->diagnostics().mode == AttitudeMode::static_calib);
+            CHECK(!engine->latest_imu_pose());
         }
         if (trig != 0 && seq % 8 == 0) {
             const double latency = trig % 2 != 0 ? 1.25 : 3.25;
-            const auto pose = frame(*engine, 1000U + trig, host_origin_ms + seq + latency, 1500);
+            const auto pose = frame(*engine, 1000U + trig, host_origin_ms + seq, host_origin_ms + seq + latency, 1500);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig);
             CHECK(pose.trig_imu_seq == seq);
             CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>((host_origin_ms + seq) * 1e6) - 250'000);
@@ -139,11 +138,11 @@ void imu_counter_wrap() {
         const Vec3d acc = t == 2 || t == 3 ? Vec3d{36.0, 0.0, 0.0} : Vec3d{0.0, gravity, 0.0};
         imu(*engine, 0xfffffff0ULL + t, trig, host_origin_ms + t, {0.0, 0.0, rate}, acc);
         if (trig != 0 && t % 8 == 0) {
-            const auto pose = frame(*engine, trig, host_origin_ms + t, 1500);
+            const auto pose = frame(*engine, trig, host_origin_ms + t, host_origin_ms + t, 1500);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig);
             CHECK(pose.trig_imu_seq == seq);
             CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>(host_origin_ms * 1e6) +
-                  (0xfffffff0LL + t) * 1'000'000 - 250'000);
+                  t * 1'000'000 - 250'000);
             const double theta = 12.0 * 0.001 * (t - 0.25 - 1.5);
             CHECK(rotation_error(pose.q_w_from_b, expected_spin(0.0, 0.0, theta)) < 1e-4);
         }
@@ -151,7 +150,7 @@ void imu_counter_wrap() {
     CHECK(engine->diagnostics().imu_gap_warnings == 0);
     const auto latest = engine->latest_imu_pose();
     CHECK(latest && latest->time.monotonic_ns == static_cast<std::int64_t>(host_origin_ms * 1e6) +
-          (0xfffffff0LL + 48) * 1'000'000);
+          48 * 1'000'000);
 }
 
 void trigger_counter_wrap() {
@@ -162,7 +161,7 @@ void trigger_counter_wrap() {
         const auto raw = static_cast<std::uint16_t>((trig - 1) % 65535U + 1);
         imu(*engine, tick, raw, host_origin_ms + tick);
         if (trig == 1 || trig >= 65534) {
-            const auto pose = frame(*engine, 50000U + trig, host_origin_ms + tick);
+            const auto pose = frame(*engine, 50000U + trig, host_origin_ms + tick, host_origin_ms + tick);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig);
             CHECK(pose.trig_imu_seq == tick);
         }
@@ -180,22 +179,22 @@ void trigger_backfill() {
         imu(*engine, tick, static_cast<std::uint16_t>(tick / 8), host_origin_ms + tick,
             {tick < 8 ? 0.0 : 0.01 * tick, 0.0, 0.0});
         if (tick == 8) {
-            const auto pose = frame(*engine, 100, host_origin_ms + 8);
+            const auto pose = frame(*engine, 100, host_origin_ms + 8, host_origin_ms + 8);
             CHECK(pose.status == AlignStatus::ok && pose.trig_imu_seq == 8);
         }
         if (tick == 19) {
-            const auto pose = frame(*engine, 101, host_origin_ms + 16, 1500);
+            const auto pose = frame(*engine, 101, host_origin_ms + 16, host_origin_ms + 16, 1500);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == 2 && pose.trig_imu_seq == 16);
             CHECK(pose.time.monotonic_ns == 10'016'750'000);
             CHECK(near(pose.gyro_unbiased_rad_s.x, 0.1675, 1e-7));
             CHECK(engine->diagnostics().trig_backfill_count == 0);
         }
     }
-    const auto backfill = frame(*engine, 102, host_origin_ms + 24, 1500);
+    const auto backfill = frame(*engine, 102, host_origin_ms + 24, host_origin_ms + 24, 1500);
     CHECK(backfill.status == AlignStatus::ok && backfill.matched_trig_seq == 3 && backfill.trig_imu_seq == 24);
     CHECK(backfill.time.monotonic_ns == 10'024'750'000);
     CHECK(near(backfill.gyro_unbiased_rad_s.x, 0.2475, 1e-7));
-    const auto latest = frame(*engine, 103, host_origin_ms + 32);
+    const auto latest = frame(*engine, 103, host_origin_ms + 32, host_origin_ms + 32);
     CHECK(latest.status == AlignStatus::ok && latest.matched_trig_seq == 4 && latest.trig_imu_seq == 32);
     CHECK(engine->diagnostics().trig_backfill_count == 1 && engine->diagnostics().imu_gap_warnings == 0);
 }
@@ -212,7 +211,7 @@ void camera_drops_at_wrap() {
             continue;
         }
         const auto hw = static_cast<std::uint16_t>(65533U + trig - 1);
-        const auto pose = frame(*engine, hw, host_origin_ms + tick, 0, true);
+        const auto pose = frame(*engine, hw, host_origin_ms + tick, host_origin_ms + tick, 0, true);
         CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig && pose.trig_imu_seq == tick);
         CHECK(pose.camera_dropped_frames == dropped && !pose.first_frame_healed);
         CHECK(engine->diagnostics().seq_offset == -65532);
@@ -229,30 +228,30 @@ void standby_and_heal() {
         logged_heal |= message.find("offset healed") != std::string::npos;
     });
     imu(*engine, 0, 0, host_origin_ms);
-    CHECK(frame(*engine, 990, host_origin_ms).status == AlignStatus::discarded_pre_trigger_dirty_frame);
+    CHECK(frame(*engine, 990, host_origin_ms, host_origin_ms).status == AlignStatus::discarded_pre_trigger_dirty_frame);
     imu(*engine, 8, 1, host_origin_ms + 8);
-    CHECK(frame(*engine, 1000, host_origin_ms + 11).status == AlignStatus::ok);
+    CHECK(frame(*engine, 1000, host_origin_ms + 8, host_origin_ms + 11).status == AlignStatus::ok);
     imu(*engine, 16, 2, host_origin_ms + 16);
-    CHECK(frame(*engine, 1001, host_origin_ms + 19).matched_trig_seq == 2);
+    CHECK(frame(*engine, 1001, host_origin_ms + 16, host_origin_ms + 19).matched_trig_seq == 2);
     imu(*engine, 17, 0, host_origin_ms + 17);
     CHECK(!engine->diagnostics().sync_locked && engine->diagnostics().auto_reset_count == 1);
     CHECK(engine->diagnostics().attitude_initialized && engine->latest_imu_pose());
-    CHECK(frame(*engine, 1002, host_origin_ms + 20).status == AlignStatus::discarded_pre_trigger_dirty_frame);
+    CHECK(frame(*engine, 1002, host_origin_ms + 17, host_origin_ms + 20).status == AlignStatus::discarded_pre_trigger_dirty_frame);
 
     imu(*engine, 24, 1, host_origin_ms + 24);
     imu(*engine, 32, 2, host_origin_ms + 32);
-    const auto healed = frame(*engine, 10, host_origin_ms + 32 + cfg.t_net_ms);
+    const auto healed = frame(*engine, 10, host_origin_ms + 32, host_origin_ms + 32 + cfg.t_net_ms);
     CHECK(healed.status == AlignStatus::ok && healed.matched_trig_seq == 2 && healed.trig_imu_seq == 32);
     CHECK(healed.first_frame_healed && healed.healed_missed_pulses == 1 && logged_heal);
     CHECK(engine->diagnostics().seq_offset == -8 && engine->diagnostics().sync_locked);
     imu(*engine, 40, 3, host_origin_ms + 40);
-    const auto next = frame(*engine, 11, host_origin_ms + 40 + cfg.t_net_ms);
+    const auto next = frame(*engine, 11, host_origin_ms + 40, host_origin_ms + 40 + cfg.t_net_ms);
     CHECK(next.status == AlignStatus::ok && next.matched_trig_seq == 3 && next.trig_imu_seq == 40);
     CHECK(!next.first_frame_healed && next.camera_dropped_frames == 0);
 
     engine->reset_to_static_calib();
     const auto diag = engine->diagnostics();
-    CHECK(diag.mode == AttitudeMode::static_calib && !diag.attitude_initialized && diag.sync_locked);
+    CHECK(diag.mode == AttitudeMode::static_calib && !diag.attitude_initialized && !diag.sync_locked);
     CHECK(!engine->latest_imu_pose());
 }
 
@@ -268,9 +267,7 @@ void launch_speed_dynamics_and_interpolation() {
     }
     CHECK(engine->diagnostics().attitude_initialized);
     CHECK(engine->diagnostics().mode == AttitudeMode::static_calib);
-    const auto static_pose = engine->latest_imu_pose();
-    CHECK(static_pose.has_value());
-    CHECK(near(static_pose->speed_mps, 0.0));
+    CHECK(!engine->latest_imu_pose());
 
     // 2. Trigger motion start with two consecutive high acceleration samples (> 35 m/s^2).
     // Let trigger 1 start at 504 (504 % 8 == 0).
@@ -288,14 +285,53 @@ void launch_speed_dynamics_and_interpolation() {
     }
 
     // 4. Align frame 1 (exposure midpoint at 504.75) and frame 2 (midpoint at 512.75).
-    const auto f1 = frame(*engine, 1, host_origin_ms + 504, 1500);
+    const auto f1 = frame(*engine, 1, host_origin_ms + 504, host_origin_ms + 504, 1500);
     CHECK(f1.status == AlignStatus::ok && f1.matched_trig_seq == 1);
     CHECK(f1.speed_mps >= 25.0);
 
-    const auto f2 = frame(*engine, 2, host_origin_ms + 512, 1500);
+    const auto f2 = frame(*engine, 2, host_origin_ms + 512, host_origin_ms + 512, 1500);
     CHECK(f2.status == AlignStatus::ok && f2.matched_trig_seq == 2);
     CHECK(f2.mode == AttitudeMode::dynamic_integration);
     CHECK(f2.speed_mps > f1.speed_mps);
+}
+
+/** @brief 首帧 SDK 锚定必须覆盖串口估算，并统一历史发射时刻及后续序号时间。 */
+void sdk_baseline() {
+    HardSyncConfig cfg;
+    cfg.enable_first_frame_check = false;
+    auto engine = create_hard_sync_engine(cfg);
+    for (std::uint32_t seq = 100; seq <= 112; ++seq) {
+        const auto trig = static_cast<std::uint16_t>(seq < 104 ? 0 : (seq - 104) / 8 + 1);
+        const Vec3d acc = seq == 102 || seq == 103 ? Vec3d{40.0, gravity, 0.0}
+                                                  : Vec3d{0.0, gravity, 0.0};
+        imu(*engine, seq, trig, host_origin_ms + seq + (seq % 3) * 10.0, {}, acc);
+    }
+    CHECK(engine->diagnostics().mode == AttitudeMode::dynamic_integration);
+    CHECK(!engine->latest_imu_pose());
+    CHECK(engine->align_camera_frame({10, false, 1000, 20'010.0}).status == AlignStatus::invalid_input);
+    CHECK(!engine->diagnostics().sync_locked);
+    const auto first = frame(*engine, 10, 20'000.0, 20'010.0, 1000);
+    CHECK(first.status == AlignStatus::ok && first.time.monotonic_ns == 20'000'500'000);
+    CHECK(first.launch_transition_time_ns == 19'999'000'000);
+    const auto latest = engine->latest_imu_pose();
+    CHECK(latest && latest->time.monotonic_ns == 20'008'000'000);
+    CHECK(latest->launch_transition_time_ns == first.launch_transition_time_ns);
+
+    imu(*engine, 120, 3, 20'500.0);
+    imu(*engine, 121, 3, 20'501.0);
+    // 首帧之后连无效 SDK 时间也不重新锚定；丢失的相机帧仍保留采样时长。
+    const auto later = engine->align_camera_frame({12, false, 1000, 20'600.0});
+    CHECK(later.status == AlignStatus::ok && later.time.monotonic_ns == 20'016'500'000);
+    CHECK(later.camera_dropped_frames == 1);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 20'017'000'000);
+
+    engine->reset_to_static_calib();
+    CHECK(!engine->latest_imu_pose() && !engine->diagnostics().sync_locked);
+    imu(*engine, 0, 0, 25'000.0);
+    imu(*engine, 8, 1, 25'008.0);
+    const auto restarted = frame(*engine, 0, 25'008.0, 25'010.0);
+    CHECK(restarted.status == AlignStatus::ok && restarted.time.monotonic_ns == 25'008'000'000);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == restarted.time.monotonic_ns);
 }
 
 }  // namespace
@@ -309,6 +345,7 @@ int main() {
     camera_drops_at_wrap();
     standby_and_heal();
     launch_speed_dynamics_and_interpolation();
-    std::puts("8 hard sync scenarios passed (including canonical time and missing metadata)");
+    sdk_baseline();
+    std::puts("9 hard sync scenarios passed (including SDK baseline and startup publication gating)");
     return 0;
 }

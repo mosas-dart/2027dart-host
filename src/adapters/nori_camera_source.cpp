@@ -774,9 +774,21 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
     pending.height = frame->PixFormat.u_Height;
     pending.received_timestamp_ns = runtime::monotonic_timestamp_ns();
     if (config_.capture_mode == runtime::CameraCaptureMode::hardware_trigger) {
+        // 硬触发基线只接受 SDK 明确标记的单调曝光开始时间，不能用 Frame_Time 或回调时间替代。
+        const bool exposure_start_monotonic =
+            (frame->buffer.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
+            (frame->buffer.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK) == V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+        const auto exposure_start_ns = runtime::timeval_to_nanoseconds(
+            frame->buffer.timestamp.tv_sec, frame->buffer.timestamp.tv_usec);
+        if (!exposure_start_monotonic || !exposure_start_ns) {
+            dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
+            return NORI_OK;
+        }
         pending.trigger_event = hard_sync::CameraTriggerEvent{
             frame->buffer.sequence, false, sdk_configuration_.exposure_us,
-            static_cast<double>(pending.received_timestamp_ns) / 1e6, {}};
+            static_cast<double>(pending.received_timestamp_ns) / 1e6,
+            {*exposure_start_ns, *exposure_start_ns, -1, domain::ClockDomain::monotonic,
+             domain::TimestampSource::camera_sdk_capture, domain::TimestampQuality::estimated}};
         pending.sequence = frame->buffer.sequence;
         pending.acquisition_epoch = acquisition_sync_ ? acquisition_sync_->state().epoch : 0;
         if (acquisition_sync_) acquisition_sync_->ready(1, pending.acquisition_epoch);

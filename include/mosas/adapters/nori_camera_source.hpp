@@ -80,7 +80,8 @@ public:
      * @brief 从回调队列取帧、解码为拥有型 BGR8 图像并返回时间戳。
      * @param frame 非空输出指针；成功时图像所有权由返回帧持有。
      * @return 捕获状态；队列等待期间可能阻塞，取消通过 SourceStatus::cancelled 返回。
-     * @note 硬触发帧只提供 trigger_event，时间由同步引擎生成；自由采集由首帧基线及序号推算。
+     * @note 硬触发帧通过 trigger_event 提供 SDK 单调曝光开始时间用于首帧锚定，最终时间由同步引擎生成；
+     *       自由采集由首帧基线及序号推算。
      *       自由采集的 sensor_time.source_time_ns 保留未加 bias 的 SDK 单调转换值。
      *       received_timestamp_ns 保留原始主机回调时间，不随序号时钟内部的补偿观察一起平移。
      */

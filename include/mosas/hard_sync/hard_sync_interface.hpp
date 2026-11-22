@@ -48,7 +48,7 @@ struct ImuSyncPacket {
     double acc_mps2[3] = {0.0, 0.0, 0.0};       ///< 机体系三轴比力 [x, y, z]，单位：m/s²。
     double host_rx_ms = 0.0;                    ///< 上位机单调时钟接收时刻（ms），用于首帧校验与延迟统计。
     const domain::ImuKinematicSample* raw_sample = nullptr;  ///< 原始领域样本指针（可选）。
-    domain::SensorTime sample_time{};           ///< 唯一 IMU 序号时间轴上的采样时间，不是接收时间。
+    domain::SensorTime sample_time{};           ///< 自由采集/仿真的采样时间；硬同步只使用 imu_seq 计时。
 };
 
 /** @brief 相机硬件触发事件。 */
@@ -57,7 +57,7 @@ struct CameraTriggerEvent {
     bool hw_frame_cnt_is_16bit = false;  ///< true 时按 65536 回绕展开；false 按 uint32 展开。
     std::uint32_t exposure_us = 0;       ///< 本帧实际曝光时长，单位：微秒。
     double host_rx_ms = 0.0;             ///< 相机回调/取帧的上位机单调时钟时刻（ms）。
-    domain::SensorTime capture_time{};   ///< 仅自由采集/仿真估计器使用；硬同步忽略此值。
+    domain::SensorTime capture_time{};   ///< 硬同步首帧的 SDK 单调曝光开始时间；自由采集/仿真为采集时间。
 };
 
 /** @brief 硬同步参数配置。 */
@@ -159,9 +159,9 @@ public:
     virtual void on_imu_packet(const ImuSyncPacket& packet) noexcept = 0;
     /** @brief 对齐相机硬件触发帧并返回插值姿态与速度。 */
     virtual SyncAlignedPose align_camera_frame(const CameraTriggerEvent& event) noexcept = 0;
-    /** @brief 手动重置回静止校准状态。 */
+    /** @brief 重置静止校准、序号时钟、触发映射和 SDK 首帧基线。 */
     virtual void reset_to_static_calib() noexcept = 0;
-    /** @brief 返回最新一步的 IMU 位姿与速度快照。 */
+    /** @brief 返回最新 IMU 位姿与速度；硬同步尚未获得 SDK 首帧基线时为空。 */
     virtual std::optional<SyncAlignedPose> latest_imu_pose() const noexcept = 0;
     /** @brief 返回配置的相机到机体旋转矩阵。 */
     virtual Mat3d r_body_from_cam() const noexcept = 0;

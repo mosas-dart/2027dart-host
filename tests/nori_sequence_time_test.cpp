@@ -50,7 +50,8 @@ public:
      * @param age_ns Age of the independently supplied SDK capture time.
      * @return Exact uncompensated SDK time after timeval microsecond quantization.
      */
-    std::int64_t emit(std::uint32_t sequence, std::int64_t age_ns = 0) {
+    std::int64_t emit(std::uint32_t sequence, std::int64_t age_ns = 0,
+                      std::uint32_t flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE) {
         FRAME_BUFFER_DATA frame{};
         std::array<std::uint8_t, 8> pixels{};
         get_device_video_info(0, 0, &frame.PixFormat);
@@ -59,6 +60,9 @@ public:
         const auto time = mosas::runtime::monotonic_timestamp_ns() - age_ns;
         frame.Frame_Time.tv_sec = time / 1'000'000'000;
         frame.Frame_Time.tv_usec = time % 1'000'000'000 / 1000;
+        frame.buffer.timestamp.tv_sec = frame.Frame_Time.tv_sec;
+        frame.buffer.timestamp.tv_usec = frame.Frame_Time.tv_usec;
+        frame.buffer.flags = flags;
         callback(nullptr, &frame, user);
         return frame.Frame_Time.tv_sec * 1'000'000'000LL + frame.Frame_Time.tv_usec * 1000;
     }
@@ -211,7 +215,7 @@ int compensated_warmup(std::int64_t bias) {
     return 0;
 }
 
-/** @return 硬触发只传递原始计数和 SDK 固定曝光，不再建立相机独立时钟。 */
+/** @return 硬触发传递 SDK 单调曝光开始时间、原始计数和曝光时长，不建立独立帧率时钟。 */
 int hardware_trigger_metadata() {
     using namespace mosas;
     app::CameraAppConfig config;
@@ -225,7 +229,11 @@ int hardware_trigger_metadata() {
     app::NoriSdkCameraSource camera(config, sdk);
     camera.bind_acquisition_sync(sync);
     CHECK(camera.configure({runtime::CameraCaptureMode::hardware_trigger}).status == runtime::SourceStatus::ok);
-    sdk->emit(0, 1'000'000'000);
+    sdk->emit(0, 0, V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC);
+    CHECK(camera.camera_timing().timestamp_dropped == 1 && !sync->state().ready);
+    sdk->emit(0, 0, V4L2_BUF_FLAG_TSTAMP_SRC_SOE);
+    CHECK(camera.camera_timing().timestamp_dropped == 2 && !sync->state().ready);
+    const auto exposure_start_ns = sdk->emit(0, 1'000'000'000);
     runtime::CameraFrame frame;
     CHECK(camera.capture(&frame).status == runtime::SourceStatus::ok);
     CHECK(frame.timestamp_ns == -1 && !frame.sensor_time);
@@ -233,6 +241,9 @@ int hardware_trigger_metadata() {
     CHECK(frame.trigger_event->hw_frame_cnt == 0);
     CHECK(!frame.trigger_event->hw_frame_cnt_is_16bit);
     CHECK(frame.trigger_event->exposure_us == 1000);
+    CHECK(frame.trigger_event->capture_time.monotonic_ns == exposure_start_ns);
+    CHECK(frame.trigger_event->capture_time.source == domain::TimestampSource::camera_sdk_capture);
+    CHECK(frame.trigger_event->capture_time.source_domain == domain::ClockDomain::monotonic);
     CHECK_NEAR(frame.trigger_event->host_rx_ms, frame.received_timestamp_ns / 1e6, 1e-6);
     CHECK(sync->state().ready);
     CHECK(camera.time_diagnostics().baselines == 0);

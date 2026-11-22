@@ -66,7 +66,7 @@ public:
 
     /**
      * @brief 获取最近一次 IMU 更新形成的完整飞行状态。
-     * @return 至少处理过一个样本时返回快照，否则为空。
+     * @return 引擎已有有效时间和状态时返回快照；硬触发首帧锚定前为空。
      */
     std::optional<ImuStateSnapshot> latest_state() const;
 
@@ -81,7 +81,7 @@ public:
 
 private:
     /**
-     * @brief 消费样本，将唯一采样时间轴传入同步引擎并发布状态。
+     * @brief 消费样本推进同步引擎，使用引擎返回的统一采样时间发布和记录状态。
      * @note 仅运行在 IMU worker；无效样本、非递增时间戳和 IMU 记录失败会触发运行时故障。
      */
     void worker_loop() noexcept;

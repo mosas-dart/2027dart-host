@@ -195,19 +195,19 @@ int verify_dynamic_speed(mosas::runtime::LaunchDetectionMode mode) {
     return 0;
 }
 
-/** @brief 硬触发曝光中点必须贯穿识别、姿态、滤波、命令及录像，忽略 SDK 和接收抖动。 */
+/** @brief SDK 首帧锚定后的统一时间必须贯穿 IMU、识别、姿态、滤波、命令及录像。 */
 int verify_hard_sync_time() {
     using namespace mosas;
     constexpr std::int64_t origin = 1'000'000'000;
     std::vector<runtime::ImuAngularVelocitySample> samples;
     for (std::uint32_t seq = 0; seq <= 40; ++seq) {
         runtime::ImuAngularVelocitySample sample{
-            origin + seq * 1'000'000, {0.0, 9.80665, 0.0}, {}, 0.0, 0.0};
+            origin + 500'000'000 + seq * 1'000'000, {0.0, 9.80665, 0.0}, {}, 0.0, 0.0};
         if (seq == 4 || seq == 5) sample.acceleration.x = 40.0;
         sample.imu_index = seq;
         sample.last_trig_seq = seq / 8;
         sample.trigger_flag = 1;
-        sample.received_timestamp_ns = sample.timestamp_ns + 10'000'000 + (seq % 8) * 1'000'000;
+        sample.received_timestamp_ns = origin + seq * 1'000'000 + 10'000'000 + (seq % 8) * 1'000'000;
         samples.push_back(sample);
     }
     std::vector<runtime::CameraFrame> frames;
@@ -219,7 +219,8 @@ int verify_hard_sync_time() {
         auto frame = make_frame(i == 0 ? -1 : 9'000'000'000);
         frame.received_timestamp_ns = origin + (i + 1) * 8'000'000 + 13'000'000 + i * 1'000'000;
         frame.trigger_event = hard_sync::CameraTriggerEvent{
-            65535 + i, false, exposures[i], frame.received_timestamp_ns / 1e6, {}};
+            65535 + i, false, exposures[i], frame.received_timestamp_ns / 1e6,
+            {i == 0 ? origin + 8'000'000 : 9'000'000'000}};
         frames.push_back(frame);
     }
     auto imu = std::make_unique<test::FakeImuSource>(samples);
@@ -262,21 +263,31 @@ int verify_hard_sync_time() {
     los_control->set_result({true, {1.0, 0.0, 0.0}});
     rate_control->set_result({true, {true, {0.2}, {0.0}},
                              {true, {1.0, 0.0, 0.0}, {0.0, 0.2, 0.0}}});
-    imu_control->release();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (const auto latest = runtime.latest_state(); latest && latest->time.monotonic_ns == origin + 40'000'000)
-            break;
+    while (imu_control->wait_count() == 0 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
-    }
-    CHECK(runtime.latest_state().has_value());
-    CHECK(runtime.latest_state()->time.monotonic_ns == origin + 40'000'000);
-    CHECK(runtime.latest_state()->launch.transition_time.monotonic_ns == origin + 5'000'000);
+    CHECK(imu_control->wait_count() == 1);
+    imu_control->release();
+    while (imu_control->wait_count() < 2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    CHECK(imu_control->wait_count() == 2);
+    CHECK(!runtime.latest_state());
     camera_control->release();
     while (std::chrono::steady_clock::now() < deadline && video_control->frames().size() < targets.size()) {
         CHECK(!runtime.faulted());
         std::this_thread::yield();
     }
+    auto next_sample = samples.back();
+    next_sample.imu_index = 41;
+    next_sample.timestamp_ns += 1'000'000;
+    imu_control->push(next_sample);
+    while (!runtime.latest_state() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    CHECK(runtime.latest_state().has_value());
+    CHECK(runtime.latest_state()->time.monotonic_ns == origin + 41'000'000);
+    CHECK(runtime.latest_state()->imu_sample.time.monotonic_ns == origin + 41'000'000);
+    CHECK(runtime.latest_state()->attitude.time.monotonic_ns == origin + 41'000'000);
+    CHECK(runtime.latest_state()->launch.transition_time.monotonic_ns == origin + 5'000'000);
     runtime.stop();
     CHECK(!runtime.faulted());
     const auto recorded = video_control->frames();

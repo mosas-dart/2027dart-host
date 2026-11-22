@@ -30,7 +30,7 @@ struct CameraFrame {
     /** @brief 采集同步代际，防止处理重新同步前的排队帧。 */
     std::uint64_t acquisition_epoch = 0;
     std::uint64_t acquisition_sequence = 0;
-    /** @brief 硬触发帧的原始 SDK 计数、位宽、固定曝光和接收时间；对齐前 timestamp_ns 无效。 */
+    /** @brief 硬触发帧的原始 SDK 计数、位宽、曝光开始时间、固定曝光和接收时间；对齐前 timestamp_ns 无效。 */
     std::optional<hard_sync::CameraTriggerEvent> trigger_event = std::nullopt;
 };
 

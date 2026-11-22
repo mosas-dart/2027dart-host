@@ -110,8 +110,8 @@ struct SyncDiagnostics {
 
 1. 运行时比较、历史查询、滤波 `dt` 和 deadline 全用 `monotonic_ns`。
 2. `CLOCK_REALTIME` 仅作为日志/会话时间；格式化事件可带 `wall_time_ns`，不得用于控制耗时。
-3. 自由采集保留 SDK `Frame_Time` 转换值；硬触发帧不依赖 SDK 时间戳，采集端仅传递触发元数据，对齐前 `timestamp_ns=-1`。
-4. 串口 IMU 根据首帧同步基线及采样频率建立唯一序号时间轴 `T(n) = T0 + round((n - n0) * 1e9 / f)`。自由采集相机使用自己的 `sequence_fixed_period` 时间；硬触发相机仅使用 `IHardSyncEngine` 返回的曝光中点 `SensorTime`，不得再按相机帧率重建或用接收时间替代。
+3. 自由采集保留 SDK `Frame_Time` 转换值；硬触发通过 `trigger_event.capture_time` 传递 SDK `buffer.timestamp` 的单调曝光开始时间，必须具备 `MONOTONIC + SOE` 标志；对齐前 `timestamp_ns=-1`，无有效 SDK 时间时不回退到 `Frame_Time` 或接收时间。
+4. 自由采集的串口 IMU 根据接收估算基线及采样频率建立序号时间轴，相机使用自己的 `sequence_fixed_period` 时间。硬触发以首个匹配到触发沿的 SDK 曝光开始时间 `T0` 及其 IMU 序号 `n0` 建立统一时间轴 `T(n) = T0 + (n - n0) * 1 ms`，默认触发到曝光延迟为 0；串口接收时间和测量延迟补偿不决定此基线。首帧前 IMU 仅内部标定和积分，不发布状态或记录临时时间。硬触发相机仅使用 `IHardSyncEngine` 返回的曝光中点 `SensorTime`，后续 SDK 时间不调整基线，也不得按相机帧率重建或用接收时间替代。
 5. 启动时通过稳定观察窗口建立基线与同步屏障；发射前发生未知失步可重新同步并重置跨时间段状态；发射后时间轴基线与周期锁定，时间异常只记入诊断，不触发重锚或清零，既有陈旧输入与 I/O 保护仍由其自身机制判定。
 6. 队列积压、串口未知失步、时钟域不明都会降低时间质量或使样本不可用；不根据接收时间猜测补号。
 7. 自由采集相机固定序号时钟的候选基线、接收观察、当前及启动时间均使用同一个 bias 平移，禁止仅补偿基线或仅补偿接收时间。`sensor_time.source_time_ns` 保留未补偿的 SDK 单调转换值，帧的 `received_timestamp_ns` 保留原始主机接收时间。固定补偿不进入失步残差、不改变预热时长；原有未来／过旧保护仍使用原始接收时间。负时间和有符号溢出必须拒绝，不做饱和修补。
@@ -439,13 +439,13 @@ public:
 
 ### 硬同步内部接口
 
-- `ImuSyncPacket` 携带原始 uint32 `imu_seq`、可选 uint16 `last_trig_seq`、唯一序号时间轴上的 `sample_time` 和原始 `host_rx_ms`；后两者不得混用。`last_trig_seq` 空值表示未提供，0 表示待机，1..65535 循环计数。
-- `CameraFrame::trigger_event` 携带原始相机帧号、计数位宽、固定曝光微秒值和原始主机接收时间。Nori 的 `buffer.sequence` 为 32 位，允许首帧为 0；不能用本地主机帧号或展开后的采集槽位冒充。
+- `ImuSyncPacket` 携带原始 uint32 `imu_seq`、可选 uint16 `last_trig_seq`、输入样本时间 `sample_time` 和原始 `host_rx_ms`。硬同步仅按设备序号推进内部时钟，忽略输入 `sample_time`；自由采集/仿真适配器继续使用该采样时间。`last_trig_seq` 空值表示未提供，0 表示待机，1..65535 循环计数。
+- `CameraFrame::trigger_event` 携带原始相机帧号、计数位宽、固定曝光微秒值、SDK 单调曝光开始时间及原始主机接收时间。Nori 的 `buffer.sequence` 为 32 位，允许首帧为 0；不能用本地主机帧号或展开后的采集槽位冒充。
 - 已确认触发沿位于 `imu_seq % trig_div == 0`，且 SDK 帧号与曝光一一对应。引擎在 IMU 的 1000 Hz 时间轴上推算触发沿，曝光中点为 `T(edge) + exposure_us * 500 ns + dt_cal_ms * 1e6 ns`。
 - `SyncAlignedPose::time` 是下游唯一采集时间；图像、曝光姿态、识别结果、滤波 dt、制导请求、CSV 和录像共用。IMU 状态及发射确认时刻也在同一单调时间轴上。接收时刻和处理耗时仅作诊断或实际发送 deadline，不冒充采集时间。
-- 缺少触发计数返回 `trigger_metadata_unavailable`，继续推进 IMU 姿态，但丢弃没有同步时间的图像，不生成伪时间或回退至软件匹配。
+- 缺少触发计数返回 `trigger_metadata_unavailable`，继续内部推进 IMU 姿态，但丢弃没有同步时间的图像；若尚未获得首帧基线，也不发布 IMU 状态或记录临时时间，不生成伪时间或回退至软件匹配。
 - 硬触发模式选择真实硬同步引擎；自由采集/仿真估计器只用于相应模式。重复的流水线姿态/角速度历史查询已移除，曝光匹配由同步引擎独占。
-- SDK 未提供逐帧曝光时长，因此 Nori 硬触发要求固定曝光，使用 SDK 读回值而非流水线常量。标定另行进行；标定前质量为 `estimated`，不标记为已验证的硬同步精度。
+- SDK 未提供逐帧曝光时长，因此 Nori 硬触发要求固定曝光，使用 SDK 读回值而非流水线常量。SDK 首帧基线在停止触发、恢复触发或丢失元数据时保持不变；显式 `reset_to_static_calib()` 同时清除姿态、设备序号时钟、触发映射及 SDK 基线，等待新的首帧。硬触发模式下 `buffer.timestamp` 与物理曝光的误差仍待实机验证，时间质量为 `estimated`，不标记为已验证的硬同步精度。
 
 ## 6. 算法接口
 

@@ -158,7 +158,8 @@ int main() {
             recording_metadata_preserved = sample.imu_index == UINT32_MAX &&
                 sample.trigger_flag == 1 && sample.last_trig_seq == 321 &&
                 sample.outer_loop_y_rad_s == -1.234 &&
-                sample.outer_loop_p_rad_s == 2.345;
+                sample.outer_loop_p_rad_s == 2.345 &&
+                sample.time.monotonic_ns == 17'000'000;
             return false;
         };
     recording_failure_callbacks.report_fault = [&](std::string message) {
@@ -168,13 +169,27 @@ int main() {
         }
         fault_condition.notify_all();
     };
+    hard_sync::HardSyncConfig recording_config;
+    recording_config.enable_first_frame_check = false;
+    std::shared_ptr<hard_sync::IHardSyncEngine> recording_engine =
+        hard_sync::create_hard_sync_engine(recording_config);
     runtime::ImuPipeline recording_failure_pipeline(
         std::move(recording_failure_source),
-        hard_sync::create_hard_sync_engine({}),
+        recording_engine,
         generation_coordinator, std::move(recording_failure_callbacks));
     CHECK(recording_failure_pipeline.start_source().status ==
           runtime::SourceStatus::ok);
     recording_failure_pipeline.reset();
+    for (std::uint32_t i = 0; i < 7; ++i) {
+        hard_sync::ImuSyncPacket packet;
+        packet.imu_seq = UINT32_MAX - 7 + i;
+        packet.last_trig_seq = 1;
+        packet.acc_mps2[1] = 9.80665;
+        recording_engine->on_imu_packet(packet);
+    }
+    hard_sync::CameraTriggerEvent first_frame;
+    first_frame.capture_time.monotonic_ns = 10'000'000;
+    CHECK(recording_engine->align_camera_frame(first_frame).status == hard_sync::AlignStatus::ok);
     recording_failure_pipeline.start_worker();
     recording_failure_source_control->release();
     {
@@ -189,6 +204,8 @@ int main() {
     CHECK(recording_metadata_preserved);
     const auto recorded_state = recording_failure_pipeline.latest_state();
     CHECK(recorded_state.has_value());
+    CHECK(recorded_state->time.monotonic_ns == 17'000'000);
+    CHECK(recorded_state->imu_sample.time.monotonic_ns == 17'000'000);
     CHECK(recorded_state->imu_sample.imu_index == UINT32_MAX);
     CHECK(recorded_state->imu_sample.trigger_flag == 1);
     CHECK(recorded_state->imu_sample.last_trig_seq == 321);
