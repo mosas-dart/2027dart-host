@@ -147,9 +147,10 @@ std::string TelemetryCsvRecorder::make_csv_row(
     const auto& launch = flight_state.launch;
     const auto* emitted = frame.command_emission ? &*frame.command_emission : nullptr;
     std::ostringstream row;
-    row << frame_index << ',' << frame.frame.timestamp_ns << ','
-        << frame.frame.received_timestamp_ns << ','
-        << (vision_detection.observation.valid ? 1 : 0) << ',' << box.x << ','
+    row << frame_index << ',' << frame.frame.time.monotonic_ns << ',';
+    if (frame.frame.trigger_event.host_rx_ms >= 0)
+        row << static_cast<std::int64_t>(frame.frame.trigger_event.host_rx_ms * 1e6);
+    row << ',' << (vision_detection.observation.valid ? 1 : 0) << ',' << box.x << ','
         << box.y << ',' << box.width << ',' << box.height << ','
         << vision_detection.diagnostics.area_pixels << ','
         << vision_detection.observation.center.u << ','

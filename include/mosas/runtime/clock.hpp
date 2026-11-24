@@ -22,10 +22,6 @@ TimestampNs realtime_timestamp_ns() noexcept;
 std::optional<TimestampNs> timeval_to_nanoseconds(
     std::int64_t seconds, std::int64_t microseconds) noexcept;
 
-std::optional<TimestampNs> realtime_to_monotonic(
-    TimestampNs source_ns, TimestampNs source_now_ns,
-    TimestampNs target_now_ns) noexcept;
-
 class SystemMonotonicClock final : public ports::IMonotonicClock {
 public:
     TimestampNs now_ns() const noexcept override;

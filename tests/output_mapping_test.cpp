@@ -1,5 +1,4 @@
 #include <mosas/output/output_mapping.hpp>
-#include <mosas/runtime/attitude_history.hpp>
 #include <mosas/vision/vision_visualizer.hpp>
 
 #include "body_vector_test_support.hpp"
@@ -202,22 +201,6 @@ int main() {
 
     detection.observation.valid = false;
     CHECK(!output::detail::make_legacy_vision_result(detection).found);
-
-    runtime::AttitudeHistory history(2);
-    CHECK(history.push({1'000, 0.0, 0.0, 16.0,
-                        test::runtime_test_rotation(0.0, 0.0, -0.2)}));
-    CHECK(history.push({3'000, 0.0, 0.0, 16.0,
-                        test::runtime_test_rotation(0.0, 0.0, 0.6)}));
-    const auto exposure = history.find_interpolated(2'000);
-    CHECK(exposure && exposure->interpolated);
-    const auto& r = exposure->body_to_navigation;
-    state.attitude.navigation_from_dart =
-        domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>(
-            {r.m00, r.m01, r.m02, r.m10, r.m11, r.m12, r.m20, r.m21, r.m22});
-    const auto interpolated_overlay = output::detail::make_legacy_overlay(overlay, state);
-    CHECK_NEAR(interpolated_overlay.attitude_yaw_rad, 0.2, 1e-12);
-    CHECK_NEAR(interpolated_overlay.attitude_pitch_rad, 0.0, 1e-12);
-    CHECK_NEAR(interpolated_overlay.attitude_roll_rad, 0.0, 1e-12);
 
     // 俯仰极点采用 yaw=0 的等价姿态约定，不输出不定的 atan2(0,0)。
     for (const double pitch : {-std::acos(-1.0) / 2.0, std::acos(-1.0) / 2.0}) {

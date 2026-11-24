@@ -1,4 +1,6 @@
 #include <mosas/hard_sync/hard_sync_engine.hpp>
+#include <mosas/common/quaternion.hpp>
+#include <mosas/runtime/legacy_flight_state_adapter.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +11,8 @@
 namespace {
 
 using namespace mosas::hard_sync;
+using mosas::common::Quaternion;
+using mosas::runtime::LegacyFlightStateEstimatorAdapter;
 
 #define CHECK(expr) do {                                                        \
     if (!(expr)) {                                                              \
@@ -17,64 +21,100 @@ using namespace mosas::hard_sync;
     }                                                                           \
 } while (false)
 
-constexpr float gravity = 9.80665F;
+constexpr double gravity = 9.80665;
 constexpr double host_origin_ms = 10000.0;
 
 bool near(double a, double b, double tolerance = 1e-9) {
     return std::abs(a - b) <= tolerance;
 }
 
-void imu(IHardSyncEngine& engine, std::uint64_t seq, std::optional<std::uint16_t> trig, double rx,
+bool imu(IHardSyncEngine& engine, std::uint64_t seq, std::uint16_t trig, double rx,
          Vec3d gyro = {}, Vec3d acc = {0.0, gravity, 0.0}) {
     ImuSyncPacket packet{static_cast<std::uint32_t>(seq), trig,
                          {gyro.x, gyro.y, gyro.z}, {acc.x, acc.y, acc.z}, rx};
-    packet.sample_time.monotonic_ns = static_cast<std::int64_t>(host_origin_ms * 1e6) + seq * 1'000'000;
-    engine.on_imu_packet(packet);
+    return engine.on_imu_packet(packet);
 }
 
 SyncAlignedPose frame(IHardSyncEngine& engine, std::uint32_t hw_count, double capture_ms, double rx,
-                      std::uint32_t exposure_us = 0, bool count_is_16bit = false) {
+                      std::uint32_t exposure_us = 0, bool count_is_16bit = false,
+                      std::optional<std::uint32_t> first_count = std::nullopt) {
     CameraTriggerEvent event{hw_count, count_is_16bit, exposure_us, rx};
-    event.capture_time.monotonic_ns = static_cast<std::int64_t>(capture_ms * 1e6);
+    event.exposure_start_ns = static_cast<std::int64_t>(capture_ms * 1e6);
+    const auto diag = engine.diagnostics();
+    event.first_hw_frame_cnt = first_count.value_or(diag.sync_locked
+        ? static_cast<std::uint32_t>(1 - diag.seq_offset) : hw_count);
+    const auto delta = hw_count - event.first_hw_frame_cnt;
+    const auto missed = count_is_16bit ? delta & 0xffffU : delta;
+    event.first_exposure_start_ns = event.exposure_start_ns - static_cast<std::int64_t>(missed) * 8'000'000;
     return engine.align_camera_frame(event);
 }
 
+/** @brief 满足原估计器完整的 200 ms 静止确认，不缩短算法门限。 */
+void calibrate(IHardSyncEngine& engine, std::uint32_t last_seq = 0) {
+    for (std::uint32_t i = 0; i <= 200; ++i) {
+        CHECK(imu(engine, last_seq - 200U + i, 0, host_origin_ms - 200.0 + i));
+    }
+    CHECK(engine.diagnostics().attitude_initialized);
+    CHECK(!engine.latest_imu_pose());
+}
+
 // Analytic R_Z(pitch) R_X(roll) R_Z(angle) for a body spinning about +Z.
-Quatd expected_spin(double roll, double pitch, double angle) {
+Quaternion expected_spin(double roll, double pitch, double angle) {
     const double r = roll / 2.0, p = pitch / 2.0, z = angle / 2.0;
-    const Quatd q0{std::cos(p) * std::cos(r), std::cos(p) * std::sin(r),
+    const Quaternion q0{std::cos(p) * std::cos(r), std::cos(p) * std::sin(r),
                    std::sin(p) * std::sin(r), std::sin(p) * std::cos(r)};
     const double c = std::cos(z), s = std::sin(z);
     return {q0.w * c - q0.z * s, q0.x * c + q0.y * s,
             q0.y * c - q0.x * s, q0.z * c + q0.w * s};
 }
 
-double rotation_error(const Quatd& a, const Quatd& b) {
+double rotation_error(const Quaternion& a, const Quaternion& b) {
     const double dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
     return 2.0 * std::acos(std::min(1.0, std::abs(dot)));
 }
 
-/** @brief 未提供计数不能冒充待机；恢复提供后才允许锁定。 */
-void missing_trigger_metadata() {
-    auto engine = create_hard_sync_engine({});
-    imu(*engine, 0, std::nullopt, host_origin_ms);
-    CHECK(engine->diagnostics().attitude_initialized && !engine->latest_imu_pose());
-    CHECK(frame(*engine, 1, host_origin_ms, host_origin_ms).status == AlignStatus::trigger_metadata_unavailable);
-    CHECK(!engine->diagnostics().sync_locked);
-    imu(*engine, 8, 1, host_origin_ms + 8);
-    CHECK(frame(*engine, 1, host_origin_ms + 8, host_origin_ms + 8).status == AlignStatus::ok);
-    imu(*engine, 9, std::nullopt, host_origin_ms + 9);
-    CHECK(frame(*engine, 2, host_origin_ms + 9, host_origin_ms + 9).status == AlignStatus::trigger_metadata_unavailable);
-    CHECK(!engine->diagnostics().sync_locked);
+/** @brief 原估计器矩阵转换在单位、组合和半周旋转下保持同一旋转。 */
+void matrix_conversion() {
+    constexpr double pi = 3.14159265358979323846;
+    for (const auto angles : {Vec3d{}, Vec3d{0.35, -0.27, 1.2},
+                              Vec3d{pi, 0, 0}, Vec3d{0, pi, 0}, Vec3d{0, 0, pi},
+                              Vec3d{pi - 1e-9, 0.4, -0.2}}) {
+        const auto original = Quaternion::from_euler(angles.x, angles.y, angles.z).to_matrix();
+        const auto restored = Quaternion::from_matrix(original).to_matrix();
+        for (std::size_t i = 0; i < original.size(); ++i) CHECK(near(original[i], restored[i], 1e-12));
+    }
+}
+
+/** @brief 非零 16 位触发计数回绕跳过待机值，重复计数不产生新触发。 */
+void trigger_uint16_wrap() {
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine);
+    const double first_rx = host_origin_ms + 8.0 * (UINT16_MAX - 2ULL);
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        const auto raw = static_cast<std::uint16_t>(i == 2 ? 1U : UINT16_MAX - 1U + i);
+        const auto tick = 8U * (i + 1);
+        imu(*engine, tick, raw, first_rx + i * 8.0);
+        const auto pose = frame(*engine, 100 + i, first_rx + i * 8.0, first_rx + i * 8.0,
+                                0, false, 100U - (UINT16_MAX - 2U));
+        CHECK(pose.status == AlignStatus::ok);
+        CHECK(pose.matched_trig_seq == static_cast<std::uint64_t>(UINT16_MAX) - 1 + i);
+        CHECK(pose.trig_imu_seq == tick);
+    }
+    const auto count = engine->diagnostics().trig_backfill_count;
+    imu(*engine, 25, 1, first_rx + 17.0);
+    CHECK(engine->diagnostics().trig_backfill_count == count);
+    CHECK(engine->diagnostics().auto_reset_count == 0);
 }
 
 void normal_alignment() {
     HardSyncConfig cfg;
     cfg.dt_cal_ms = -1.0;
-    cfg.t_net_ms = 1.25;
+    cfg.trig_div = 8;
     cfg.enable_latency_profiling = true;
     cfg.cam_to_body_yaw_rad = 0.4;
-    auto engine = create_hard_sync_engine(cfg);
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
     const auto extrinsic = engine->r_body_from_cam();
     CHECK(near(extrinsic[0], std::cos(0.4)) && near(extrinsic[6], std::sin(0.4)));
     CHECK(!engine->latest_imu_pose());
@@ -84,20 +124,18 @@ void normal_alignment() {
     constexpr double bias = 0.03125;
     const Vec3d still{gravity * std::sin(pitch), gravity * std::cos(pitch) * std::cos(roll),
                       -gravity * std::cos(pitch) * std::sin(roll)};
-    constexpr std::uint32_t motion_gyro = 510;
-    constexpr std::uint32_t first_edge = 520;
+    constexpr std::uint32_t first_edge = 528;
     constexpr std::uint32_t last_edge = first_edge + 8 * 49;
     std::uint16_t trig = 0;
     for (std::uint32_t seq = 0; seq <= last_edge; ++seq) {
         if (seq >= first_edge && seq % 8 == 0) {
             ++trig;
         }
-        const double rate = seq >= motion_gyro ? 7.0 : 0.0;
-        const Vec3d acc = seq >= 517 ? Vec3d{} : seq >= 515 ? Vec3d{36.0, 0.0, 0.0} : still;
-        // Only the first trigger's receive time is stable; other times are deliberately jittered.
+        const double rate = seq >= 500 ? 7.0 : 0.0;
+        const Vec3d acc = seq > 520 ? Vec3d{} : seq >= 500 ? Vec3d{36.0, 0.0, 0.0} : still;
         const double rx = host_origin_ms + seq + (seq == first_edge ? 0.0 : (seq % 5) * 3.0);
         imu(*engine, seq, trig, rx, {0.0, 0.0, bias + rate}, acc);
-        if (seq == motion_gyro - 1) {
+        if (seq == 499) {
             CHECK(engine->diagnostics().attitude_initialized);
             CHECK(engine->diagnostics().mode == AttitudeMode::static_calib);
             CHECK(!engine->latest_imu_pose());
@@ -111,10 +149,9 @@ void normal_alignment() {
             CHECK(pose.time.source == mosas::domain::TimestampSource::hardware_sync);
             CHECK(pose.time.quality == mosas::domain::TimestampQuality::estimated);
             CHECK(pose.mode == AttitudeMode::dynamic_integration && near(pose.gyro_unbiased_rad_s.z, 7.0));
-            // Midpoint integration gives a half-step on the first nonzero gyro sample.
-            const double theta = 7.0 * 0.001 * (seq - 0.25 - (motion_gyro - 0.5));
+            // 原估计器在 520 ms 确认帧不积分，521 ms 起使用当前角速度传播，不回溯。
+            const double theta = 7.0 * 0.001 * (seq - 520.25);
             CHECK(rotation_error(pose.q_w_from_b, expected_spin(roll, pitch, theta)) < 1e-4);
-            CHECK(!pose.first_frame_healed);
         }
     }
     const auto diag = engine->diagnostics();
@@ -126,39 +163,43 @@ void normal_alignment() {
 
 void imu_counter_wrap() {
     HardSyncConfig cfg;
+    cfg.trig_div = 8;
     cfg.dt_cal_ms = -1.0;
-    auto engine = create_hard_sync_engine(cfg);
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    constexpr std::uint32_t base = 0xfffffff0U;
+    calibrate(*engine, base - 25U);
+    for (std::uint32_t i = 24; i >= 4; --i) {
+        imu(*engine, base - i, 0, host_origin_ms - i, {0, 0, 12}, {36, 0, 0});
+    }
     std::uint16_t trig = 0;
-    for (std::uint32_t t = 0; t <= 48; ++t) {
-        const std::uint32_t seq = 0xfffffff0U + t;
-        if (t >= 8 && t % 8 == 0) {
-            ++trig;
-        }
-        const double rate = t < 2 ? 0.0 : 12.0;
-        const Vec3d acc = t == 2 || t == 3 ? Vec3d{36.0, 0.0, 0.0} : Vec3d{0.0, gravity, 0.0};
-        imu(*engine, 0xfffffff0ULL + t, trig, host_origin_ms + t, {0.0, 0.0, rate}, acc);
-        if (trig != 0 && t % 8 == 0) {
-            const auto pose = frame(*engine, trig, host_origin_ms + t, host_origin_ms + t, 1500);
+    for (std::uint32_t t = 0; t <= 51; ++t) {
+        const auto seq = base + t - 3U;
+        if (t >= 11 && (t - 3) % 8 == 0) ++trig;
+        imu(*engine, seq, trig, host_origin_ms + t - 3, {0, 0, 12}, {});
+        if (trig != 0 && (t - 3) % 8 == 0) {
+            const auto pose = frame(*engine, trig, host_origin_ms + t - 3, host_origin_ms + t - 3, 1500);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig);
             CHECK(pose.trig_imu_seq == seq);
             CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>(host_origin_ms * 1e6) +
-                  t * 1'000'000 - 250'000);
-            const double theta = 12.0 * 0.001 * (t - 0.25 - 1.5);
-            CHECK(rotation_error(pose.q_w_from_b, expected_spin(0.0, 0.0, theta)) < 1e-4);
+                  (t - 3) * 1'000'000 - 250'000);
+            CHECK(rotation_error(pose.q_w_from_b, expected_spin(0, 0, 12.0 * 0.001 * (t + 0.75))) < 1e-4);
         }
     }
     CHECK(engine->diagnostics().imu_gap_warnings == 0);
+    CHECK(!imu(*engine, base + 48U, trig, host_origin_ms + 49));
+    CHECK(!imu(*engine, base + 47U, trig, host_origin_ms + 50));
     const auto latest = engine->latest_imu_pose();
-    CHECK(latest && latest->time.monotonic_ns == static_cast<std::int64_t>(host_origin_ms * 1e6) +
-          48 * 1'000'000);
+    CHECK(latest && latest->time.monotonic_ns == static_cast<std::int64_t>(host_origin_ms * 1e6) + 48'000'000);
 }
 
 void trigger_counter_wrap() {
-    auto engine = create_hard_sync_engine({});
-    imu(*engine, 0, 0, host_origin_ms);
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine);
     for (std::uint32_t trig = 1; trig <= 65537; ++trig) {
         const auto tick = trig * 8;
-        const auto raw = static_cast<std::uint16_t>((trig - 1) % 65535U + 1);
+        const auto raw = static_cast<std::uint16_t>((trig - 1) % UINT16_MAX + 1);
         imu(*engine, tick, raw, host_origin_ms + tick);
         if (trig == 1 || trig >= 65534) {
             const auto pose = frame(*engine, 50000U + trig, host_origin_ms + tick, host_origin_ms + tick);
@@ -171,8 +212,11 @@ void trigger_counter_wrap() {
 }
 
 void trigger_backfill() {
-    auto engine = create_hard_sync_engine({});
-    for (std::uint32_t tick = 0; tick <= 32; ++tick) {
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine);
+    for (std::uint32_t tick = 1; tick <= 32; ++tick) {
         if ((tick >= 16 && tick <= 18) || (tick >= 20 && tick <= 31)) {
             continue;
         }
@@ -200,8 +244,10 @@ void trigger_backfill() {
 }
 
 void camera_drops_at_wrap() {
-    auto engine = create_hard_sync_engine({});
-    imu(*engine, 0, 0, host_origin_ms);
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine);
     std::uint64_t dropped = 0;
     for (std::uint16_t trig = 1; trig <= 10; ++trig) {
         const std::uint32_t tick = trig * 8;
@@ -213,7 +259,7 @@ void camera_drops_at_wrap() {
         const auto hw = static_cast<std::uint16_t>(65533U + trig - 1);
         const auto pose = frame(*engine, hw, host_origin_ms + tick, host_origin_ms + tick, 0, true);
         CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig && pose.trig_imu_seq == tick);
-        CHECK(pose.camera_dropped_frames == dropped && !pose.first_frame_healed);
+        CHECK(pose.camera_dropped_frames == dropped);
         CHECK(engine->diagnostics().seq_offset == -65532);
     }
     CHECK(engine->diagnostics().camera_dropped_frames == 3);
@@ -222,12 +268,9 @@ void camera_drops_at_wrap() {
 
 void standby_and_heal() {
     HardSyncConfig cfg;
-    cfg.t_net_ms = 3.0;
-    bool logged_heal = false;
-    auto engine = create_hard_sync_engine(cfg, [&](const std::string& message) {
-        logged_heal |= message.find("offset healed") != std::string::npos;
-    });
-    imu(*engine, 0, 0, host_origin_ms);
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine);
     CHECK(frame(*engine, 990, host_origin_ms, host_origin_ms).status == AlignStatus::discarded_pre_trigger_dirty_frame);
     imu(*engine, 8, 1, host_origin_ms + 8);
     CHECK(frame(*engine, 1000, host_origin_ms + 8, host_origin_ms + 11).status == AlignStatus::ok);
@@ -237,17 +280,17 @@ void standby_and_heal() {
     CHECK(!engine->diagnostics().sync_locked && engine->diagnostics().auto_reset_count == 1);
     CHECK(engine->diagnostics().attitude_initialized && engine->latest_imu_pose());
     CHECK(frame(*engine, 1002, host_origin_ms + 17, host_origin_ms + 20).status == AlignStatus::discarded_pre_trigger_dirty_frame);
-
     imu(*engine, 24, 1, host_origin_ms + 24);
     imu(*engine, 32, 2, host_origin_ms + 32);
-    const auto healed = frame(*engine, 10, host_origin_ms + 32, host_origin_ms + 32 + cfg.t_net_ms);
+    const auto healed = frame(*engine, 10, host_origin_ms + 32, host_origin_ms + 100,
+                              0, false, 9);
     CHECK(healed.status == AlignStatus::ok && healed.matched_trig_seq == 2 && healed.trig_imu_seq == 32);
-    CHECK(healed.first_frame_healed && healed.healed_missed_pulses == 1 && logged_heal);
+    CHECK(healed.camera_dropped_frames == 1);
     CHECK(engine->diagnostics().seq_offset == -8 && engine->diagnostics().sync_locked);
     imu(*engine, 40, 3, host_origin_ms + 40);
-    const auto next = frame(*engine, 11, host_origin_ms + 40, host_origin_ms + 40 + cfg.t_net_ms);
+    const auto next = frame(*engine, 11, host_origin_ms + 40, host_origin_ms + 150);
     CHECK(next.status == AlignStatus::ok && next.matched_trig_seq == 3 && next.trig_imu_seq == 40);
-    CHECK(!next.first_frame_healed && next.camera_dropped_frames == 0);
+    CHECK(next.camera_dropped_frames == 1);
 
     engine->reset_to_static_calib();
     const auto diag = engine->diagnostics();
@@ -255,56 +298,90 @@ void standby_and_heal() {
     CHECK(!engine->latest_imu_pose());
 }
 
+/** @brief 两种原发射判据共用确认帧边界与初速，曝光速度继续线性插值。 */
 void launch_speed_dynamics_and_interpolation() {
-    HardSyncConfig cfg;
-    cfg.launch_speed_mps = 25.0;
-    cfg.gravity_mps2 = 9.80665;
-    auto engine = create_hard_sync_engine(cfg);
-
-    // 1. Static calibration: 500 samples with acc_y = +g -> pitch = 0, roll = 0, speed = 0.
-    for (std::uint32_t i = 0; i < 500; ++i) {
-        imu(*engine, i, 0, host_origin_ms + i, {}, {0.0, gravity, 0.0});
+    using mosas::runtime::LaunchDetectionMode;
+    for (const auto mode : {LaunchDetectionMode::acceleration, LaunchDetectionMode::two_stage}) {
+        mosas::runtime::AttitudeEstimatorConfig attitude;
+        attitude.launch_detection_mode = mode;
+        attitude.launch_speed_mps = 25.0;
+        HardSyncConfig cfg;
+        cfg.trig_div = 8;
+        auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>(attitude));
+        calibrate(*engine);
+        const std::uint32_t confirmed = mode == LaunchDetectionMode::acceleration ? 21 : 32;
+        for (std::uint32_t seq = 1; seq <= 41; ++seq) {
+            const double ax = seq <= 21 ? 40.0 : seq <= 32 ? 0.0 : 20.0;
+            imu(*engine, seq, seq / 8, host_origin_ms + seq, {}, {ax, 0, 0});
+            if (seq >= 8 && seq % 8 == 0) {
+                const auto pose = frame(*engine, seq / 8, host_origin_ms + seq, host_origin_ms + seq);
+                CHECK(pose.status == AlignStatus::ok);
+                CHECK((pose.mode == AttitudeMode::dynamic_integration) == (seq >= confirmed));
+            }
+            if (seq == confirmed) {
+                const auto pose = engine->latest_imu_pose();
+                CHECK(pose && near(pose->speed_mps, 25.0));
+                CHECK(pose->launch_transition_time.monotonic_ns == static_cast<std::int64_t>((host_origin_ms + confirmed) * 1e6));
+            }
+        }
+        const auto midpoint = frame(*engine, 5, host_origin_ms + 40, host_origin_ms + 41, 1000);
+        CHECK(midpoint.status == AlignStatus::ok && midpoint.matched_trig_seq == 5);
+        CHECK(near(midpoint.speed_mps, 25.17));
+        const auto speed = engine->latest_imu_pose()->speed_mps;
+        imu(*engine, 70, 8, host_origin_ms + 70, {}, {20, 0, 0});
+        CHECK(near(engine->latest_imu_pose()->speed_mps, speed));
+        CHECK(engine->diagnostics().imu_gap_warnings == 1);
+        imu(*engine, 71, 8, host_origin_ms + 71, {}, {20, 0, 0});
+        CHECK(near(engine->latest_imu_pose()->speed_mps, speed + 0.02));
     }
-    CHECK(engine->diagnostics().attitude_initialized);
-    CHECK(engine->diagnostics().mode == AttitudeMode::static_calib);
-    CHECK(!engine->latest_imu_pose());
-
-    // 2. Trigger motion start with two consecutive high acceleration samples (> 35 m/s^2).
-    // Let trigger 1 start at 504 (504 % 8 == 0).
-    imu(*engine, 500, 0, host_origin_ms + 500, {}, {0.0, gravity, 0.0});
-    imu(*engine, 501, 0, host_origin_ms + 501, {}, {0.0, gravity, 0.0});
-    imu(*engine, 502, 0, host_origin_ms + 502, {}, {40.0, gravity, 0.0});
-    imu(*engine, 503, 0, host_origin_ms + 503, {}, {40.0, gravity, 0.0});
-    CHECK(engine->diagnostics().mode == AttitudeMode::dynamic_integration);
-
-    // 3. Flat forward flight from 504 to 516.
-    // Trigger 1 is at 504, trigger 2 is at 512.
-    for (std::uint32_t i = 504; i <= 516; ++i) {
-        const std::uint16_t trig = i >= 512 ? 2 : 1;
-        imu(*engine, i, trig, host_origin_ms + i, {}, {20.0, gravity, 0.0});
-    }
-
-    // 4. Align frame 1 (exposure midpoint at 504.75) and frame 2 (midpoint at 512.75).
-    const auto f1 = frame(*engine, 1, host_origin_ms + 504, host_origin_ms + 504, 1500);
-    CHECK(f1.status == AlignStatus::ok && f1.matched_trig_seq == 1);
-    CHECK(f1.speed_mps >= 25.0);
-
-    const auto f2 = frame(*engine, 2, host_origin_ms + 512, host_origin_ms + 512, 1500);
-    CHECK(f2.status == AlignStatus::ok && f2.matched_trig_seq == 2);
-    CHECK(f2.mode == AttitudeMode::dynamic_integration);
-    CHECK(f2.speed_mps > f1.speed_mps);
 }
 
-/** @brief 首帧 SDK 锚定必须覆盖串口估算，并统一历史发射时刻及后续序号时间。 */
+/** @brief 首帧可锚定时间但不能绕过原估计器的静止确认。 */
+void initialization_gating() {
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    for (std::uint32_t seq = 0; seq <= 200; ++seq) {
+        imu(*engine, seq, seq < 8 ? 0 : seq / 8, host_origin_ms + seq);
+        if (seq == 8) {
+            const auto pose = frame(*engine, 1, host_origin_ms + seq, host_origin_ms + seq);
+            CHECK(pose.status == AlignStatus::attitude_not_initialized && pose.time.is_valid());
+        }
+        if (seq < 200) CHECK(!engine->latest_imu_pose());
+    }
+    CHECK(engine->diagnostics().attitude_initialized);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 10'200'000'000);
+}
+
+/** @brief 不能跨发射确认边界插值，也不能把后来的发射状态写回旧曝光。 */
+void launch_boundary() {
+    HardSyncConfig cfg;
+    cfg.trig_div = 1;
+    cfg.dt_cal_ms = -0.5;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine);
+    for (std::uint32_t seq = 1; seq <= 22; ++seq) {
+        imu(*engine, seq, seq, host_origin_ms + seq, {}, {40, 0, 0});
+        if (seq == 1) CHECK(frame(*engine, 1, host_origin_ms + 1, host_origin_ms + 1).status == AlignStatus::ok);
+    }
+    const auto before = frame(*engine, 20, host_origin_ms + 20, host_origin_ms + 20);
+    CHECK(before.status == AlignStatus::ok && before.mode == AttitudeMode::static_calib);
+    CHECK(frame(*engine, 21, host_origin_ms + 21, host_origin_ms + 21).status == AlignStatus::attitude_not_initialized);
+    const auto after = frame(*engine, 22, host_origin_ms + 22, host_origin_ms + 22);
+    CHECK(after.status == AlignStatus::ok && after.mode == AttitudeMode::dynamic_integration);
+    CHECK(after.launch_transition_time.monotonic_ns == 10'021'000'000);
+}
+
+/** @brief SDK 锚定只平移输出时间，不改变内部积分或发射时刻。 */
 void sdk_baseline() {
     HardSyncConfig cfg;
-    cfg.enable_first_frame_check = false;
-    auto engine = create_hard_sync_engine(cfg);
-    for (std::uint32_t seq = 100; seq <= 112; ++seq) {
-        const auto trig = static_cast<std::uint16_t>(seq < 104 ? 0 : (seq - 104) / 8 + 1);
-        const Vec3d acc = seq == 102 || seq == 103 ? Vec3d{40.0, gravity, 0.0}
-                                                  : Vec3d{0.0, gravity, 0.0};
-        imu(*engine, seq, trig, host_origin_ms + seq + (seq % 3) * 10.0, {}, acc);
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine, 200);
+    for (std::uint32_t seq = 201; seq <= 232; ++seq) {
+        const auto trig = static_cast<std::uint16_t>(seq < 224 ? 0 : (seq - 224) / 8 + 1);
+        imu(*engine, seq, trig, host_origin_ms + seq + (seq % 3) * 10.0, {},
+            seq <= 221 ? Vec3d{40, 0, 0} : Vec3d{});
     }
     CHECK(engine->diagnostics().mode == AttitudeMode::dynamic_integration);
     CHECK(!engine->latest_imu_pose());
@@ -312,32 +389,48 @@ void sdk_baseline() {
     CHECK(!engine->diagnostics().sync_locked);
     const auto first = frame(*engine, 10, 20'000.0, 20'010.0, 1000);
     CHECK(first.status == AlignStatus::ok && first.time.monotonic_ns == 20'000'500'000);
-    CHECK(first.launch_transition_time_ns == 19'999'000'000);
+    CHECK(first.launch_transition_time.monotonic_ns == 19'997'000'000);
     const auto latest = engine->latest_imu_pose();
     CHECK(latest && latest->time.monotonic_ns == 20'008'000'000);
-    CHECK(latest->launch_transition_time_ns == first.launch_transition_time_ns);
-
-    imu(*engine, 120, 3, 20'500.0);
-    imu(*engine, 121, 3, 20'501.0);
-    // 首帧之后连无效 SDK 时间也不重新锚定；丢失的相机帧仍保留采样时长。
+    CHECK(latest->launch_transition_time.monotonic_ns == first.launch_transition_time.monotonic_ns);
+    imu(*engine, 240, 3, 20'500.0);
+    imu(*engine, 241, 3, 20'501.0);
     const auto later = engine->align_camera_frame({12, false, 1000, 20'600.0});
     CHECK(later.status == AlignStatus::ok && later.time.monotonic_ns == 20'016'500'000);
     CHECK(later.camera_dropped_frames == 1);
     CHECK(engine->latest_imu_pose()->time.monotonic_ns == 20'017'000'000);
-
     engine->reset_to_static_calib();
     CHECK(!engine->latest_imu_pose() && !engine->diagnostics().sync_locked);
-    imu(*engine, 0, 0, 25'000.0);
+    calibrate(*engine);
     imu(*engine, 8, 1, 25'008.0);
     const auto restarted = frame(*engine, 0, 25'008.0, 25'010.0);
     CHECK(restarted.status == AlignStatus::ok && restarted.time.monotonic_ns == 25'008'000'000);
     CHECK(engine->latest_imu_pose()->time.monotonic_ns == restarted.time.monotonic_ns);
 }
 
+/** @brief 首帧图像被淘汰且帧号回绕时，仍按 callback 基准匹配 10 分频触发。 */
+void callback_origin_survives_first_frame_drop() {
+    auto engine = create_hard_sync_engine({}, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    calibrate(*engine, 200);
+    for (std::uint32_t seq = 201; seq <= 231; ++seq) {
+        CHECK(imu(*engine, seq, seq < 210 ? 0 : (seq - 210) / 10 + 1,
+                  host_origin_ms + seq));
+    }
+    CameraTriggerEvent event{1, false, 1000, 30'000.0, 20'020'000'000,
+                             UINT32_MAX, 20'000'000'000};
+    const auto pose = engine->align_camera_frame(event);
+    CHECK(pose.status == AlignStatus::ok);
+    CHECK(pose.matched_trig_seq == 3 && pose.trig_imu_seq == 230);
+    CHECK(pose.time.monotonic_ns == 20'020'500'000);
+    CHECK(pose.camera_dropped_frames == 2);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 20'021'000'000);
+}
+
 }  // namespace
 
 int main() {
-    missing_trigger_metadata();
+    matrix_conversion();
+    trigger_uint16_wrap();
     normal_alignment();
     imu_counter_wrap();
     trigger_counter_wrap();
@@ -345,7 +438,10 @@ int main() {
     camera_drops_at_wrap();
     standby_and_heal();
     launch_speed_dynamics_and_interpolation();
+    initialization_gating();
+    launch_boundary();
     sdk_baseline();
-    std::puts("9 hard sync scenarios passed (including SDK baseline and startup publication gating)");
+    callback_origin_survives_first_frame_drop();
+    std::puts("13 hard sync scenarios passed (shared estimator, callback origin and publication gating)");
     return 0;
 }

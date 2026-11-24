@@ -39,7 +39,7 @@ private:std::shared_ptr<SimulationSession> session_;
 class SimulationCameraSource final:public runtime::CameraSource {
 public:
     explicit SimulationCameraSource(std::shared_ptr<SimulationSession> session,std::int64_t sync_budget_ns=10'000'000);
-    runtime::SourceResult configure(const runtime::CameraCaptureConfig& config)override;
+    runtime::SourceResult configure()override;
     runtime::SourceResult capture(runtime::CameraFrame* frame)override;
     runtime::SourceResult prepare(runtime::CameraFrame* frame)override;
     void cancel()noexcept override;

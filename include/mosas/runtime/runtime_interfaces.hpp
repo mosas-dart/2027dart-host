@@ -9,7 +9,6 @@
 
 #include <mosas/domain/algorithm_results.hpp>
 #include <mosas/domain/contracts.hpp>
-#include <mosas/domain/sequence_time.hpp>
 #include <mosas/runtime/runtime_types.hpp>
 #include <mosas/runtime/imu_angular_velocity.hpp>
 #include <mosas/runtime/command_output.hpp>
@@ -35,7 +34,7 @@ struct SourceResult {
 // IMU 数据源的可选接收诊断快照；不可提供该信息的数据源返回 available=false。
 struct ImuSourceDiagnostics {
     bool available = false;
-    TimestampNs latest_sample_timestamp_ns = -1;
+    TimestampNs latest_receive_timestamp_ns = -1;
     bool pending_bytes_valid = false;
     std::size_t pending_bytes = 0;
     std::size_t pending_frame_count = 0;
@@ -47,7 +46,6 @@ struct ImuSourceDiagnostics {
     std::uint64_t dropped_chunk_count = 0;
     std::uint64_t sequence_gap_count = 0;
     std::uint64_t crc_error_count = 0;
-    domain::SequenceTimeDiagnostics timing{};
     std::uint64_t dropped_sample_count = 0;
     std::size_t queued_chunk_count = 0;
     std::size_t chunk_queue_capacity = 0;
@@ -73,11 +71,6 @@ inline const char* source_status_name(SourceStatus status) noexcept {
 class ImuSource {
 public:
     virtual ~ImuSource() = default;
-    /** @return 此数据源是否参与主机序号时钟同步。 */
-    virtual bool uses_sequence_time() const noexcept { return false; }
-    /** @param sync 共享硬件同步屏障；仿真数据源无需绑定。 */
-    virtual void bind_acquisition_sync(std::shared_ptr<domain::AcquisitionSync>) {}
-
     /**
      * @brief 启动 IMU 数据源及其接收资源。
      * @return 启动状态和可选错误说明；成功时 status 为 ok。
@@ -114,30 +107,12 @@ public:
     virtual ImuSourceDiagnostics diagnostics() const noexcept { return {}; }
 };
 
-enum class CameraCaptureMode {
-    free_run,
-    hardware_trigger,
-};
-
-struct CameraCaptureConfig {
-    CameraCaptureMode mode = CameraCaptureMode::free_run;
-};
-
 /// 相机输入端口；捕获和预处理分开，以便在处理线程中执行帧转换。
 class CameraSource {
 public:
     virtual ~CameraSource() = default;
-    /** @return 此数据源是否参与主机序号时钟同步。 */
-    virtual bool uses_sequence_time() const noexcept { return false; }
-    /** @param sync 共享硬件同步屏障；仿真数据源无需绑定。 */
-    virtual void bind_acquisition_sync(std::shared_ptr<domain::AcquisitionSync>) {}
-
-    /**
-     * @brief 根据采集模式初始化相机源。
-     * @param config 采集模式配置；设备分辨率和格式由具体适配器配置。
-     * @return 配置状态和可选错误说明。
-     */
-    virtual SourceResult configure(const CameraCaptureConfig& config) = 0;
+    /** @brief 初始化相机资源；设备参数由具体适配器持有。 @return 配置状态。 */
+    virtual SourceResult configure() = 0;
 
     /**
      * @brief 获取一帧拥有型图像及其采集/接收时间信息。

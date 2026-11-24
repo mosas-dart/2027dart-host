@@ -7,7 +7,10 @@
 #ifndef MOSAS_RUNTIME_ATTITUDE_ESTIMATOR_HPP
 #define MOSAS_RUNTIME_ATTITUDE_ESTIMATOR_HPP
 
-#include <mosas/runtime/imu_angular_velocity.hpp>
+#include <mosas/common/quaternion.hpp>
+#include <mosas/domain/contracts.hpp>
+#include <mosas/runtime/clock.hpp>
+#include <mosas/runtime/vector3.hpp>
 #include <mosas/runtime/rotation_matrix3.hpp>
 
 #include <cstdint>
@@ -98,7 +101,7 @@ public:
      * 下一连续有效帧起执行陀螺传播和 V += (ax - gravity * sin(pitch)) * dt。
      * 新的无效样本或断流取消待发射证据并中断积分；非负的重复/回退时间戳优先忽略。
      */
-    AttitudeEstimate update(const ImuAngularVelocitySample& sample) noexcept;
+    AttitudeEstimate update(const domain::ImuKinematicSample& sample) noexcept;
 
     /** @brief 清除姿态、零偏和触发状态，速度恢复为标定初值；保留所选模式。 */
     void reset() noexcept;
@@ -106,23 +109,11 @@ public:
 private:
     enum class LaunchStage { awaiting_acceleration, awaiting_release, triggered };
 
-    struct Quaternion {
-        double w = 1.0;
-        double x = 0.0;
-        double y = 0.0;
-        double z = 0.0;
-    };
-
     static bool finite_vector(const Vector3& value) noexcept;
     static double vector_norm(const Vector3& value) noexcept;
-    static Quaternion multiply(const Quaternion& lhs,
-                               const Quaternion& rhs) noexcept;
-    static Quaternion normalize(const Quaternion& value) noexcept;
-    static Quaternion from_roll_pitch(double roll_rad,
-                                      double pitch_rad) noexcept;
-    static Quaternion delta_from_body_rate(const Vector3& angular_velocity,
-                                           double dt_seconds) noexcept;
-    static RotationMatrix3 to_matrix(const Quaternion& value) noexcept;
+    static common::Quaternion delta_from_body_rate(const Vector3& angular_velocity,
+                                                   double dt_seconds) noexcept;
+    static RotationMatrix3 to_matrix(const common::Quaternion& value) noexcept;
     static double pitch_from_matrix(const RotationMatrix3& matrix) noexcept;
     static double roll_from_matrix(const RotationMatrix3& matrix) noexcept;
 
@@ -149,7 +140,7 @@ private:
     void reset_launch_detection() noexcept;
 
     AttitudeEstimatorConfig config_;
-    Quaternion orientation_{};
+    common::Quaternion orientation_{};
     Vector3 gyro_bias_{0.0, 0.0, 0.0};
     Vector3 corrected_angular_velocity_{0.0, 0.0, 0.0};
     double speed_mps_ = 0.0;

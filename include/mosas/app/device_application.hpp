@@ -72,7 +72,8 @@ int initialize_device_sources(const AppConfig& config, DeviceApplicationComponen
  * @param config 已校验的应用配置。
  * @param components 持有唯一的数据源，成功组装后由其 runtime 接管。
  * @param command_sink 由入口显式选择的非空命令输出端。
- * @return 成功返回 0，启动失败返回 1；完成标定文件之前必须先停止运行时。
+ * @return 成功返回 0，启动失败返回 1。
+ * @note 显式组装共享状态估计器与硬同步引擎，诊断日志只交给本运行时的异步端口。
  */
 int start_device_runtime(const AppConfig& config, DeviceApplicationComponents& components,
                          std::unique_ptr<runtime::CommandSink> command_sink);

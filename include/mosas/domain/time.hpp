@@ -11,20 +11,15 @@
 
 namespace mosas::domain {
 
-enum class ClockDomain { unknown, monotonic, realtime, device, simulation };
+enum class ClockDomain { unknown, monotonic, simulation };
 enum class TimestampSource {
     unknown,
-    camera_sdk_capture,
-    host_callback_receive,
-    imu_uart_receive_estimate,
-    sequence_fixed_period,
     hardware_sync,
     simulation,
 };
 enum class TimestampQuality {
     unknown,
     estimated,
-    calibrated,
     hardware_synchronized,
     simulation,
 };

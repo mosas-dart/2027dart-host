@@ -80,10 +80,10 @@ LocalWindowDecision LocalRecordingSession::classify(
                 "launch generation changed before recording window completed"};
     }
 
-    if (frame.frame.timestamp_ns < state.start_ns) {
+    if (frame.frame.time.monotonic_ns < state.start_ns) {
         return {LocalWindowAction::ignore, generation, state.end_ns, {}};
     }
-    if (frame.frame.timestamp_ns >= state.end_ns) {
+    if (frame.frame.time.monotonic_ns >= state.end_ns) {
         return {LocalWindowAction::complete, generation, state.end_ns, {}};
     }
     return {LocalWindowAction::record, generation, state.end_ns, {}};

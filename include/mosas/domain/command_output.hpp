@@ -10,7 +10,7 @@
 #include <optional>
 
 namespace mosas::domain {
-/** @brief 一次输出的请求来源和最新完整状态；绝不持有历史 body 控制量。 */
+/** @brief 一次输出的请求来源和最新状态；首帧锚定前仅发射状态有效，不持有历史 body 控制量。 */
 struct CommandOutputContext {
     std::uint64_t source_frame_id = 0, generation = 0, active_generation = 0;
     SensorTime source_time{};

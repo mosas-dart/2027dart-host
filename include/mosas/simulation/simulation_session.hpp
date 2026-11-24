@@ -7,6 +7,7 @@
 #pragma once
 #include <dart_sim_transport/endpoint.hpp>
 #include <mosas/runtime/runtime_interfaces.hpp>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -70,6 +71,12 @@ public:
     /** @brief 等待 IMU 样本或会话结束。 @return 仍可消费时为 true，故障或取消时为 false。 */
     bool wait_imu() noexcept;
     runtime::ImuSourceDiagnostics imu_diagnostics() const noexcept;
+    /** @param sequence 本会话刚交付的 IMU 序号。 @return 对应原始会话时间。 */
+    std::int64_t imu_time(std::uint32_t sequence) const noexcept;
+    /** @param time 原始图像会话时间。 @return 分配给在途图像的本地帧号。 */
+    std::uint32_t remember_camera_time(std::int64_t time);
+    /** @param sequence 本地帧号。 @return 尚未被有界关联表淘汰的图像时间。 */
+    std::optional<std::int64_t> camera_time(std::uint32_t sequence) const noexcept;
     /** @brief 取走最新拥有型 RGB 消息，较旧等待帧会被替换。 @return 无可用图像时为空。 */
     std::optional<dart_sim_transport::Message> take_image();
     /** @brief 等待时钟、数据或取消变化，不等待 IMU 消费者。 @param timeout 主机时钟等待上限。 */
@@ -112,7 +119,12 @@ private:
     std::string error_;
     dart_sim_transport::ServerSnapshot metadata_;
     std::int64_t now_=0,last_imu_=-1,last_clock_=-1,last_image_=-1,image_enabled_since_=-1;
-    std::deque<runtime::ImuAngularVelocitySample> imu_;
+    struct QueuedImu { runtime::ImuAngularVelocitySample sample; std::int64_t time; };
+    struct TimeEntry { std::uint32_t sequence = 0; std::int64_t time = -1; };
+    std::deque<QueuedImu> imu_;
+    std::array<TimeEntry, 256> imu_times_{};
+    std::array<TimeEntry, 256> camera_times_{};
+    std::uint32_t next_imu_sequence_ = 0, next_camera_sequence_ = 0;
     std::optional<dart_sim_transport::Message> image_;
     std::uint64_t delivered_=0;
     Counters counters_;

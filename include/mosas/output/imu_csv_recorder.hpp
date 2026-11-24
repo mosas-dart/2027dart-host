@@ -41,9 +41,8 @@ public:
     bool start() override;
     /**
      * @brief 非阻塞提交原始 IMU 样本及上行元数据到后台 CSV 队列。
-     * @param sample 外环 Y/P 单位为 rad/s，按三位小数落盘；缺少设备 imu_index 时该列留空。
+     * @param sample 外环 Y/P 单位为 rad/s，按三位小数落盘；设备 IMU、trigger 序号及独立触发标志原样记录。
      * @return 记录器正在接收且队列未满时为 true；否则丢弃并计入诊断。
-     * @note trigger_flag 仅记录，不触发相机或控制输出。
      */
     bool try_record(
         const domain::ImuKinematicSample& sample) noexcept override;

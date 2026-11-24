@@ -210,7 +210,7 @@ private:
         const auto& emitted = result.get();
         if (!emitted || emitted->mapping.command.source_frame_id != frame.frame.source_frame_id ||
             emitted->mapping.command.generation != frame.flight_state.launch.generation ||
-            emitted->mapping.command.source_time.monotonic_ns != frame.frame.timestamp_ns) return;
+            emitted->mapping.command.source_time.monotonic_ns != frame.frame.time.monotonic_ns) return;
         frame.command_emission = emitted;
         frame.overlay.body_overload_valid = emitted->mapping.command.valid;
         frame.overlay.body_overload = emitted->mapping.command.overload_g;

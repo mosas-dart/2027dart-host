@@ -1,4 +1,5 @@
 #include <mosas/simulation/simulation_sources.hpp>
+#include <mosas/simulation/simulation_sync_engine.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 #include <mosas/runtime/legacy_flight_state_adapter.hpp>
 #include "fakes/fake_algorithm_ports.hpp"
@@ -33,14 +34,14 @@ int main(){
     Fixture fixture;CameraInfo c;c.width=2;c.height=1;c.stride=6;
     Endpoint server(fixture.root+"/model",{23,0,Session{},c});
     auto session=std::make_shared<adapters::SimulationSession>(fixture.root+"/model");CHECK(session->wait_ready(1s));
-    adapters::SimulationCameraSource camera(session);CHECK(camera.configure({}).status==runtime::SourceStatus::ok);
+    adapters::SimulationCameraSource camera(session);CHECK(camera.configure().status==runtime::SourceStatus::ok);
     std::atomic<std::int64_t> processed{-1};
     session->bind_watermark([&]{runtime::ImuStateSnapshot state;state.time=domain::make_simulation_time(processed.load());state.attitude.valid=true;return std::optional<runtime::ImuStateSnapshot>{state};});
     CHECK(server.submit(Image{2,1,6,PixelFormat::rgb8,Bytes(6,1)},17'000'000));
     CHECK(server.submit(Imu{3,{0,0,9.80665},{}},20'000'000)); // arrival alone is not a watermark
     runtime::CameraFrame frame;CHECK(camera.capture(&frame).status==runtime::SourceStatus::timeout);
     std::this_thread::sleep_for(120ms);CHECK(camera.capture(&frame).status==runtime::SourceStatus::timeout);CHECK(camera.sync_timeouts()==0); // paused
-    processed=20'000'000;CHECK(camera.capture(&frame).status==runtime::SourceStatus::ok);CHECK(frame.timestamp_ns==17'000'000);
+    processed=20'000'000;CHECK(camera.capture(&frame).status==runtime::SourceStatus::ok);CHECK(session->camera_time(frame.trigger_event.hw_frame_cnt)==17'000'000);
     CHECK(server.submit(Image{2,1,6,PixelFormat::rgb8,Bytes(6,2)},22'000'000));
     CHECK(server.submit(Clock{Phase::ready,0,-1},33'000'001));
     CHECK(camera.capture(&frame).status==runtime::SourceStatus::timeout);CHECK(camera.sync_timeouts()==1);
@@ -51,7 +52,7 @@ int main(){
         auto estimator=std::make_unique<BlockingEstimator>();auto* blocker=estimator.get();
         auto video=std::make_unique<Recorder>();auto* recording=video.get();runtime::RuntimeOutputPorts outputs;outputs.video=std::move(video);
         auto commands=std::make_unique<test::FakeCommandSink>();auto* command_control=commands.get();
-        auto deps = test::mapped_dependencies();deps.flight_state_estimator=std::move(estimator);
+        auto deps = test::mapped_dependencies();deps.hard_sync_engine=std::make_shared<adapters::SimulationSyncEngine>(next,std::move(estimator),hard_sync::Mat3d{1,0,0,0,1,0,0,0,1});
         deps.vision_detector=std::make_unique<test::FakeVisionDetector>();deps.los_estimator=std::make_unique<test::FakeLosEstimator>();
         deps.los_rate_filter=std::make_unique<test::FakeLosRateFilter>();deps.guidance_law=std::make_unique<test::FakeGuidanceLaw>();deps.monotonic_clock=std::make_unique<adapters::SimulationClock>(next);
         runtime::RuntimeSupervisor supervisor(std::make_unique<adapters::SimulationImuSource>(next),std::make_unique<adapters::SimulationCameraSource>(next),std::move(commands),runtime::RuntimeSupervisorConfig{},std::move(deps),std::move(outputs));

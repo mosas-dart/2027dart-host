@@ -1,6 +1,7 @@
 #include <mosas/adapters/raw_imu_receive_buffer.hpp>
 
 #include <cstring>
+#include <utility>
 
 namespace mosas::app {
 
@@ -24,6 +25,7 @@ void RawImuReceiveBuffer::receive(
         if (closed_) {
             return;
         }
+
         received_chunk_count_.fetch_add(1, std::memory_order_relaxed);
         if (data == nullptr || size == 0 ||
             size > runtime::RawSerialChunk::kMaxChunkBytes ||
@@ -34,6 +36,7 @@ void RawImuReceiveBuffer::receive(
 
         runtime::RawSerialChunk chunk{};
         chunk.first_byte_timestamp_ns = first_byte_timestamp_ns;
+        // 入队前占用序号，使队列溢出能在后续块中表现为序号缺口。
         chunk.sequence = next_sequence_++;
         chunk.size = static_cast<std::uint16_t>(size);
         std::memcpy(chunk.bytes.data(), data, size);
@@ -42,16 +45,18 @@ void RawImuReceiveBuffer::receive(
             return;
         }
     }
+    // 队列和等待谓词已更新；解锁后通知，避免等待者醒来立即争锁。
     wait_condition_.notify_one();
 }
 
 bool RawImuReceiveBuffer::wait_for_data() noexcept {
     std::unique_lock<std::mutex> lock(wait_mutex_);
-    const std::uint64_t generation = wait_generation_;
-    wait_condition_.wait(lock, [this, generation] {
-        return closed_ || wait_generation_ != generation || !queue_.empty();
+    const std::uint64_t waiting_generation = wait_generation_;
+    wait_condition_.wait(lock, [this, waiting_generation] {
+        return closed_ || wait_generation_ != waiting_generation || !queue_.empty();
     });
-    return !closed_ && wait_generation_ == generation;
+    // close 后即使已经 reset 并重新开放，旧会话的等待仍须结束。
+    return !closed_ && wait_generation_ == waiting_generation;
 }
 
 void RawImuReceiveBuffer::close() noexcept {

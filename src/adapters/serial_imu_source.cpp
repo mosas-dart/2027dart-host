@@ -35,25 +35,14 @@ runtime::TimestampNs source_wire_byte_period(
 SerialImuSource::SerialImuSource(
     std::shared_ptr<serial_package::SerialPort> port,
     bool enable_interval_statistics,
-    runtime::TimestampNs measurement_latency_ns,
-    const serial_package::ReceiveThreadConfig& receive_config, domain::SequenceTimeConfig timing)
+    const serial_package::ReceiveThreadConfig& receive_config)
     : port_(std::move(port)),
-      measurement_latency_ns_(measurement_latency_ns),
       interval_statistics_enabled_(enable_interval_statistics),
       raw_receive_buffer_(kRawQueueCapacity),
-      decoder_(source_wire_byte_period(port_), measurement_latency_ns,
-               kDecodedQueueCapacity, timing),
+      decoder_(source_wire_byte_period(port_), kDecodedQueueCapacity),
       receive_config_(receive_config) {
     if (port_ == nullptr) {
         configuration_error_ = "串口对象为空";
-        return;
-    }
-    if (!domain::SequenceTime::valid_config(timing)) {
-        configuration_error_ = "IMU 固定序号时间配置无效";
-        return;
-    }
-    if (measurement_latency_ns_ < 0) {
-        configuration_error_ = "IMU 测量延迟不能为负数";
         return;
     }
     if (receive_config_.read_chunk_size == 0 ||
@@ -79,11 +68,11 @@ runtime::SourceResult SerialImuSource::start() {
     cancelled_.store(false, std::memory_order_release);
     raw_receive_buffer_.reset();
     if (!port_->flush_input()) return fatal_result("清空串口启动积压失败");
-    decoder_.reset(runtime::monotonic_timestamp_ns());
+    decoder_.reset();
     interval_statistics_ = {};
     has_interval_timestamp_ = false;
     last_interval_timestamp_ns_ = -1;
-    last_sample_timestamp_ns_.store(-1, std::memory_order_relaxed);
+    last_receive_timestamp_ns_.store(-1, std::memory_order_relaxed);
     delivered_sample_count_.store(0, std::memory_order_relaxed);
 
     if (!port_->start_receive(RawImuReceiveBuffer::receive_callback,
@@ -107,7 +96,7 @@ bool SerialImuSource::try_pop(
 
     runtime::RawSerialChunk chunk{};
     while (raw_receive_buffer_.try_pop(&chunk)) {
-        decoder_.consume(chunk, runtime::monotonic_timestamp_ns());
+        decoder_.consume(chunk);
         if (decoder_.try_pop(sample)) {
             return deliver_sample(sample);
         }
@@ -148,8 +137,8 @@ SerialImuSource::interval_statistics() const noexcept {
 runtime::ImuSourceDiagnostics SerialImuSource::diagnostics() const noexcept {
     runtime::ImuSourceDiagnostics diagnostics;
     diagnostics.available = true;
-    diagnostics.latest_sample_timestamp_ns =
-        last_sample_timestamp_ns_.load(std::memory_order_relaxed);
+    diagnostics.latest_receive_timestamp_ns =
+        last_receive_timestamp_ns_.load(std::memory_order_relaxed);
     diagnostics.buffered_bytes = raw_receive_buffer_.queued_chunk_count();
     diagnostics.delivered_sample_count =
         delivered_sample_count_.load(std::memory_order_relaxed);
@@ -159,8 +148,6 @@ runtime::ImuSourceDiagnostics SerialImuSource::diagnostics() const noexcept {
     diagnostics.dropped_chunk_count = raw_receive_buffer_.dropped_chunk_count();
     diagnostics.sequence_gap_count = decoder_.sequence_gap_count();
     diagnostics.crc_error_count = decoder_.crc_error_count();
-    diagnostics.timing = decoder_.time_diagnostics();
-    diagnostics.timing.baseline_compensation_ns = -measurement_latency_ns_;
     diagnostics.dropped_sample_count = decoder_.dropped_sample_count();
     diagnostics.queued_chunk_count = raw_receive_buffer_.queued_chunk_count();
     diagnostics.chunk_queue_capacity = raw_receive_buffer_.queue_capacity();
@@ -173,12 +160,9 @@ runtime::ImuSourceDiagnostics SerialImuSource::diagnostics() const noexcept {
 
 bool SerialImuSource::deliver_sample(
     runtime::ImuAngularVelocitySample* sample) noexcept {
-    if (sample == nullptr || sample->timestamp_ns < 0) {
-        return false;
-    }
     if (interval_statistics_enabled_ && has_interval_timestamp_) {
         const runtime::TimestampNs interval =
-            sample->timestamp_ns - last_interval_timestamp_ns_;
+            sample->received_timestamp_ns - last_interval_timestamp_ns_;
         if (interval > 0) {
             if (interval_statistics_.interval_count == 0) {
                 interval_statistics_.minimum_interval_ns = interval;
@@ -199,8 +183,8 @@ bool SerialImuSource::deliver_sample(
         }
     }
     has_interval_timestamp_ = true;
-    last_interval_timestamp_ns_ = sample->timestamp_ns;
-    last_sample_timestamp_ns_.store(sample->timestamp_ns,
+    last_interval_timestamp_ns_ = sample->received_timestamp_ns;
+    last_receive_timestamp_ns_.store(sample->received_timestamp_ns,
                                     std::memory_order_relaxed);
     delivered_sample_count_.fetch_add(1, std::memory_order_relaxed);
     return true;

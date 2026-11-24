@@ -28,6 +28,7 @@ class LaunchGenerationCoordinator;
 class OutputDispatcher;
 
 struct FramePipelineCallbacks {
+    std::function<TimestampNs()> now_ns;
     std::function<bool()> stop_requested;
     std::function<bool()> faulted;
     std::function<void(std::string)> report_fault;

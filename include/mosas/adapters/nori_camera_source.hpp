@@ -10,8 +10,9 @@
 
 #include <mosas/app/app_config.hpp>
 #include <mosas/adapters/nori_camera_sdk.hpp>
-#include <mosas/runtime/frame_timing.hpp>
+#include <mosas/runtime/clock.hpp>
 #include <mosas/runtime/frame_rate_meter.hpp>
+#include <mosas/runtime/output_ports.hpp>
 #include <mosas/runtime/timing_distribution.hpp>
 
 #include <atomic>
@@ -34,7 +35,7 @@ struct NoriCameraTiming {
     runtime::TimingDistributionSummary callback_queue_delay;
     runtime::TimingDistributionSummary decode_convert;
     std::uint64_t callback_queue_dropped = 0;
-    /** @brief 被拒绝的时间戳计数；正常预热及同步等待单独计数。 */
+    /** @brief 缺少单调曝光开始标志或时间无效而被拒绝的帧数。 */
     std::uint64_t timestamp_dropped = 0;
 };
 
@@ -50,7 +51,7 @@ class NoriSdkCameraSource final : public runtime::CameraSource {
 public:
     /**
      * @brief 使用生产环境 Nori SDK 创建相机源。
-     * @param config 设备索引、视频模式、队列和时间戳配置。
+     * @param config 设备索引、视频模式、固定曝光和队列配置。
      */
     explicit NoriSdkCameraSource(CameraAppConfig config);
 
@@ -68,22 +69,25 @@ public:
     NoriSdkCameraSource& operator=(const NoriSdkCameraSource&) = delete;
 
     /**
-     * @brief 初始化 Nori SDK 会话、匹配视频模式并启动相机回调。
-     * @param config 自由运行或硬件触发采集模式。
-     * @return 配置状态和错误文本；SDK/设备配置失败时返回 fatal。
-     * @note 会访问相机 SDK；仅自由采集建立 realtime 到 monotonic 映射。须在非实时生命周期线程调用。
+     * @brief 绑定首帧时间戳异常使用的非阻塞日志端口。
+     * @param logger 借用的异步日志器，须在相机回调期间保持有效且已启动。
+     * @note 仅在相机已停止、configure() 尚未调用时绑定，不转移所有权。
      */
-    runtime::SourceResult configure(
-        const runtime::CameraCaptureConfig& config) override;
+    void set_logger(runtime::IAsyncLogger& logger) noexcept;
+
+    /**
+     * @brief 初始化 Nori SDK 会话、匹配视频模式并启动相机回调。
+     * @return 配置状态和错误文本；SDK/设备配置失败时返回 fatal。
+     * @note 固定使用硬件触发和手动曝光；须在非实时生命周期线程调用。
+     */
+    runtime::SourceResult configure() override;
 
     /**
      * @brief 从回调队列取帧、解码为拥有型 BGR8 图像并返回时间戳。
      * @param frame 非空输出指针；成功时图像所有权由返回帧持有。
      * @return 捕获状态；队列等待期间可能阻塞，取消通过 SourceStatus::cancelled 返回。
-     * @note 硬触发帧通过 trigger_event 提供 SDK 单调曝光开始时间用于首帧锚定，最终时间由同步引擎生成；
-     *       自由采集由首帧基线及序号推算。
-     *       自由采集的 sensor_time.source_time_ns 保留未加 bias 的 SDK 单调转换值。
-     *       received_timestamp_ns 保留原始主机回调时间，不随序号时钟内部的补偿观察一起平移。
+     * @note trigger_event 携带 callback 在入队前保存的首帧编号和曝光时间，首帧图像被淘汰也不丢失锚点；
+     *       SDK 时间戳的物理精度仍须实机验证，不能据标志声明已达到硬件同步精度。
      */
     runtime::SourceResult capture(runtime::CameraFrame* frame) override;
 
@@ -92,21 +96,6 @@ public:
      * @return 实测 FPS；采样不足或统计异常时为 0。
      */
     double capture_fps() const noexcept override;
-    bool uses_sequence_time() const noexcept override { return true; }
-    /** @param sync 共享的起飞前同步屏障；须在配置前绑定。 */
-    void bind_acquisition_sync(std::shared_ptr<domain::AcquisitionSync> sync) override {
-        acquisition_sync_ = sync;
-        timeline_.bind(std::move(sync), 1);
-    }
-    /** @return 自由采集固定时钟观测；硬触发模式无独立相机时钟，返回未启用的诊断。
-     * @note 接收残差 =（主机原始接收时间 + 补偿量）- 固定采样时间；固定补偿在差值中抵消。
-     */
-    domain::SequenceTimeDiagnostics time_diagnostics() const noexcept {
-        if (config_.capture_mode == runtime::CameraCaptureMode::hardware_trigger) return {};
-        auto result = timeline_.diagnostics();
-        result.baseline_compensation_ns = config_.camera_timestamp_bias_ns;
-        return result;
-    }
 
     /**
      * @brief 对捕获帧执行尺寸调整及相机安装方向修正。
@@ -147,15 +136,8 @@ private:
         uint32_t media_type = 0;
         uint32_t width = 0;
         uint32_t height = 0;
-        runtime::TimestampNs timestamp_ns = -1;
-        runtime::TimestampNs raw_timestamp_ns = -1; ///< 映射到单调时钟纳秒值的未补偿 SDK 时间。
-        std::uint64_t sequence = 0;
-        std::uint64_t acquisition_epoch = 0;
-        runtime::TimestampNs received_timestamp_ns = 0;
-        std::optional<hard_sync::CameraTriggerEvent> trigger_event;
+        hard_sync::CameraTriggerEvent trigger_event{};
         std::chrono::steady_clock::time_point enqueued_at{};
-        runtime::CameraTimestampSource timestamp_source =
-            runtime::CameraTimestampSource::unknown;
     };
 
     class CaptureGuard {
@@ -208,13 +190,10 @@ private:
     void stop_locked() noexcept;
 
     CameraAppConfig config_;
-    domain::SequenceTime timeline_;
-    std::shared_ptr<domain::AcquisitionSync> acquisition_sync_;
-    // 串行化并发 SDK 回调及其序号时钟状态访问。
+    runtime::IAsyncLogger* logger_ = nullptr;
+    // 保持并发 SDK 回调的事件与图像入队顺序一致。
     std::mutex timestamp_mutex_;
-    domain::AcquisitionSequence acquisition_sequence_;
-    std::uint64_t sequence_epoch_ = 0;
-    std::uint64_t previous_sequence_ = 0;
+    std::optional<hard_sync::CameraTriggerEvent> first_trigger_event_;
     std::shared_ptr<NoriSdkApi> sdk_;
     NoriSdkSession session_;
     uint32_t device_id_ = 0;
@@ -225,7 +204,6 @@ private:
     bool video_started_ = false;
     bool configured_ = false;
     runtime::FrameRateMeter callback_capture_fps_meter_;
-    runtime::CameraClockMapping camera_clock_mapping_{};
     std::atomic<std::uint64_t> dropped_timestamp_count_{0};
     std::atomic<std::uint64_t> dropped_callback_queue_count_{0};
     mutable std::mutex camera_timing_mutex_;

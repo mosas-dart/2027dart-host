@@ -10,7 +10,6 @@
 #include <mosas/domain/algorithm_results.hpp>
 #include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/ports/clock.hpp>
-#include <mosas/ports/flight_state_estimator.hpp>
 #include <mosas/ports/guidance_law.hpp>
 #include <mosas/ports/los_estimator.hpp>
 #include <mosas/ports/los_rate_filter.hpp>
@@ -61,28 +60,25 @@ struct RuntimeTiming {
 };
 
 struct RuntimeSupervisorConfig {
-    std::size_t history_capacity = 256; ///< 自由采集/仿真估计器的时间匹配历史容量。
     TimestampNs max_imu_age_ns = 50000000;
     TimestampNs max_camera_future_ns = 50000000;
     TimestampNs max_camera_age_ns = 2000000000; ///< 相机接收年龄及正常 PNG 曝光到发送总年龄上限。
     domain::CameraIntrinsics camera_intrinsics{1.0, 1.0, 0.0, 0.0};
     domain::Rotation3<domain::DartFrameTag, domain::CameraFrameTag>
         dart_from_camera{};
-    CameraCaptureConfig camera_capture{};
     std::size_t capture_queue_capacity = 1;
     std::size_t output_queue_capacity = 1;
     std::size_t info_log_queue_capacity = 256;
-    hard_sync::HardSyncConfig hard_sync{};
 };
 
 struct RuntimeSupervisorDependencies {
     std::unique_ptr<ports::IVisionDetector> vision_detector;
-    std::unique_ptr<ports::IFlightStateEstimator> flight_state_estimator;
     std::unique_ptr<ports::ILosEstimator> los_estimator;
     std::unique_ptr<ports::ILosRateFilter> los_rate_filter;
     std::unique_ptr<ports::IGuidanceLaw> guidance_law;
     std::unique_ptr<ports::ICommandOutputMapper> command_mapper;
     std::unique_ptr<ports::IMonotonicClock> monotonic_clock;
+    /** @brief 应用显式组装的必需同步引擎，设备与仿真均不得依赖隐式构造。 */
     std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine;
 };
 

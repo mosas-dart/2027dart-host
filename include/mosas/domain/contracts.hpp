@@ -11,7 +11,6 @@
 #include <mosas/domain/time.hpp>
 
 #include <cstdint>
-#include <optional>
 
 namespace mosas::domain {
 
@@ -31,11 +30,12 @@ struct ImuKinematicSample {
     double servo_control_y_normalized = 0.0;
     double outer_loop_y_rad_s = 0.0;
     double outer_loop_p_rad_s = 0.0;
-    /** @brief 原始设备帧号；不提供帧号的模拟源保持为空。 */
-    std::optional<std::uint32_t> imu_index = std::nullopt;
+    /** @brief 原始设备序号；仿真使用会话内分配的输入序号。 */
+    std::uint32_t imu_index = 0;
+    /** @brief 0 为待机；硬件每次触发加 1，65535 后回到 1。 */
+    std::uint16_t last_trig_seq = 0;
+    /** @brief 原始触发标志，仅供记录，不参与同步。 */
     std::uint8_t trigger_flag = 0;
-    /** @brief 硬触发计数；空值表示输入协议尚未提供。 */
-    std::optional<std::uint16_t> last_trig_seq = std::nullopt;
 };
 
 struct TargetObservation {

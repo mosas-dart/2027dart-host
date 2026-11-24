@@ -1,5 +1,4 @@
 #include <mosas/runtime/attitude_estimator.hpp>
-#include <mosas/runtime/attitude_history.hpp>
 #include <mosas/runtime/legacy_flight_state_adapter.hpp>
 
 #include "test_support.hpp"
@@ -13,7 +12,7 @@ constexpr TimestampNs kMs = 1'000'000;
 constexpr double kGravity = 9.80665;
 
 /** @param pitch 俯仰角，单位 rad。 @return 无滚转时的静止比力，单位 m/s²。 */
-Vector3 gravity_at(double pitch) {
+mosas::domain::AccelerationDartMps2 gravity_at(double pitch) {
     return {kGravity * std::sin(pitch), kGravity * std::cos(pitch), 0.0};
 }
 
@@ -24,20 +23,20 @@ int verify_stationary_persistence() {
         config.launch_detection_mode = mode;
         AttitudeEstimator estimator(config);
         for (TimestampNs ms = 0; ms < 200; ms += 5) {
-            const auto state = estimator.update({ms * kMs, gravity_at(0.6), {}, 0.0, 0.0});
+            const auto state = estimator.update({{ms * kMs}, gravity_at(0.6), {}, 0.0, 0.0});
             CHECK(!state.valid && !state.launched);
             CHECK_NEAR(state.pitch_rad, 0.0, 1e-12);
         }
-        CHECK(!estimator.update({200 * kMs - 1, gravity_at(0.6), {}, 0.0, 0.0}).valid);
-        const auto aligned = estimator.update({200 * kMs, gravity_at(0.6), {}, 0.0, 0.0});
+        CHECK(!estimator.update({{200 * kMs - 1}, gravity_at(0.6), {}, 0.0, 0.0}).valid);
+        const auto aligned = estimator.update({{200 * kMs}, gravity_at(0.6), {}, 0.0, 0.0});
         CHECK(aligned.valid);
         CHECK_NEAR(aligned.pitch_rad, 0.6, 1e-12);
         estimator.reset();
         for (TimestampNs ms = 0; ms <= 20; ms += 5) {
-            CHECK(!estimator.update({ms * kMs, gravity_at(0.6), {}, 0.0, 0.0}).valid);
+            CHECK(!estimator.update({{ms * kMs}, gravity_at(0.6), {}, 0.0, 0.0}).valid);
         }
         for (TimestampNs ms = 25; ms <= 60; ms += 5) {
-            const auto state = estimator.update({ms * kMs, {30.0, 0.0, 0.0}, {}, 0.0, 0.0});
+            const auto state = estimator.update({{ms * kMs}, {30.0, 0.0, 0.0}, {}, 0.0, 0.0});
             CHECK(!state.valid && !state.launched);
         }
     }
@@ -52,33 +51,33 @@ int verify_filtered_lock() {
         config.accel_filter_alpha = 0.5;
         AttitudeEstimator estimator(config);
         for (TimestampNs ms = 0; ms < 200; ms += 5)
-            estimator.update({ms * kMs, gravity_at(0.4), {}, 0.0, 0.0});
-        const auto aligned = estimator.update({200 * kMs, gravity_at(0.8), {}, 0.0, 0.0});
+            estimator.update({{ms * kMs}, gravity_at(0.4), {}, 0.0, 0.0});
+        const auto aligned = estimator.update({{200 * kMs}, gravity_at(0.8), {}, 0.0, 0.0});
         CHECK(aligned.valid);
         CHECK_NEAR(aligned.pitch_rad, 0.6, 1e-12);
         // 原始角速度模长超限，即使比力模长仍为 g，也必须立即冻结。
-        const auto disturbed = estimator.update({205 * kMs, gravity_at(0.9), {0.04, 0.04, 0.0}, 0.0, 0.0});
+        const auto disturbed = estimator.update({{205 * kMs}, gravity_at(0.9), {0.04, 0.04, 0.0}, 0.0, 0.0});
         CHECK_NEAR(disturbed.pitch_rad, aligned.pitch_rad, 1e-12);
         for (TimestampNs ms = 210; ms < 410; ms += 5) {
-            const auto pending = estimator.update({ms * kMs, gravity_at(0.9), {}, 0.0, 0.0});
+            const auto pending = estimator.update({{ms * kMs}, gravity_at(0.9), {}, 0.0, 0.0});
             CHECK(pending.valid);
             CHECK_NEAR(pending.pitch_rad, aligned.pitch_rad, 1e-12);
         }
-        CHECK_NEAR(estimator.update({410 * kMs, gravity_at(0.9), {}, 0.0, 0.0}).pitch_rad, 0.9, 1e-12);
-        const auto impulse = estimator.update({415 * kMs, {0.0, kGravity + 1.0, 0.0}, {}, 0.0, 0.0});
+        CHECK_NEAR(estimator.update({{410 * kMs}, gravity_at(0.9), {}, 0.0, 0.0}).pitch_rad, 0.9, 1e-12);
+        const auto impulse = estimator.update({{415 * kMs}, {0.0, kGravity + 1.0, 0.0}, {}, 0.0, 0.0});
         CHECK_NEAR(impulse.pitch_rad, 0.9, 1e-12);
         for (TimestampNs ms = 420; ms < 620; ms += 5)
-            CHECK_NEAR(estimator.update({ms * kMs, gravity_at(0.4), {}, 0.0, 0.0}).pitch_rad, 0.9, 1e-12);
-        CHECK_NEAR(estimator.update({620 * kMs, gravity_at(0.4), {}, 0.0, 0.0}).pitch_rad, 0.4, 1e-12);
+            CHECK_NEAR(estimator.update({{ms * kMs}, gravity_at(0.4), {}, 0.0, 0.0}).pitch_rad, 0.9, 1e-12);
+        CHECK_NEAR(estimator.update({{620 * kMs}, gravity_at(0.4), {}, 0.0, 0.0}).pitch_rad, 0.4, 1e-12);
 
         // 已锁定后无效样本、断流同样要求新的完整窗口，但不清除姿态。
-        estimator.update({625 * kMs, {}, {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, 0.0, 0.0});
+        estimator.update({{625 * kMs}, {}, {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, 0.0, 0.0});
         for (TimestampNs ms = 630; ms < 830; ms += 5)
-            CHECK_NEAR(estimator.update({ms * kMs, gravity_at(0.7), {}, 0.0, 0.0}).pitch_rad, 0.4, 1e-12);
-        CHECK_NEAR(estimator.update({830 * kMs, gravity_at(0.7), {}, 0.0, 0.0}).pitch_rad, 0.7, 1e-12);
+            CHECK_NEAR(estimator.update({{ms * kMs}, gravity_at(0.7), {}, 0.0, 0.0}).pitch_rad, 0.4, 1e-12);
+        CHECK_NEAR(estimator.update({{830 * kMs}, gravity_at(0.7), {}, 0.0, 0.0}).pitch_rad, 0.7, 1e-12);
         for (TimestampNs ms = 900; ms < 1100; ms += 5)
-            CHECK_NEAR(estimator.update({ms * kMs, gravity_at(0.2), {}, 0.0, 0.0}).pitch_rad, 0.7, 1e-12);
-        CHECK_NEAR(estimator.update({1100 * kMs, gravity_at(0.2), {}, 0.0, 0.0}).pitch_rad, 0.2, 1e-12);
+            CHECK_NEAR(estimator.update({{ms * kMs}, gravity_at(0.2), {}, 0.0, 0.0}).pitch_rad, 0.7, 1e-12);
+        CHECK_NEAR(estimator.update({{1100 * kMs}, gravity_at(0.2), {}, 0.0, 0.0}).pitch_rad, 0.2, 1e-12);
     }
     return 0;
 }
@@ -88,29 +87,29 @@ int verify_interrupted_calibration() {
     for (int interruption = 0; interruption < 4; ++interruption) {
         AttitudeEstimator estimator;
         for (TimestampNs ms = 0; ms < 200; ms += 5)
-            CHECK(!estimator.update({ms * kMs, gravity_at(0.4), {}, 0.0, 0.0}).valid);
+            CHECK(!estimator.update({{ms * kMs}, gravity_at(0.4), {}, 0.0, 0.0}).valid);
         TimestampNs start_ms = 205;
         if (interruption == 0)
-            CHECK(!estimator.update({200 * kMs, gravity_at(0.8), {0.0, 0.0, 0.051}, 0.0, 0.0}).valid);
+            CHECK(!estimator.update({{200 * kMs}, gravity_at(0.8), {0.0, 0.0, 0.051}, 0.0, 0.0}).valid);
         else if (interruption == 1)
-            CHECK(!estimator.update({200 * kMs, {0.0, kGravity + 1.0, 0.0}, {}, 0.0, 0.0}).valid);
+            CHECK(!estimator.update({{200 * kMs}, {0.0, kGravity + 1.0, 0.0}, {}, 0.0, 0.0}).valid);
         else if (interruption == 2)
-            CHECK(!estimator.update({200 * kMs, {}, {std::numeric_limits<double>::infinity(), 0.0, 0.0}, 0.0, 0.0}).valid);
+            CHECK(!estimator.update({{200 * kMs}, {}, {std::numeric_limits<double>::infinity(), 0.0, 0.0}, 0.0, 0.0}).valid);
         else
             start_ms = 230;
         for (TimestampNs ms = start_ms; ms < start_ms + 200; ms += 5)
-            CHECK(!estimator.update({ms * kMs, gravity_at(0.8), {}, 0.0, 0.0}).valid);
-        const auto aligned = estimator.update({(start_ms + 200) * kMs, gravity_at(0.8), {}, 0.0, 0.0});
+            CHECK(!estimator.update({{ms * kMs}, gravity_at(0.8), {}, 0.0, 0.0}).valid);
+        const auto aligned = estimator.update({{(start_ms + 200) * kMs}, gravity_at(0.8), {}, 0.0, 0.0});
         CHECK(aligned.valid);
         CHECK_NEAR(aligned.pitch_rad, 0.8, 1e-12);
     }
     // 重复/回退的损坏样本不属于当前连续段，不能清除已有证据。
     AttitudeEstimator estimator;
     for (TimestampNs ms = 0; ms < 200; ms += 5)
-        estimator.update({ms * kMs, gravity_at(0.6), {}, 0.0, 0.0});
+        estimator.update({{ms * kMs}, gravity_at(0.6), {}, 0.0, 0.0});
     for (const auto ms : {190, 195})
-        estimator.update({ms * kMs, {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, {}, 0.0, 0.0});
-    CHECK(estimator.update({200 * kMs, gravity_at(0.6), {}, 0.0, 0.0}).valid);
+        estimator.update({{ms * kMs}, {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, {}, 0.0, 0.0});
+    CHECK(estimator.update({{200 * kMs}, gravity_at(0.6), {}, 0.0, 0.0}).valid);
     return 0;
 }
 
@@ -131,8 +130,8 @@ int verify_calibration_config() {
     CHECK(AttitudeEstimator::valid_config(config));
     AttitudeEstimator estimator(config);
     for (TimestampNs ms = 0; ms < 300; ms += 5)
-        CHECK(!estimator.update({ms * kMs, gravity_at(0.6), {}, 0.0, 0.0}).valid);
-    CHECK(estimator.update({300 * kMs, gravity_at(0.6), {}, 0.0, 0.0}).valid);
+        CHECK(!estimator.update({{ms * kMs}, gravity_at(0.6), {}, 0.0, 0.0}).valid);
+    CHECK(estimator.update({{300 * kMs}, gravity_at(0.6), {}, 0.0, 0.0}).valid);
     return 0;
 }
 
@@ -142,11 +141,11 @@ int verify_adapter_and_integration() {
     config.launch_detection_mode = LaunchDetectionMode::two_stage;
     config.launch_speed_mps = 16.0;
     LegacyFlightStateEstimatorAdapter adapter(config);
-    const auto sample_at = [](TimestampNs ms, Vector3 acceleration, Vector3 gyro = {}) {
+    const auto sample_at = [](TimestampNs ms, mosas::domain::AccelerationDartMps2 acceleration, Vector3 gyro = {}) {
         mosas::domain::ImuKinematicSample sample{};
         sample.time.monotonic_ns = ms * kMs;
         sample.time.source_domain = mosas::domain::ClockDomain::monotonic;
-        sample.time.source = mosas::domain::TimestampSource::imu_uart_receive_estimate;
+        sample.time.source = mosas::domain::TimestampSource::hardware_sync;
         sample.time.quality = mosas::domain::TimestampQuality::estimated;
         sample.acceleration = {acceleration.x, acceleration.y, acceleration.z};
         sample.angular_velocity = {gyro.x, gyro.y, gyro.z};
@@ -185,37 +184,6 @@ int verify_adapter_and_integration() {
     return 0;
 }
 
-/** @brief 验证速度随同一姿态历史插值且不跨代际。 @return 通过时为 0。 */
-int verify_history() {
-    AttitudeHistory history(4);
-    AttitudeSample sample;
-    sample.timestamp_ns = 10 * kMs;
-    sample.launched = true;
-    sample.launch_timestamp_ns = 0;
-    sample.speed_mps = 16.0;
-    CHECK(history.push(sample));
-    sample.timestamp_ns = 30 * kMs;
-    sample.speed_mps = 14.0;
-    CHECK(history.push(sample));
-    const auto exact = history.find_interpolated(10 * kMs);
-    CHECK(exact && !exact->interpolated);
-    CHECK_NEAR(exact->speed_mps, 16.0, 1e-12);
-    const auto middle = history.find_interpolated(15 * kMs);
-    CHECK(middle && middle->interpolated);
-    CHECK_NEAR(middle->speed_mps, 15.5, 1e-12);
-    CHECK(!history.find_interpolated(40 * kMs));
-    sample.timestamp_ns = 40 * kMs;
-    sample.launch_generation = 1;
-    CHECK(history.push(sample));
-    CHECK(!history.find_interpolated(35 * kMs));
-    sample.timestamp_ns = 50 * kMs;
-    sample.speed_mps = std::numeric_limits<double>::infinity();
-    CHECK(!history.push(sample));
-    history.reset();
-    CHECK(!history.find_interpolated(10 * kMs));
-    return 0;
-}
-
 }  // namespace
 
 int main() {
@@ -224,6 +192,5 @@ int main() {
     CHECK(verify_interrupted_calibration() == 0);
     CHECK(verify_calibration_config() == 0);
     CHECK(verify_adapter_and_integration() == 0);
-    CHECK(verify_history() == 0);
     return 0;
 }

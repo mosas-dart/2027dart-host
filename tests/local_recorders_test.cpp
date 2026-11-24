@@ -56,8 +56,8 @@ mosas::runtime::ProcessedFrame make_frame(std::uint64_t frame_id,
         kWidth * kHeight * 3, static_cast<std::uint8_t>(frame_id));
     mosas::runtime::ProcessedFrame frame{};
     frame.frame.source_frame_id = frame_id;
-    frame.frame.timestamp_ns = timestamp_ns;
-    frame.frame.received_timestamp_ns = timestamp_ns + 1;
+    frame.frame.time.monotonic_ns = timestamp_ns;
+    frame.frame.trigger_event.host_rx_ms = (timestamp_ns + 1) / 1e6;
     frame.frame.image.owner = pixels;
     frame.frame.image.data = pixels->data();
     frame.frame.image.data_size_bytes = pixels->size();
@@ -328,7 +328,7 @@ int main() {
 
         auto frame = make_frame(501, 5'000'000);
         frame.flight_state.attitude = test::vector_test_attitude(0.25, -0.5, 0.35);
-        frame.flight_state.attitude.time.monotonic_ns = frame.frame.timestamp_ns;
+        frame.flight_state.attitude.time.monotonic_ns = frame.frame.time.monotonic_ns;
         frame.flight_state.imu_sample.angular_velocity = {4.0, 5.0, 6.0};
         frame.overlay.line_of_sight_valid = true;
         frame.overlay.line_of_sight_q_y = {0.1};
@@ -473,7 +473,7 @@ int main() {
         frame.guidance.valid = true;
         domain::GuidanceCommand request;
         request.source_frame_id = frame.frame.source_frame_id;
-        request.source_time.monotonic_ns = frame.frame.timestamp_ns;
+        request.source_time.monotonic_ns = frame.frame.time.monotonic_ns;
         frame.pending_command_emission = processor.track_emission(
             request, std::chrono::seconds(1));
         CHECK(dispatcher.enqueue(frame));
@@ -503,7 +503,7 @@ int main() {
         CHECK(dispatcher.enqueue(make_frame(602, 6'100'000)));
         auto neutral = make_frame(603, 6'200'000);
         request.source_frame_id = neutral.frame.source_frame_id;
-        request.source_time.monotonic_ns = neutral.frame.timestamp_ns;
+        request.source_time.monotonic_ns = neutral.frame.time.monotonic_ns;
         neutral.pending_command_emission = processor.track_emission(
             request, std::chrono::seconds(1));
         CHECK(dispatcher.enqueue(neutral));

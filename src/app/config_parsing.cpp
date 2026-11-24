@@ -192,35 +192,6 @@ bool parse_timestamp_ns(const std::string& text, runtime::TimestampNs* value) {
     return true;
 }
 
-bool parse_camera_timestamp_domain(
-    const std::string& text, runtime::CameraTimestampDomain* value) {
-    if (text == "unknown") {
-        *value = runtime::CameraTimestampDomain::unknown;
-        return true;
-    }
-    if (text == "monotonic") {
-        *value = runtime::CameraTimestampDomain::monotonic;
-        return true;
-    }
-    if (text == "realtime") {
-        *value = runtime::CameraTimestampDomain::realtime;
-        return true;
-    }
-    return false;
-}
-
-bool parse_mode(const std::string& text, runtime::CameraCaptureMode* value) {
-    if (text == "free_run") {
-        *value = runtime::CameraCaptureMode::free_run;
-        return true;
-    }
-    if (text == "hardware_trigger") {
-        *value = runtime::CameraCaptureMode::hardware_trigger;
-        return true;
-    }
-    return false;
-}
-
 bool parse_output_mode(const std::string& text, output::OutputMode* value) {
     if (text == "rtsp") {
         *value = output::OutputMode::rtsp;
@@ -295,29 +266,6 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
         return invalid();
     }
 
-    if (section == "sync_calibration") {
-        auto& capture = config->sync_calibration;
-        if (key == "output_dir") {
-            capture.directory = value;
-            return true;
-        }
-        if (key == "seconds") return parse_double(value, &capture.seconds) || invalid();
-        if (key == "fps") return parse_int(value, &capture.fps) || invalid();
-        if (key == "max_mib" && parse_int(value, &integer) && integer >= 64 && integer <= 65536) {
-            capture.max_bytes = static_cast<std::uint64_t>(integer) * 1024 * 1024;
-            return true;
-        }
-        return invalid();
-    }
-
-    if (section == "camera" || section == "imu") {
-        auto& timing = section == "camera" ? config->camera.timing : config->imu.timing;
-        if (key == "sample_rate_hz") return parse_double(value, &timing.frequency_hz) || invalid();
-        if (key == "timestamp_warmup_ms") return parse_timestamp_ms(value, &timing.warmup_ns) || invalid();
-        if (key == "timestamp_stable_window_ms") return parse_timestamp_ms(value, &timing.stable_window_ns) || invalid();
-        if (key == "timestamp_tolerance_ms") return parse_timestamp_ms(value, &timing.tolerance_ns) || invalid();
-        if (key == "frequency_observation_window_ms") return parse_timestamp_ms(value, &timing.frequency_window_ns) || invalid();
-    }
     if (section == "camera") {
         if (key == "device") {
             config->camera.device = value;
@@ -340,13 +288,7 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
             config->camera.gain = decimal;
         } else if (key == "callback_queue_capacity" &&
                    parse_size(value, &config->camera.callback_queue_capacity)) {
-        } else if (key == "frame_timestamp_domain" &&
-                   parse_camera_timestamp_domain(
-                       value, &config->camera.frame_timestamp_domain)) {
-        } else if (key == "camera_timestamp_bias_ns" &&
-                   parse_timestamp_ns(value,
-                                      &config->camera.camera_timestamp_bias_ns)) {
-        } else if (key == "mode" && parse_mode(value, &config->camera.capture_mode)) {
+
         } else if (key.rfind("matrix_m", 0) == 0 && key.size() == 10) {
             const int row = key[8] - '0';
             const int column = key[9] - '0';
@@ -378,11 +320,7 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
     }
 
     if (section == "imu") {
-        if (key == "measurement_latency_ns") {
-            return parse_timestamp_ns(value,
-                                      &config->imu.measurement_latency_ns) ||
-                   invalid();
-        } else if (key == "receive_realtime_priority") {
+        if (key == "receive_realtime_priority") {
             return parse_int(value,
                              &config->imu.receive_thread.realtime_priority) ||
                    invalid();
@@ -449,7 +387,6 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
             return true;
         };
         if (key == "launch_speed_mps") return set_double(&config->algorithms.attitude.launch_speed_mps) || invalid();
-        if (key == "history_capacity") return set_size(&config->guidance.history_capacity) || invalid();
         if (key == "max_imu_age_ms") return parse_timestamp_ms(value, &config->guidance.max_imu_age_ns) || invalid();
         if (key == "max_camera_future_ms") return parse_timestamp_ms(value, &config->guidance.max_camera_future_ns) || invalid();
         if (key == "max_camera_age_ms") return parse_timestamp_ms(value, &config->guidance.max_camera_age_ns) || invalid();
@@ -637,7 +574,6 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
             hs.trig_div = static_cast<std::uint32_t>(val);
             return true;
         }
-        if (key == "imu_period_s") return (set_double(&hs.imu_period_s) && hs.imu_period_s > 0.0) || invalid();
         if (key == "max_seq_gap") {
             int val = 0;
             if (!parse_int(value, &val) || val <= 0) return invalid();
@@ -650,41 +586,8 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
             hs.max_trig_backfill = static_cast<std::uint32_t>(val);
             return true;
         }
-        if (key == "stationary_gyro_max_rad_s") return (set_double(&hs.stationary_gyro_max_rad_s) && hs.stationary_gyro_max_rad_s > 0.0) || invalid();
-        if (key == "stationary_acc_min_mps2") return (set_double(&hs.stationary_acc_min_mps2) && hs.stationary_acc_min_mps2 >= 0.0) || invalid();
-        if (key == "stationary_acc_max_mps2") return (set_double(&hs.stationary_acc_max_mps2) && hs.stationary_acc_max_mps2 > 0.0) || invalid();
-        if (key == "stationary_window_size") {
-            int val = 0;
-            if (!parse_int(value, &val) || val <= 0) return invalid();
-            hs.stationary_window_size = static_cast<std::size_t>(val);
-            return true;
-        }
-        if (key == "pre_motion_buffer_size") {
-            int val = 0;
-            if (!parse_int(value, &val) || val <= 0) return invalid();
-            hs.pre_motion_buffer_size = static_cast<std::size_t>(val);
-            return true;
-        }
-        if (key == "motion_backtrack_frames") {
-            int val = 0;
-            if (!parse_int(value, &val) || val <= 0) return invalid();
-            hs.motion_backtrack_frames = static_cast<std::size_t>(val);
-            return true;
-        }
-        if (key == "motion_start_acc_threshold_mps2") return (set_double(&hs.motion_start_acc_threshold_mps2) && hs.motion_start_acc_threshold_mps2 > 0.0) || invalid();
-        if (key == "use_axial_x_for_motion_start") return parse_bool(value, &hs.use_axial_x_for_motion_start) || invalid();
         if (key == "gyro_saturation_rad_s") return (set_double(&hs.gyro_saturation_rad_s) && hs.gyro_saturation_rad_s > 0.0) || invalid();
-        if (key == "launch_speed_mps") return (set_double(&hs.launch_speed_mps) && hs.launch_speed_mps >= 0.0) || invalid();
-        if (key == "gravity_mps2") return (set_double(&hs.gravity_mps2) && hs.gravity_mps2 > 0.0) || invalid();
         if (key == "dt_cal_ms") return set_double(&hs.dt_cal_ms) || invalid();
-        if (key == "t_net_ms") return set_double(&hs.t_net_ms) || invalid();
-        if (key == "enable_first_frame_check") return parse_bool(value, &hs.enable_first_frame_check) || invalid();
-        if (key == "max_first_frame_missed") {
-            int val = 0;
-            if (!parse_int(value, &val) || val < 0) return invalid();
-            hs.max_first_frame_missed = val;
-            return true;
-        }
         if (key == "enable_latency_profiling") return parse_bool(value, &hs.enable_latency_profiling) || invalid();
         if (key == "trig_map_wait_ms") {
             int val = 0;
@@ -717,8 +620,7 @@ bool validate(const std::filesystem::path& path, const AppConfig& config,
         !std::isfinite(config.camera.exposure_us) ||
         config.camera.exposure_us <= 0.0 || !std::isfinite(config.camera.gain) ||
         config.camera.gain < 0.0 || config.camera.callback_queue_capacity == 0 ||
-        config.camera.frame_timestamp_domain ==
-            runtime::CameraTimestampDomain::unknown ||
+        config.camera.auto_exposure ||
         !std::isfinite(matrix.m00) ||
         !std::isfinite(matrix.m01) || !std::isfinite(matrix.m02) ||
         !std::isfinite(matrix.m10) || !std::isfinite(matrix.m11) ||
@@ -727,12 +629,7 @@ bool validate(const std::filesystem::path& path, const AppConfig& config,
         matrix.m00 <= 0.0 || matrix.m11 <= 0.0 || matrix.m22 == 0.0) {
         return fail_global(path, "摄像头参数无效", error);
     }
-    if (!domain::SequenceTime::valid_config(config.camera.timing) ||
-        !domain::SequenceTime::valid_config(config.imu.timing) ||
-        config.camera.timing.warmup_ns <= 0 || config.camera.timing.stable_window_ns <= 0 ||
-        config.imu.timing.warmup_ns <= 0 || config.imu.timing.stable_window_ns <= 0 ||
-        config.imu.measurement_latency_ns < 0 ||
-        config.imu.receive_thread.read_chunk_size == 0 ||
+    if (config.imu.receive_thread.read_chunk_size == 0 ||
         config.imu.receive_thread.realtime_priority < 0 ||
         config.imu.receive_thread.realtime_priority > 99) {
         return fail_global(path, "IMU 参数无效", error);
@@ -798,8 +695,7 @@ bool validate_guidance(const std::filesystem::path& path, const AppConfig& confi
         return fail_global(path, "姿态/发射触发参数无效", error);
     }
     const auto& intrinsics = config.guidance.camera_intrinsics;
-    if (config.guidance.history_capacity == 0 ||
-        config.guidance.max_imu_age_ns <= 0 ||
+    if (config.guidance.max_imu_age_ns <= 0 ||
         config.guidance.max_camera_future_ns < 0 ||
         config.guidance.max_camera_age_ns <= 0 ||
         config.guidance.capture_queue_capacity == 0 ||
@@ -825,7 +721,7 @@ bool load_hardware_config(const std::filesystem::path& path, AppConfig* config,
     }
     AppConfig loaded;
     std::set<std::string> seen;
-    if (!read_ini(path, {"app", "camera", "imu", "command", "serial", "guidance", "output", "wireless", "sync_calibration", "hard_sync"},
+    if (!read_ini(path, {"app", "camera", "imu", "command", "serial", "guidance", "output", "wireless", "hard_sync"},
                   [&](std::size_t line, const std::string& section,
                       const std::string& key, const std::string& value) {
                       return parse_key(path, line, section, key, value, &loaded, &seen, error);
@@ -856,13 +752,6 @@ bool load_hardware_config(const std::filesystem::path& path, AppConfig* config,
             loaded.output.recording_path;
         loaded.output.recording_path = absolute_path.lexically_normal().string();
     }
-    if (!loaded.sync_calibration.directory.empty()) {
-        loaded.sync_calibration.directory =
-            (std::filesystem::absolute(path).parent_path() / loaded.sync_calibration.directory)
-                .lexically_normal();
-    }
-    loaded.guidance.camera_capture =
-        runtime::CameraCaptureConfig{loaded.camera.capture_mode};
     *config = std::move(loaded);
     if (error != nullptr) {
         error->clear();

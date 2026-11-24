@@ -10,7 +10,6 @@
 #include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/runtime/runtime_interfaces.hpp>
 
-#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -26,8 +25,6 @@ struct ImuPipelineCallbacks {
     std::function<bool()> stop_requested;
     std::function<bool(const domain::ImuKinematicSample&)> try_record_sample;
     std::function<void(std::string)> report_fault;
-    std::shared_ptr<domain::AcquisitionSync> acquisition_sync;
-    std::function<void()> acquisition_reset;
 };
 
 /// IMU 数据流水线：独占样本消费与飞行状态发布；历史匹配由同步引擎负责。
@@ -70,10 +67,13 @@ public:
      */
     std::optional<ImuStateSnapshot> latest_state() const;
 
+    /** @brief 获取发送端状态；首帧锚定前仅发射状态有效，时间和姿态无效。
+     * @return 最近有效 IMU 输入形成的状态；尚未收到输入时为空。
+     */
+    std::optional<ImuStateSnapshot> latest_output_state() const;
+
     /** @brief 返回底层 IMU 源的诊断快照。 @return 接收和解码诊断。 */
     ImuSourceDiagnostics diagnostics() const noexcept;
-    /** @return 共享采集就绪状态及锁存的起飞状态；仿真始终就绪。 */
-    domain::AcquisitionSync::State acquisition_state() const noexcept;
     /** @return 关联的硬件触发与同步引擎。 */
     std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine() const noexcept {
         return hard_sync_engine_;
@@ -82,7 +82,7 @@ public:
 private:
     /**
      * @brief 消费样本推进同步引擎，使用引擎返回的统一采样时间发布和记录状态。
-     * @note 仅运行在 IMU worker；无效样本、非递增时间戳和 IMU 记录失败会触发运行时故障。
+     * @note 仅运行在 IMU worker；无效样本和 IMU 记录失败会触发运行时故障。
      */
     void worker_loop() noexcept;
     void report_fault(std::string message) noexcept;
@@ -91,11 +91,8 @@ private:
     std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
     LaunchGenerationCoordinator& generation_coordinator_;
     ImuPipelineCallbacks callbacks_;
-    TimestampNs previous_sample_timestamp_ns_ = -1;
     mutable std::mutex state_mutex_;
     std::optional<ImuStateSnapshot> latest_state_;
-    std::atomic<std::uint64_t> acquisition_epoch_{0};
-    std::uint32_t fallback_imu_seq_{0};
     std::thread worker_;
 };
 

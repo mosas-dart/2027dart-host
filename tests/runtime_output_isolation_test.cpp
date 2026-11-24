@@ -33,8 +33,7 @@ private:
 
 class SteppedCameraSource final : public mosas::runtime::CameraSource {
 public:
-    mosas::runtime::SourceResult configure(
-        const mosas::runtime::CameraCaptureConfig&) override {
+    mosas::runtime::SourceResult configure() override {
         std::lock_guard<std::mutex> lock(mutex_);
         cancelled_ = false;
         return {mosas::runtime::SourceStatus::ok, {}};
@@ -322,7 +321,7 @@ int test_imu_recording_failure_faults_runtime() {
     auto guidance = std::make_unique<test::FakeGuidanceLaw>();
     auto dependencies = test::mapped_dependencies();
     dependencies.vision_detector = std::move(vision);
-    dependencies.flight_state_estimator = std::move(flight_state);
+    dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(std::move(flight_state), 32);
     dependencies.los_estimator = std::move(los);
     dependencies.los_rate_filter = std::move(rate_filter);
     dependencies.guidance_law = std::move(guidance);
@@ -371,7 +370,7 @@ int test_imu_recording_failure_faults_runtime() {
 mosas::runtime::CameraFrame make_frame(std::int64_t timestamp_ns) {
     auto pixels = std::make_shared<std::vector<std::uint8_t>>(12, 0x44);
     mosas::runtime::CameraFrame frame{};
-    frame.timestamp_ns = timestamp_ns;
+    frame.trigger_event.exposure_start_ns = timestamp_ns;
     frame.image.owner = pixels;
     frame.image.data = pixels->data();
     frame.image.data_size_bytes = pixels->size();
@@ -425,7 +424,7 @@ int main() {
 
     auto dependencies = test::mapped_dependencies();
     dependencies.vision_detector = std::move(vision);
-    dependencies.flight_state_estimator = std::move(flight_state);
+    dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(std::move(flight_state), 32);
     dependencies.los_estimator = std::move(los);
     dependencies.los_rate_filter = std::move(rate_filter);
     dependencies.guidance_law = std::move(guidance);
@@ -433,7 +432,6 @@ int main() {
         1'000'000'000);
 
     runtime::RuntimeSupervisorConfig config;
-    config.history_capacity = 32;
     config.capture_queue_capacity = 8;
     config.output_queue_capacity = 8;
     config.camera_intrinsics = {100.0, 100.0, 1.0, 1.0};
@@ -510,7 +508,7 @@ int main() {
     CHECK(recorded.command_emission);
     CHECK(recorded.command_emission->attempt_id == 5);
     CHECK(recorded.command_emission->mapping.command.source_frame_id == recorded.frame.source_frame_id);
-    CHECK(recorded.command_emission->mapping.command.source_time.monotonic_ns == recorded.frame.timestamp_ns);
+    CHECK(recorded.command_emission->mapping.command.source_time.monotonic_ns == recorded.frame.time.monotonic_ns);
     CHECK(recorded.overlay.body_overload_valid);
     CHECK_NEAR(recorded.overlay.body_overload.y, 0.25, 1e-12);
     CHECK_NEAR(recorded.overlay.output_attitude_roll.value, 0.3, 1e-12);

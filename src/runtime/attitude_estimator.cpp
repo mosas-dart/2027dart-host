@@ -54,39 +54,7 @@ double AttitudeEstimator::vector_norm(const Vector3& value) noexcept {
     return std::hypot(std::hypot(value.x, value.y), value.z);
 }
 
-AttitudeEstimator::Quaternion AttitudeEstimator::multiply(
-    const Quaternion& lhs, const Quaternion& rhs) noexcept {
-    return {
-        lhs.w * rhs.w - lhs.x * rhs.x - lhs.y * rhs.y - lhs.z * rhs.z,
-        lhs.w * rhs.x + lhs.x * rhs.w + lhs.y * rhs.z - lhs.z * rhs.y,
-        lhs.w * rhs.y - lhs.x * rhs.z + lhs.y * rhs.w + lhs.z * rhs.x,
-        lhs.w * rhs.z + lhs.x * rhs.y - lhs.y * rhs.x + lhs.z * rhs.w,
-    };
-}
-
-AttitudeEstimator::Quaternion AttitudeEstimator::normalize(
-    const Quaternion& value) noexcept {
-    const double norm = std::sqrt(value.w * value.w + value.x * value.x +
-                                   value.y * value.y + value.z * value.z);
-    if (!finite(norm) || norm < kEpsilon) {
-        return {};
-    }
-    return {value.w / norm, value.x / norm, value.y / norm, value.z / norm};
-}
-
-AttitudeEstimator::Quaternion AttitudeEstimator::from_roll_pitch(
-    double roll_rad, double pitch_rad) noexcept {
-    const double half_roll = 0.5 * roll_rad;
-    const double half_pitch = 0.5 * pitch_rad;
-    const Quaternion roll{std::cos(half_roll), std::sin(half_roll), 0.0,
-                          0.0};
-    const Quaternion pitch{std::cos(half_pitch), 0.0, 0.0,
-                           std::sin(half_pitch)};
-    // 使用 pitch 绕 Z、roll 绕 X 的顺序重建无航向初始化姿态。
-    return normalize(multiply(pitch, roll));
-}
-
-AttitudeEstimator::Quaternion AttitudeEstimator::delta_from_body_rate(
+common::Quaternion AttitudeEstimator::delta_from_body_rate(
     const Vector3& angular_velocity, double dt_seconds) noexcept {
     const double half_angle_x = 0.5 * angular_velocity.x * dt_seconds;
     const double half_angle_y = 0.5 * angular_velocity.y * dt_seconds;
@@ -98,30 +66,19 @@ AttitudeEstimator::Quaternion AttitudeEstimator::delta_from_body_rate(
         return {};
     }
     if (angle < kEpsilon) {
-        return normalize({1.0, half_angle_x, half_angle_y, half_angle_z});
+        return common::Quaternion{1.0, half_angle_x, half_angle_y, half_angle_z}.normalized();
     }
     const double scale = std::sin(angle) / angle;
-    return normalize({std::cos(angle), half_angle_x * scale,
-                      half_angle_y * scale, half_angle_z * scale});
+    return common::Quaternion{std::cos(angle), half_angle_x * scale,
+                              half_angle_y * scale, half_angle_z * scale}.normalized();
 }
 
 RotationMatrix3 AttitudeEstimator::to_matrix(
-    const Quaternion& value) noexcept {
-    const double ww = value.w * value.w;
-    const double xx = value.x * value.x;
-    const double yy = value.y * value.y;
-    const double zz = value.z * value.z;
-    const double xy = value.x * value.y;
-    const double xz = value.x * value.z;
-    const double yz = value.y * value.z;
-    const double wx = value.w * value.x;
-    const double wy = value.w * value.y;
-    const double wz = value.w * value.z;
-    return {
-        ww + xx - yy - zz, 2.0 * (xy - wz), 2.0 * (xz + wy),
-        2.0 * (xy + wz), ww - xx + yy - zz, 2.0 * (yz - wx),
-        2.0 * (xz - wy), 2.0 * (yz + wx), ww - xx - yy + zz,
-    };
+    const common::Quaternion& value) noexcept {
+    const auto matrix = value.to_matrix();
+    return {matrix[0], matrix[1], matrix[2],
+            matrix[3], matrix[4], matrix[5],
+            matrix[6], matrix[7], matrix[8]};
 }
 
 double AttitudeEstimator::pitch_from_matrix(
@@ -199,7 +156,7 @@ bool AttitudeEstimator::update_prelaunch_attitude(
         return false;
     }
     // 重力只用于滚转和俯仰初始化，航向保持初始值。
-    orientation_ = from_roll_pitch(roll, pitch);
+    orientation_ = common::Quaternion::from_euler(roll, pitch, 0.0);
     return true;
 }
 
@@ -252,15 +209,18 @@ void AttitudeEstimator::update_launch_state(
 }
 
 AttitudeEstimate AttitudeEstimator::update(
-    const ImuAngularVelocitySample& sample) noexcept {
+    const domain::ImuKinematicSample& sample) noexcept {
+    const auto timestamp_ns = sample.time.monotonic_ns;
+    const Vector3 acceleration{sample.acceleration.x, sample.acceleration.y, sample.acceleration.z};
+    const Vector3 angular_velocity{sample.angular_velocity.x, sample.angular_velocity.y, sample.angular_velocity.z};
     // 旧样本不属于当前连续段，即使载荷损坏也不能撤销当前检测证据。
-    if (sample.timestamp_ns >= 0 && sample.timestamp_ns <= last_timestamp_ns_) {
+    if (timestamp_ns >= 0 && timestamp_ns <= last_timestamp_ns_) {
         return last_estimate_;
     }
-    const double acceleration_norm = vector_norm(sample.acceleration);
+    const double acceleration_norm = vector_norm(acceleration);
     const bool was_launched = launch_stage_ == LaunchStage::triggered;
-    if (sample.timestamp_ns < 0 || !finite_vector(sample.acceleration) ||
-        !finite(acceleration_norm) || !finite_vector(sample.angular_velocity)) {
+    if (timestamp_ns < 0 || !finite_vector(acceleration) ||
+        !finite(acceleration_norm) || !finite_vector(angular_velocity)) {
         if (!was_launched) {
             reset_launch_detection();
         }
@@ -269,7 +229,7 @@ AttitudeEstimate AttitudeEstimator::update(
     }
 
     const bool continuous =
-        has_timestamp_ && sample.timestamp_ns - last_timestamp_ns_ <=
+        has_timestamp_ && timestamp_ns - last_timestamp_ns_ <=
                               config_.maximum_sample_gap_ns;
     if (has_timestamp_ && !continuous && !was_launched) {
         reset_launch_detection();
@@ -278,12 +238,12 @@ AttitudeEstimate AttitudeEstimator::update(
     bool attitude_valid = last_estimate_.valid;
     const bool stationary =
         launch_stage_ == LaunchStage::awaiting_acceleration &&
-        is_stationary(sample.acceleration, sample.angular_velocity);
+        is_stationary(acceleration, angular_velocity);
     if (stationary) {
         if (stationary_start_ns_ < 0) {
             // 新连续段从当前样本初始化，不能混入上次姿态或冲击前的重力。
-            stationary_start_ns_ = sample.timestamp_ns;
-            filtered_acceleration_ = sample.acceleration;
+            stationary_start_ns_ = timestamp_ns;
+            filtered_acceleration_ = acceleration;
         } else {
             const double alpha = config_.accel_filter_alpha;
             filtered_acceleration_.x = alpha * sample.acceleration.x +
@@ -295,11 +255,11 @@ AttitudeEstimate AttitudeEstimator::update(
         }
 
         // 姿态、零偏和发射基线共用确认窗，首帧不能绕过静止确认。
-        if (sample.timestamp_ns - stationary_start_ns_ >=
+        if (timestamp_ns - stationary_start_ns_ >=
                 config_.stationary_confirm_ns &&
             update_prelaunch_attitude(filtered_acceleration_)) {
             attitude_valid = true;
-            update_gyro_bias(sample.angular_velocity);
+            update_gyro_bias(angular_velocity);
             launch_baseline_x_ = filtered_acceleration_.x;
             has_launch_baseline_ = true;
         }
@@ -314,24 +274,23 @@ AttitudeEstimate AttitudeEstimator::update(
 
     if (!was_launched && has_launch_baseline_ && attitude_valid) {
         update_launch_state(sample.acceleration.x, acceleration_norm,
-                            sample.timestamp_ns);
+                            timestamp_ns);
     }
 
     // 只从触发确认的下一连续帧开始积分；不回补所选判据的确认窗口。
     if (was_launched && continuous && attitude_valid) {
         const double dt_seconds =
-            static_cast<double>(sample.timestamp_ns - last_timestamp_ns_) * 1e-9;
-        orientation_ = normalize(multiply(
-            orientation_,
-            delta_from_body_rate(corrected_angular_velocity_, dt_seconds)));
+            static_cast<double>(timestamp_ns - last_timestamp_ns_) * 1e-9;
+        orientation_ = orientation_.multiply(
+            delta_from_body_rate(corrected_angular_velocity_, dt_seconds)).normalized();
         const double pitch = pitch_from_matrix(to_matrix(orientation_));
         speed_mps_ += (sample.acceleration.x -
                        config_.gravity_mps2 * std::sin(pitch)) * dt_seconds;
     }
 
-    last_timestamp_ns_ = sample.timestamp_ns;
+    last_timestamp_ns_ = timestamp_ns;
     has_timestamp_ = true;
-    last_estimate_ = make_estimate(sample.timestamp_ns, attitude_valid);
+    last_estimate_ = make_estimate(timestamp_ns, attitude_valid);
     return last_estimate_;
 }
 

@@ -175,7 +175,7 @@ int test_delayed_emission() {
     dispatcher.start();
 
     auto frame = make_frame(10);
-    frame.frame.timestamp_ns = 100;
+    frame.frame.time.monotonic_ns = 100;
     domain::GuidanceCommand request;
     request.source_frame_id = 10;
     request.source_time.monotonic_ns = 100;
@@ -215,11 +215,11 @@ int test_delayed_emission() {
 
     // 来源帧 11 被 mailbox 覆盖，12 实际发送；两帧都应完成观测，不错配。
     auto skipped = make_frame(11);
-    skipped.frame.timestamp_ns = 100;
+    skipped.frame.time.monotonic_ns = 100;
     request.source_frame_id = 11;
     skipped.pending_command_emission = processor.track_emission(request, 1s);
     auto sent = make_frame(12);
-    sent.frame.timestamp_ns = 100;
+    sent.frame.time.monotonic_ns = 100;
     request.source_frame_id = 12;
     sent.pending_command_emission = processor.track_emission(request, 1s);
     CHECK(dispatcher.enqueue(skipped));

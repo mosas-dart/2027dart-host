@@ -2,6 +2,7 @@
 #include <mosas/app/app_config.hpp>
 #include <mosas/guidance/inertial_angle_los_filter.hpp>
 #include <mosas/guidance/pinhole_los_estimator.hpp>
+#include <mosas/runtime/legacy_flight_state_adapter.hpp>
 #include "command_output_test_support.hpp"
 #include "test_support.hpp"
 #include <filesystem>
@@ -43,7 +44,7 @@ int main() {
     Fixture file;app::AppConfig config;std::string error;
     const auto root=std::filesystem::path(MOSAS_SOURCE_DIR)/"config";
     CHECK(app::AppConfigLoader::load(root/"mosas_guidance.conf",&config,&error));
-    CHECK(!config.enable_timing_statistics && config.sync_calibration.directory.empty());
+    CHECK(!config.enable_timing_statistics);
     CHECK_NEAR(config.algorithms.attitude.gyro_stationary_threshold_rad_s,0.05,1e-12);
     CHECK_NEAR(config.algorithms.attitude.accel_filter_alpha,0.02,1e-12);
     CHECK(config.algorithms.attitude.stationary_confirm_ns==200'000'000);
@@ -59,30 +60,15 @@ int main() {
     CHECK_NEAR(config.algorithms.los_filter.estimated_target_distance,15.0,1e-12);
     CHECK_NEAR(config.algorithms.command_mapping.maximum_command_overload,0.3,1e-12);
     CHECK_NEAR(config.algorithms.command_mapping.maximum_command_acceleration,9.80665,1e-12);
-    CHECK(config.camera.fps==120 && config.command.send_rate_hz==100 && config.command.command_timeout_ms==10);
+    CHECK(config.camera.fps==120 && config.command.send_rate_hz==300 && config.command.command_timeout_ms==50);
     CHECK(config.algorithms.vision_config.initial_roi.width==640);
     CHECK_NEAR(config.guidance.camera_intrinsics.fx,486.244430986463,1e-9);
-    app::AppConfig calibration;
-    CHECK(app::AppConfigLoader::load(root/"mosas_sync_calibration.conf",&calibration,&error));
-    CHECK(calibration.enable_timing_statistics);
-    CHECK_NEAR(calibration.algorithms.attitude.gyro_stationary_threshold_rad_s,0.05,1e-12);
-    CHECK_NEAR(calibration.algorithms.attitude.accel_filter_alpha,0.02,1e-12);
-    CHECK(calibration.algorithms.attitude.stationary_confirm_ns==200'000'000);
-    CHECK(calibration.sync_calibration.directory==root.parent_path()/"data/sync_capture_01");
-    CHECK(calibration.sync_calibration.seconds==45 && calibration.sync_calibration.fps==30);
-    CHECK(calibration.sync_calibration.max_bytes==2048ULL*1024*1024);
-    CHECK_NEAR(calibration.algorithms.los_filter.sigma_a,8.0,1e-12);
-    CHECK_NEAR(calibration.algorithms.los_filter.sigma_a_pitch,10.0,1e-12);
-    CHECK_NEAR(calibration.algorithms.los_filter.sigma_a_yaw,3.5,1e-12);
-    CHECK_NEAR(calibration.algorithms.los_filter.sigma_q,0.0035,1e-12);
-    CHECK_NEAR(calibration.algorithms.los_filter.camera_lever_arm_x,0.18,1e-12);
-    CHECK(calibration.algorithms.los_filter.enable_lever_arm_compensation);
 
     CHECK(file.load("png_navigation_constant_y=7\npng_navigation_constant_z=11\npng_maximum_command_overload=10\npng_maximum_command_acceleration=inf\n",config,error));
     bool observed=false;
     auto deps=app::make_default_guidance_algorithms(config.algorithms,
         [&](const domain::GuidanceInput& input,const guidance::PngCalculationTrace& trace){observed=input.source_frame_id==91 && trace.valid;});
-    CHECK(deps.vision_detector && deps.flight_state_estimator && deps.los_estimator && deps.los_rate_filter && deps.guidance_law && deps.command_mapper && deps.monotonic_clock);
+    CHECK(deps.vision_detector && !deps.hard_sync_engine && deps.los_estimator && deps.los_rate_filter && deps.guidance_law && deps.command_mapper && deps.monotonic_clock);
     CHECK(dynamic_cast<guidance::PinholeLosEstimator*>(deps.los_estimator.get()));
     CHECK(dynamic_cast<guidance::InertialAngleLosFilter*>(deps.los_rate_filter.get()));
     CHECK(dynamic_cast<guidance::BallisticPngGuidance*>(deps.guidance_law.get()));
@@ -149,19 +135,19 @@ int main() {
     CHECK(config.algorithms.attitude.stationary_confirm_ns==300'000'000);
     for(const std::string mode:{"acceleration","two_stage"}) {
         CHECK(file.load("launch_detection_mode="+mode+"\n",config,error));
-        auto algorithms=app::make_default_guidance_algorithms(config.algorithms);
+        runtime::LegacyFlightStateEstimatorAdapter estimator(config.algorithms.attitude);
         domain::ImuKinematicSample imu;
         imu.acceleration={0,9.80665,0};
         for(std::int64_t ms=0;ms<=200;ms+=5) {
             imu.time.monotonic_ns=ms*1'000'000;
-            CHECK(algorithms.flight_state_estimator->update(imu).attitude.valid==(ms==200));
+            CHECK(estimator.update(imu).attitude.valid==(ms==200));
         }
-        imu.time.monotonic_ns=205'000'000;imu.acceleration={30,0,0};algorithms.flight_state_estimator->update(imu);
+        imu.time.monotonic_ns=205'000'000;imu.acceleration={30,0,0};estimator.update(imu);
         imu.time.monotonic_ns=225'000'000;
-        CHECK((algorithms.flight_state_estimator->update(imu).launch.phase==domain::LaunchPhase::launched)==(mode=="acceleration"));
-        imu.time.monotonic_ns=230'000'000;imu.acceleration={1,0,0};algorithms.flight_state_estimator->update(imu);
+        CHECK((estimator.update(imu).launch.phase==domain::LaunchPhase::launched)==(mode=="acceleration"));
+        imu.time.monotonic_ns=230'000'000;imu.acceleration={1,0,0};estimator.update(imu);
         imu.time.monotonic_ns=240'000'000;
-        CHECK(algorithms.flight_state_estimator->update(imu).launch.phase==domain::LaunchPhase::launched);
+        CHECK(estimator.update(imu).launch.phase==domain::LaunchPhase::launched);
     }
     CHECK(file.load("png_gravity=10\npng_maximum_command_overload=10\npng_maximum_command_acceleration=inf\n",config,error));
     config.algorithms.ballistic_png.gravity=5;config.algorithms.command_mapping.gravity=99;

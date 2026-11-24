@@ -22,7 +22,7 @@ public:
     explicit FakeCameraSource(std::vector<runtime::CameraFrame> frames);
 
     runtime::SourceResult
-    configure(const runtime::CameraCaptureConfig& config) override;
+    configure() override;
     runtime::SourceResult capture(runtime::CameraFrame* frame) override;
     void cancel() noexcept override;
     void release() noexcept;

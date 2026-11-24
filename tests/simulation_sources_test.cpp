@@ -19,7 +19,7 @@ int main(){
     Endpoint server(fixture.directory+"/model",{99,0,Session{0,Phase::ready,3},info});
     auto session=std::make_shared<adapters::SimulationSession>(fixture.directory+"/model");
     CHECK(session->wait_ready(1s)); adapters::SimulationImuSource imu(session); adapters::SimulationCameraSource camera(session); adapters::SimulationClock clock(session);
-    CHECK(imu.start().status==runtime::SourceStatus::ok); CHECK(camera.configure({}).status==runtime::SourceStatus::ok);
+    CHECK(imu.start().status==runtime::SourceStatus::ok); CHECK(camera.configure().status==runtime::SourceStatus::ok);
     // Leave rate measurement to Runtime; nominal handshake Hz is not actual capture throughput.
     CHECK(camera.capture_fps()==0.0);
     auto rotation=adapters::simulation_camera_rotation(info.R_S_from_C).matrix();
@@ -29,7 +29,7 @@ int main(){
     CHECK(imu.wait_for_data()); runtime::ImuAngularVelocitySample sample;CHECK(imu.try_pop(&sample));
     CHECK(sample.acceleration.x==1 && sample.acceleration.y==3 && sample.acceleration.z==-2);
     CHECK(sample.angular_velocity.y==6 && sample.angular_velocity.z==-5);
-    CHECK(sample.sensor_time->source==domain::TimestampSource::simulation);
+    CHECK(session->imu_time(sample.imu_index)==5'000'000);
     CHECK(server.submit(Image{2,1,6,PixelFormat::rgb8,{255,0,0,0,0,255}},4'000'000)); // cross-channel older is legal
     runtime::CameraFrame frame;CHECK(camera.capture(&frame).status==runtime::SourceStatus::ok);
     CHECK(frame.image.format==domain::PixelFormat::rgb8); CHECK(frame.image.is_valid());

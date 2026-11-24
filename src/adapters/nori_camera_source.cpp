@@ -2,6 +2,7 @@
 #include <mosas/vision/opencv_image_frame.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <iomanip>
@@ -49,15 +50,6 @@ bool same_video(const VIDEO_INFO& video, const CameraAppConfig& config,
            video.f_Fps == static_cast<float>(config.fps);
 }
 
-runtime::CameraTimestampSource timestamp_source(
-    runtime::CameraTimestampDomain domain) {
-    return domain == runtime::CameraTimestampDomain::monotonic
-               ? runtime::CameraTimestampSource::sdk_monotonic
-               : domain == runtime::CameraTimestampDomain::realtime
-                     ? runtime::CameraTimestampSource::sdk_realtime_converted
-                     : runtime::CameraTimestampSource::unknown;
-}
-
 }  // 匿名命名空间结束
 
 NoriSdkCameraSource::NoriSdkCameraSource(CameraAppConfig config)
@@ -66,7 +58,6 @@ NoriSdkCameraSource::NoriSdkCameraSource(CameraAppConfig config)
 NoriSdkCameraSource::NoriSdkCameraSource(CameraAppConfig config,
                                          std::shared_ptr<NoriSdkApi> sdk)
     : config_(std::move(config)),
-      timeline_(config_.timing),
       sdk_(std::move(sdk)),
       session_(sdk_),
       callback_context_(create_callback_context()) {
@@ -80,6 +71,10 @@ NoriSdkCameraSource::~NoriSdkCameraSource() {
     detach_callback_owner();
 }
 
+void NoriSdkCameraSource::set_logger(runtime::IAsyncLogger& logger) noexcept {
+    logger_ = &logger;
+}
+
 NoriSdkCameraSource::CallbackContext*
 NoriSdkCameraSource::create_callback_context() {
     // SDK 没有文档化的回调注销接口，因此 context 由进程级容器永久保留。
@@ -90,8 +85,7 @@ NoriSdkCameraSource::create_callback_context() {
     return contexts.back().get();
 }
 
-runtime::SourceResult NoriSdkCameraSource::configure(
-    const runtime::CameraCaptureConfig& capture_config) {
+runtime::SourceResult NoriSdkCameraSource::configure() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     stop_locked();
     if (session_acquired_ || device_video_initialized_ || video_started_) {
@@ -102,6 +96,10 @@ runtime::SourceResult NoriSdkCameraSource::configure(
     }
     set_error("");
     sdk_configuration_ = {};
+    {
+        std::lock_guard<std::mutex> timestamp_lock(timestamp_mutex_);
+        first_trigger_event_.reset();
+    }
     callback_capture_fps_meter_.reset();
     dropped_timestamp_count_.store(0, std::memory_order_relaxed);
     dropped_callback_queue_count_.store(0, std::memory_order_relaxed);
@@ -112,39 +110,18 @@ runtime::SourceResult NoriSdkCameraSource::configure(
         decode_convert_timing_.reset();
     }
 
-    config_.capture_mode = capture_config.mode;
     if (config_.device.empty() || config_.width <= 0 || config_.height <= 0 ||
         config_.fps <= 0 || config_.callback_queue_capacity == 0 ||
-        !domain::SequenceTime::valid_config(config_.timing) ||
         (config_.pixel_format != "auto" &&
          requested_format(config_.pixel_format) == 0)) {
         set_error("视频配置无效，设备 " + config_.device);
         return fatal_result();
     }
 
-    if (capture_config.mode == runtime::CameraCaptureMode::hardware_trigger && config_.auto_exposure) {
+    if (config_.auto_exposure) {
         set_error("硬触发曝光中点对齐要求固定曝光；SDK 帧未提供逐帧曝光时长");
         return fatal_result();
     }
-    if (capture_config.mode == runtime::CameraCaptureMode::free_run) {
-        const auto realtime_now = runtime::realtime_timestamp_ns();
-        const auto monotonic_now = runtime::monotonic_timestamp_ns();
-        if (realtime_now < 0 || monotonic_now < 0) {
-            set_error("无法建立相机 realtime 到 monotonic 的时钟映射");
-            return fatal_result();
-        }
-        const auto compensated_start = runtime::apply_camera_timestamp_bias(
-            monotonic_now, config_.camera_timestamp_bias_ns);
-        if (!compensated_start) {
-            set_error("相机时间补偿后的启动时间为负数或溢出");
-            return fatal_result();
-        }
-        camera_clock_mapping_ = {realtime_now, monotonic_now};
-        timeline_.start(*compensated_start);
-    }
-    acquisition_sequence_.reset();
-    sequence_epoch_ = acquisition_sync_ ? acquisition_sync_->state().epoch : 0;
-    previous_sequence_ = 0;
 
     uint32_t device_count = 0;
     std::string session_error;
@@ -232,10 +209,7 @@ runtime::SourceResult NoriSdkCameraSource::configure(
         return fatal_result();
     }
 
-    const E_TRIGGER_MODE desired_trigger_mode =
-        capture_config.mode == runtime::CameraCaptureMode::hardware_trigger
-            ? HARDWARE_TRIGGER_MODE
-            : NON_TRIIGER_MODE;
+    const E_TRIGGER_MODE desired_trigger_mode = HARDWARE_TRIGGER_MODE;
     E_TRIGGER_MODE trigger_mode = NON_TRIIGER_MODE;
     result = sdk_->get_trigger_mode(device_id_, &trigger_mode);
     if (result != NORI_OK) {
@@ -263,8 +237,7 @@ runtime::SourceResult NoriSdkCameraSource::configure(
         std::lock_guard<std::mutex> callback_lock(callback_context_->mutex);
         callback_context_->cancel_requested.store(false,
                                                    std::memory_order_release);
-        callback_context_->callbacks_enabled =
-            capture_config.mode == runtime::CameraCaptureMode::free_run;
+        callback_context_->callbacks_enabled = false;
     }
     result = sdk_->video_start(device_id_);
     if (result != NORI_OK) {
@@ -308,8 +281,7 @@ bool NoriSdkCameraSource::configure_exposure() {
         return false;
     }
 
-    const int32_t desired_mode =
-        config_.auto_exposure ? V4L2_EXPOSURE_AUTO : V4L2_EXPOSURE_MANUAL;
+    const int32_t desired_mode = V4L2_EXPOSURE_MANUAL;
     if (current_mode != desired_mode) {
         result = sdk_->set_processing_unit_control(
             device_id_, V4L2_CID_EXPOSURE_AUTO, desired_mode);
@@ -319,57 +291,55 @@ bool NoriSdkCameraSource::configure_exposure() {
             return false;
         }
     }
-    if (!config_.auto_exposure) {
-        if (!std::isfinite(config_.exposure_us) ||
-            config_.exposure_us <= 0.0 ||
-            config_.exposure_us >
-                static_cast<double>(std::numeric_limits<uint32_t>::max())) {
-            set_error("Nori_Xvision_SetSensorShutter 参数无效，设备 " +
+    if (!std::isfinite(config_.exposure_us) ||
+        config_.exposure_us <= 0.0 ||
+        config_.exposure_us >
+            static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+        set_error("Nori_Xvision_SetSensorShutter 参数无效，设备 " +
+                  config_.device + "，返回码 0x0");
+        return false;
+    }
+    uint32_t current_shutter = 0;
+    result = sdk_->get_sensor_shutter(device_id_, &current_shutter);
+    if (result != NORI_OK) {
+        set_error(sdk_error("Nori_Xvision_GetSensorShutter", config_.device,
+                            device_id_, result));
+        return false;
+    }
+    result = sdk_->set_sensor_shutter(
+        device_id_, static_cast<uint32_t>(config_.exposure_us));
+    if (result != NORI_OK) {
+        set_error(sdk_error("Nori_Xvision_SetSensorShutter", config_.device,
+                            device_id_, result));
+        return false;
+    }
+
+    if (config_.gain > 0.0) {
+        if (!std::isfinite(config_.gain) ||
+            config_.gain > static_cast<double>(
+                               std::numeric_limits<uint32_t>::max())) {
+            set_error("Nori_Xvision_SetSensorGain 参数无效，设备 " +
                       config_.device + "，返回码 0x0");
             return false;
         }
-        uint32_t current_shutter = 0;
-        result = sdk_->get_sensor_shutter(device_id_, &current_shutter);
+        uint32_t current_gain = 0;
+        uint32_t minimum_gain = 0;
+        uint32_t maximum_gain = 0;
+        uint32_t gain_step = 0;
+        result = sdk_->get_sensor_gain(device_id_, &current_gain,
+                                       &minimum_gain, &maximum_gain,
+                                       &gain_step);
         if (result != NORI_OK) {
-            set_error(sdk_error("Nori_Xvision_GetSensorShutter", config_.device,
-                                device_id_, result));
+            set_error(sdk_error("Nori_Xvision_GetSensorGain",
+                                config_.device, device_id_, result));
             return false;
         }
-        result = sdk_->set_sensor_shutter(
-            device_id_, static_cast<uint32_t>(config_.exposure_us));
+        result = sdk_->set_sensor_gain(
+            device_id_, static_cast<uint32_t>(config_.gain));
         if (result != NORI_OK) {
-            set_error(sdk_error("Nori_Xvision_SetSensorShutter", config_.device,
-                                device_id_, result));
+            set_error(sdk_error("Nori_Xvision_SetSensorGain",
+                                config_.device, device_id_, result));
             return false;
-        }
-
-        if (config_.gain > 0.0) {
-            if (!std::isfinite(config_.gain) ||
-                config_.gain > static_cast<double>(
-                                   std::numeric_limits<uint32_t>::max())) {
-                set_error("Nori_Xvision_SetSensorGain 参数无效，设备 " +
-                          config_.device + "，返回码 0x0");
-                return false;
-            }
-            uint32_t current_gain = 0;
-            uint32_t minimum_gain = 0;
-            uint32_t maximum_gain = 0;
-            uint32_t gain_step = 0;
-            result = sdk_->get_sensor_gain(device_id_, &current_gain,
-                                           &minimum_gain, &maximum_gain,
-                                           &gain_step);
-            if (result != NORI_OK) {
-                set_error(sdk_error("Nori_Xvision_GetSensorGain",
-                                    config_.device, device_id_, result));
-                return false;
-            }
-            result = sdk_->set_sensor_gain(
-                device_id_, static_cast<uint32_t>(config_.gain));
-            if (result != NORI_OK) {
-                set_error(sdk_error("Nori_Xvision_SetSensorGain",
-                                    config_.device, device_id_, result));
-                return false;
-            }
         }
     }
 
@@ -442,9 +412,7 @@ runtime::SourceResult NoriSdkCameraSource::capture(runtime::CameraFrame* frame) 
     CaptureGuard capture_guard(this);
 
     frame->image = {};
-    frame->timestamp_ns = -1;
-    frame->received_timestamp_ns = -1;
-    frame->timestamp_source = runtime::CameraTimestampSource::unknown;
+    frame->time = {};
 
     PendingFrame pending;
     const auto callback_wait_started = std::chrono::steady_clock::now();
@@ -547,18 +515,7 @@ runtime::SourceResult NoriSdkCameraSource::capture(runtime::CameraFrame* frame) 
                          std::chrono::steady_clock::now() -
                              decode_convert_started);
 
-    frame->timestamp_ns = pending.timestamp_ns;
-    frame->received_timestamp_ns = pending.received_timestamp_ns;
-    frame->timestamp_source = pending.timestamp_source;
-    frame->acquisition_sequence = pending.sequence;
-    frame->acquisition_epoch = pending.acquisition_epoch;
     frame->trigger_event = pending.trigger_event;
-    frame->sensor_time = std::nullopt;
-    if (!pending.trigger_event) {
-        frame->sensor_time = domain::SensorTime{pending.timestamp_ns, pending.raw_timestamp_ns, -1,
-            domain::ClockDomain::monotonic, domain::TimestampSource::sequence_fixed_period,
-            domain::TimestampQuality::estimated};
-    }
     if (!frame->image.is_valid()) {
         set_error("capture 输出图像无效，设备 " + config_.device);
         return fatal_result();
@@ -772,85 +729,39 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
     pending.media_type = frame->PixFormat.u_Format;
     pending.width = frame->PixFormat.u_Width;
     pending.height = frame->PixFormat.u_Height;
-    pending.received_timestamp_ns = runtime::monotonic_timestamp_ns();
-    if (config_.capture_mode == runtime::CameraCaptureMode::hardware_trigger) {
-        // 硬触发基线只接受 SDK 明确标记的单调曝光开始时间，不能用 Frame_Time 或回调时间替代。
-        const bool exposure_start_monotonic =
-            (frame->buffer.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
-            (frame->buffer.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK) == V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
-        const auto exposure_start_ns = runtime::timeval_to_nanoseconds(
-            frame->buffer.timestamp.tv_sec, frame->buffer.timestamp.tv_usec);
-        if (!exposure_start_monotonic || !exposure_start_ns) {
-            dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
-            return NORI_OK;
+    const auto received_ns = runtime::monotonic_timestamp_ns();
+    // DECXIN CAMERA（USB 1bcf:2d4f）非触发模式实测 10 帧：buffer.flags 均为
+    // 0x00012001（MONOTONIC + SOE），buffer.timestamp 标记为曝光开始的单调时间；
+    // 与物理曝光的误差及硬触发模式尚未验证，不能据此认定硬件同步精度。
+    // Frame_Time 实测接近主机实时时钟，不能替代 buffer.timestamp；回调时间也不作锚点。
+    const bool exposure_start_monotonic =
+        (frame->buffer.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
+        (frame->buffer.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK) == V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+    const auto exposure_start_ns = runtime::timeval_to_nanoseconds(
+        frame->buffer.timestamp.tv_sec, frame->buffer.timestamp.tv_usec);
+    if (!exposure_start_monotonic || !exposure_start_ns) {
+        dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
+        if (!first_trigger_event_ && logger_ != nullptr) {
+            runtime::RuntimeLogEvent event{};
+            event.kind = runtime::RuntimeLogEventKind::text;
+            event.timestamp_ns = received_ns;
+            std::snprintf(event.text.data(), event.text.size(),
+                          "错误: SDK首帧时间无效，后续触发配对可能错位 "
+                          "device=%s seq=%u flags=0x%08x ts=%lld/%lld",
+                          config_.device.c_str(), frame->buffer.sequence, frame->buffer.flags,
+                          static_cast<long long>(frame->buffer.timestamp.tv_sec),
+                          static_cast<long long>(frame->buffer.timestamp.tv_usec));
+            logger_->try_submit(event);
         }
-        pending.trigger_event = hard_sync::CameraTriggerEvent{
-            frame->buffer.sequence, false, sdk_configuration_.exposure_us,
-            static_cast<double>(pending.received_timestamp_ns) / 1e6,
-            {*exposure_start_ns, *exposure_start_ns, -1, domain::ClockDomain::monotonic,
-             domain::TimestampSource::camera_sdk_capture, domain::TimestampQuality::estimated}};
-        pending.sequence = frame->buffer.sequence;
-        pending.acquisition_epoch = acquisition_sync_ ? acquisition_sync_->state().epoch : 0;
-        if (acquisition_sync_) acquisition_sync_->ready(1, pending.acquisition_epoch);
-    } else {
-        const auto compensated_receive = runtime::apply_camera_timestamp_bias(
-            pending.received_timestamp_ns, config_.camera_timestamp_bias_ns);
-        if (!compensated_receive) {
-            dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
-            return NORI_OK;
-        }
-        // 保留 SDK 及主机的原始诊断依据；仅序号时钟观测使用相同的补偿量。
-        const runtime::CameraTimestampDomain domain = config_.frame_timestamp_domain;
-        const auto raw_timestamp = runtime::convert_camera_timeval(
-            frame->Frame_Time.tv_sec, frame->Frame_Time.tv_usec, domain, camera_clock_mapping_, 0);
-        const auto timestamp = raw_timestamp
-            ? runtime::apply_camera_timestamp_bias(*raw_timestamp, config_.camera_timestamp_bias_ns)
-            : std::nullopt;
-        const auto state = acquisition_sync_ ? acquisition_sync_->state() : domain::AcquisitionSync::State{0, true, false};
-        if (state.epoch != sequence_epoch_) {
-            acquisition_sequence_.reset();
-            previous_sequence_ = 0;
-            sequence_epoch_ = state.epoch;
-        }
-        const auto sequence = acquisition_sequence_.push(frame->buffer.sequence);
-        if (!sequence) {
-            timeline_.sequence_error();
-            if (!state.launched) {
-                timeline_.discontinuity();
-                if (!acquisition_sync_ || !acquisition_sync_->state().launched) {
-                    acquisition_sequence_.reset();
-                    previous_sequence_ = 0;
-                }
-            }
-            return NORI_OK;
-        }
-        if (*sequence > previous_sequence_ + 1) timeline_.missing(*sequence - previous_sequence_ - 1);
-        previous_sequence_ = *sequence;
-        // 仅在建立同步时拒绝过期的 SDK 帧；起飞后 SDK 原始时间异常只作为诊断依据，
-        // 不得据此重新确定固定时钟的锚点。
-        const bool fresh_capture = timestamp && std::abs(static_cast<long double>(*timestamp) -
-            *compensated_receive) <= config_.timing.tolerance_ns;
-        const auto candidate = fresh_capture || state.launched ? timestamp.value_or(-1) : -1;
-        const auto warmup_before = timeline_.diagnostics().warmup_discarded;
-        // 同时平移启动、接收及当前时间：固定补偿不改变预热过程或时钟残差。
-        const auto fixed = timeline_.observe(*sequence, candidate, *compensated_receive,
-                                            *compensated_receive);
-        if (!fixed) {
-            // 正常同步等待不属于时间戳错误；SDK 时间无效或预热之外的拒绝
-            // 仍必须使标定采集失效。
-            const bool warming_up = timeline_.diagnostics().warmup_discarded != warmup_before;
-            if (!warming_up || !fresh_capture) {
-                dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
-            }
-            return NORI_OK;
-        }
-        timeline_.observe_capture_time(timestamp.value_or(-1), fixed->timestamp_ns);
-        pending.timestamp_ns = fixed->timestamp_ns;
-        pending.raw_timestamp_ns = raw_timestamp.value_or(-1);
-        pending.sequence = *sequence;
-        pending.acquisition_epoch = fixed->epoch;
-        pending.timestamp_source = timestamp_source(domain);
+        return NORI_OK;
     }
+    pending.trigger_event = {frame->buffer.sequence, false, sdk_configuration_.exposure_us,
+                            static_cast<double>(received_ns) / 1e6, *exposure_start_ns};
+    if (!first_trigger_event_) {
+        first_trigger_event_ = pending.trigger_event;
+    }
+    pending.trigger_event.first_hw_frame_cnt = first_trigger_event_->hw_frame_cnt;
+    pending.trigger_event.first_exposure_start_ns = first_trigger_event_->exposure_start_ns;
     pending.enqueued_at = std::chrono::steady_clock::now();
 
     {

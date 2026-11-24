@@ -35,7 +35,7 @@ int main() {
     for (int ms : {10,20,30,40,50,150,160,170,180,190,200}) {
         auto pixels = std::make_shared<std::vector<std::uint8_t>>(3,0);
         runtime::CameraFrame frame;
-        frame.timestamp_ns = ms * 1'000'000LL;
+        frame.trigger_event.exposure_start_ns = ms * 1'000'000LL;
         frame.image.owner = pixels; frame.image.data = pixels->data();
         frame.image.data_size_bytes = 3; frame.image.width = frame.image.height = 1;
         frame.image.stride_bytes = 3; frame.image.format = domain::PixelFormat::bgr8;
@@ -51,7 +51,7 @@ int main() {
     auto* vision_control = vision.get();
     auto los = std::make_unique<ScriptedLos>();
     auto deps = test::mapped_dependencies();
-    deps.flight_state_estimator = std::move(flight);
+    deps.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(std::move(flight), 256);
     deps.vision_detector = std::move(vision);
     deps.los_estimator = std::move(los);
     deps.los_rate_filter = std::make_unique<guidance::InertialAngleLosFilter>();

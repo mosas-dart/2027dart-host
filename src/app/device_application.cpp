@@ -3,7 +3,9 @@
 #include <mosas/adapters/host_adapters.hpp>
 #include <mosas/app/default_guidance_algorithms.hpp>
 #include <mosas/app/output_factory.hpp>
+#include <mosas/runtime/legacy_flight_state_adapter.hpp>
 
+#include <algorithm>
 #include <csignal>
 #include <filesystem>
 #include <iomanip>
@@ -101,7 +103,7 @@ void print_camera_timing(const NoriCameraTiming& timing) {
 
 void print_serial_imu_interval_statistics(const SerialImuIntervalStatistics& statistics) {
     std::ostringstream output;
-    output << "[串口统计] IMU 数据帧间隔: count=" << statistics.interval_count;
+    output << "[串口统计] IMU 首字节接收间隔: count=" << statistics.interval_count;
     if (statistics.interval_count == 0) {
         std::cout << output.str() << '\n';
         return;
@@ -147,8 +149,7 @@ int load_default_device_configuration(const std::string& filename, AppConfig& co
         const auto installed = (directory / MOSAS_DEVICE_INSTALL_CONFIG_DIRECTORY).lexically_normal();
         // 安装脚本与二进制同目录；即使配置目录被删除，也不能误用当前目录的另一份配置。
         const bool installed_layout = fs::is_directory(installed, error) ||
-            fs::is_regular_file(directory / "run_guidance.sh", error) ||
-            fs::is_regular_file(directory / "run_sync_calibration.sh", error);
+            fs::is_regular_file(directory / "run_guidance.sh", error);
         if (installed_layout) {
             return load_device_configuration((installed / name).string(), config);
         }
@@ -179,7 +180,7 @@ int initialize_device_sources(const AppConfig& config, DeviceApplicationComponen
     }
     auto source = std::make_unique<SerialImuSource>(
         components.serial_port, config.enable_serial_interval_statistics,
-        config.imu.measurement_latency_ns, config.imu.receive_thread, config.imu.timing);
+        config.imu.receive_thread);
     components.serial_imu_source = source.get();
     components.imu_source = std::move(source);
     auto camera = std::make_unique<NoriSdkCameraSource>(config.camera);
@@ -192,11 +193,21 @@ int start_device_runtime(const AppConfig& config, DeviceApplicationComponents& c
                          std::unique_ptr<runtime::CommandSink> command_sink) {
     auto algorithms = make_default_guidance_algorithms(config.algorithms);
     auto outputs = make_runtime_output_ports(config, std::cerr);
-    auto guidance_config = config.guidance;
-    guidance_config.hard_sync = config.hard_sync;
+    components.camera_source_status->set_logger(*outputs.logger);
+    algorithms.hard_sync_engine = hard_sync::create_hard_sync_engine(
+        config.hard_sync,
+        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(config.algorithms.attitude),
+        [logger = outputs.logger.get(), clock = algorithms.monotonic_clock.get()](const std::string& message) {
+            runtime::RuntimeLogEvent event{};
+            event.kind = runtime::RuntimeLogEventKind::text;
+            event.timestamp_ns = clock->now_ns();
+            const auto formatted = "[运行时] " + message;
+            std::copy_n(formatted.data(), std::min(formatted.size(), event.text.size() - 1), event.text.data());
+            logger->try_submit(event);
+        });
     components.runtime = std::make_unique<runtime::RuntimeSupervisor>(
         std::move(components.imu_source), std::move(components.camera_source),
-        std::move(command_sink), guidance_config, std::move(algorithms), std::move(outputs));
+        std::move(command_sink), config.guidance, std::move(algorithms), std::move(outputs));
     if (!components.runtime->start()) {
         std::cerr << "启动制导程序失败: " << components.runtime->last_error() << '\n';
         return 1;

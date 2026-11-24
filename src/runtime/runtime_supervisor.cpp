@@ -1,4 +1,3 @@
-#include <mosas/hard_sync/hard_sync_math.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 
 #include <mosas/runtime/clock.hpp>
@@ -70,7 +69,6 @@ private:
     std::unique_ptr<CommandSink> command_sink_;
     std::unique_ptr<ports::IMonotonicClock> monotonic_clock_;
     std::unique_ptr<LaunchGenerationCoordinator> generation_coordinator_;
-    std::shared_ptr<domain::AcquisitionSync> acquisition_sync_;
     std::unique_ptr<OutputDispatcher> output_dispatcher_;
     std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
     std::unique_ptr<ImuPipeline> imu_pipeline_;
@@ -98,188 +96,10 @@ private:
     std::string last_error_;
 };
 
-namespace {
-
-class FlightStateEstimatorHardSyncAdapter final : public hard_sync::IHardSyncEngine {
-public:
-    explicit FlightStateEstimatorHardSyncAdapter(
-        std::unique_ptr<ports::IFlightStateEstimator> estimator,
-        const hard_sync::HardSyncConfig& config, std::size_t history_capacity)
-        : estimator_(std::move(estimator)), config_(config),
-          history_capacity_(history_capacity) {
-        r_body_from_cam_ = hard_sync::math::to_matrix(
-            hard_sync::math::from_euler(config_.cam_to_body_roll_rad,
-                                        config_.cam_to_body_pitch_rad,
-                                        config_.cam_to_body_yaw_rad));
-    }
-
-    void on_imu_packet(const hard_sync::ImuSyncPacket& packet) noexcept override {
-        if (!estimator_) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (packet.raw_sample != nullptr) {
-            last_snapshot_ = estimator_->update(*packet.raw_sample);
-            if (last_snapshot_.has_value()) {
-                last_snapshot_->time = packet.raw_sample->time;
-                last_snapshot_->imu_sample = *packet.raw_sample;
-            }
-        } else {
-            domain::ImuKinematicSample sample{};
-            sample.time = packet.sample_time;
-            sample.acceleration = {packet.acc_mps2[0], packet.acc_mps2[1], packet.acc_mps2[2]};
-            sample.angular_velocity = {packet.gyro_rad_s[0], packet.gyro_rad_s[1], packet.gyro_rad_s[2]};
-            sample.imu_index = packet.imu_seq;
-            sample.last_trig_seq = packet.last_trig_seq;
-            last_snapshot_ = estimator_->update(sample);
-            if (last_snapshot_.has_value()) {
-                last_snapshot_->time = sample.time;
-                last_snapshot_->imu_sample = sample;
-            }
-        }
-        if (last_snapshot_.has_value()) {
-            history_.push_back(*last_snapshot_);
-            if (history_.size() > history_capacity_) {
-                history_.erase(history_.begin(), history_.begin() +
-                               (history_.size() - history_capacity_));
-            }
-        }
-    }
-
-    hard_sync::SyncAlignedPose align_camera_frame(
-        const hard_sync::CameraTriggerEvent& event) noexcept override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (history_.empty()) {
-            hard_sync::SyncAlignedPose pose{};
-            if (last_snapshot_.has_value() && last_snapshot_->attitude.valid) {
-                pose = snapshot_to_pose(*last_snapshot_);
-            } else {
-                pose.status = hard_sync::AlignStatus::attitude_not_initialized;
-            }
-            return pose;
-        }
-        if (!last_snapshot_.has_value() || !last_snapshot_->attitude.valid) {
-            hard_sync::SyncAlignedPose pose = snapshot_to_pose(history_.back());
-            pose.status = hard_sync::AlignStatus::attitude_not_initialized;
-            return pose;
-        }
-        const auto target_ns = event.capture_time.monotonic_ns;
-        if (target_ns < history_.front().time.monotonic_ns ||
-            target_ns > history_.back().time.monotonic_ns) {
-            hard_sync::SyncAlignedPose pose{};
-            pose.status = hard_sync::AlignStatus::imu_ring_out_of_range_or_timeout;
-            return pose;
-        }
-        auto it = std::lower_bound(
-            history_.begin(), history_.end(), target_ns,
-            [](const auto& s, TimestampNs t) { return s.time.monotonic_ns < t; });
-        if (it->time.monotonic_ns == target_ns) {
-            auto pose = snapshot_to_pose(*it);
-            if (!it->attitude.valid) {
-                pose.status = hard_sync::AlignStatus::attitude_not_initialized;
-            }
-            const bool is_launched =
-                (it->launch.phase == domain::LaunchPhase::launched) &&
-                (it->launch.transition_time.monotonic_ns >= 0) &&
-                (target_ns >= it->launch.transition_time.monotonic_ns);
-            pose.mode = is_launched ? hard_sync::AttitudeMode::dynamic_integration
-                                    : hard_sync::AttitudeMode::static_calib;
-            return pose;
-        }
-        const auto& prev = *(it - 1);
-        const auto& curr = *it;
-        if (!prev.attitude.valid || !curr.attitude.valid ||
-            prev.launch.phase != curr.launch.phase) {
-            hard_sync::SyncAlignedPose pose = snapshot_to_pose(curr);
-            pose.status = hard_sync::AlignStatus::attitude_not_initialized;
-            return pose;
-        }
-        const double dt = static_cast<double>(curr.time.monotonic_ns - prev.time.monotonic_ns);
-        const double alpha = dt > 0.0 ? std::clamp(static_cast<double>(target_ns - prev.time.monotonic_ns) / dt, 0.0, 1.0) : 0.0;
-        auto pose = snapshot_to_pose(curr);
-        pose.time = event.capture_time;
-        const bool is_launched =
-            (curr.launch.phase == domain::LaunchPhase::launched) &&
-            (curr.launch.transition_time.monotonic_ns >= 0) &&
-            (target_ns >= curr.launch.transition_time.monotonic_ns);
-        pose.mode = is_launched ? hard_sync::AttitudeMode::dynamic_integration
-                                : hard_sync::AttitudeMode::static_calib;
-        pose.speed_mps = prev.speed_mps.value + alpha * (curr.speed_mps.value - prev.speed_mps.value);
-        pose.gyro_unbiased_rad_s = {
-            prev.attitude.corrected_angular_velocity.x + alpha * (curr.attitude.corrected_angular_velocity.x - prev.attitude.corrected_angular_velocity.x),
-            prev.attitude.corrected_angular_velocity.y + alpha * (curr.attitude.corrected_angular_velocity.y - prev.attitude.corrected_angular_velocity.y),
-            prev.attitude.corrected_angular_velocity.z + alpha * (curr.attitude.corrected_angular_velocity.z - prev.attitude.corrected_angular_velocity.z)};
-        if (alpha < 0.5) {
-            pose.r_w_from_b = prev.attitude.navigation_from_dart.matrix();
-        }
-        return pose;
-    }
-
-    void reset_to_static_calib() noexcept override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (estimator_) {
-            estimator_->reset();
-        }
-        last_snapshot_.reset();
-        history_.clear();
-    }
-
-    std::optional<hard_sync::SyncAlignedPose> latest_imu_pose() const noexcept override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!last_snapshot_) {
-            return std::nullopt;
-        }
-        return snapshot_to_pose(*last_snapshot_);
-    }
-
-    hard_sync::Mat3d r_body_from_cam() const noexcept override {
-        return r_body_from_cam_;
-    }
-
-    hard_sync::HardSyncDiagnostics diagnostics() const noexcept override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        hard_sync::HardSyncDiagnostics diag;
-        diag.attitude_initialized = last_snapshot_ && last_snapshot_->attitude.valid;
-        diag.mode = (last_snapshot_ && last_snapshot_->launch.phase == domain::LaunchPhase::launched)
-                        ? hard_sync::AttitudeMode::dynamic_integration
-                        : hard_sync::AttitudeMode::static_calib;
-        return diag;
-    }
-
-private:
-    static hard_sync::SyncAlignedPose snapshot_to_pose(const domain::FlightStateSnapshot& snapshot) noexcept {
-        hard_sync::SyncAlignedPose pose;
-        pose.r_w_from_b = snapshot.attitude.navigation_from_dart.matrix();
-        pose.gyro_unbiased_rad_s = {
-            snapshot.attitude.corrected_angular_velocity.x,
-            snapshot.attitude.corrected_angular_velocity.y,
-            snapshot.attitude.corrected_angular_velocity.z};
-        pose.speed_mps = snapshot.speed_mps.value;
-        pose.mode = (snapshot.launch.phase == domain::LaunchPhase::launched)
-                        ? hard_sync::AttitudeMode::dynamic_integration
-                        : hard_sync::AttitudeMode::static_calib;
-        pose.launch_transition_time_ns =
-            snapshot.launch.transition_time.monotonic_ns;
-        pose.status = snapshot.attitude.valid
-                          ? hard_sync::AlignStatus::ok
-                          : hard_sync::AlignStatus::attitude_not_initialized;
-        pose.time = snapshot.time;
-        return pose;
-    }
-
-    std::unique_ptr<ports::IFlightStateEstimator> estimator_;
-    hard_sync::HardSyncConfig config_;
-    hard_sync::Mat3d r_body_from_cam_{};
-    mutable std::mutex mutex_;
-    std::optional<domain::FlightStateSnapshot> last_snapshot_;
-    std::vector<domain::FlightStateSnapshot> history_;
-    const std::size_t history_capacity_;
-};
-
-}  // namespace
-
 // 组件组装
 
 /**
- * @brief 组装运行时组件，绑定共享采集同步、起飞代际和跨流水线回调。
+ * @brief 组装运行时组件，绑定起飞代际和跨流水线回调。
  * @param imu_source 由 IMU 流水线接管的样本源。
  * @param camera_source 由帧流水线接管的相机源。
  * @param command_sink 由监督器接管的命令输出端口。
@@ -299,11 +119,6 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
       config_(config),
       logger_(std::move(output_ports.logger)) {
     generation_coordinator_ = std::make_unique<LaunchGenerationCoordinator>();
-    const unsigned acquisition_mask = (camera_source && camera_source->uses_sequence_time() ? 1u : 0u) |
-                                      (imu_source && imu_source->uses_sequence_time() ? 2u : 0u);
-    acquisition_sync_ = std::make_shared<domain::AcquisitionSync>(acquisition_mask);
-    if (camera_source) camera_source->bind_acquisition_sync(acquisition_sync_);
-    if (imu_source) imu_source->bind_acquisition_sync(acquisition_sync_);
 
     OutputDispatcherCallbacks callbacks;
     callbacks.stop_requested = [this] { return stop_requested_.load(); };
@@ -332,8 +147,6 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
         std::move(callbacks));
 
     ImuPipelineCallbacks imu_callbacks;
-    imu_callbacks.acquisition_sync = acquisition_sync_;
-    imu_callbacks.acquisition_reset = [this] { generation_coordinator_->advance(*command_sink_); };
     imu_callbacks.stop_requested = [this] { return stop_requested_.load(); };
     imu_callbacks.try_record_sample =
         [this](const domain::ImuKinematicSample& sample) {
@@ -343,17 +156,7 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
         set_fault(message);
     };
 
-    if (dependencies.hard_sync_engine != nullptr) {
-        hard_sync_engine_ = std::move(dependencies.hard_sync_engine);
-    } else if (config_.camera_capture.mode == CameraCaptureMode::free_run &&
-               dependencies.flight_state_estimator != nullptr) {
-        hard_sync_engine_ = std::make_shared<FlightStateEstimatorHardSyncAdapter>(
-            std::move(dependencies.flight_state_estimator), config_.hard_sync,
-            config_.history_capacity);
-    } else {
-        hard_sync_engine_ = hard_sync::create_hard_sync_engine(
-            config_.hard_sync, [this](const std::string& message) { log(message); });
-    }
+    hard_sync_engine_ = std::move(dependencies.hard_sync_engine);
     imu_pipeline_ = std::make_unique<ImuPipeline>(
         std::move(imu_source), hard_sync_engine_,
         *generation_coordinator_,
@@ -362,7 +165,7 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     if (command_sink_ && monotonic_clock_ && dependencies.command_mapper) {
         CommandOutputBinding binding;
         binding.mapper = std::move(dependencies.command_mapper);
-        binding.latest_state = [this] { return imu_pipeline_->latest_state(); };
+        binding.latest_state = [this] { return imu_pipeline_->latest_output_state(); };
         binding.now_ns = [this] { return monotonic_clock_->now_ns(); };
         binding.output_enabled = [this] { return !stop_requested_.load() && !faulted_.load(); };
         binding.clock_domain = monotonic_clock_->clock_domain();
@@ -372,6 +175,7 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     }
 
     FramePipelineCallbacks frame_callbacks;
+    frame_callbacks.now_ns = [this] { return monotonic_clock_->now_ns(); };
     frame_callbacks.stop_requested = [this] { return stop_requested_.load(); };
     frame_callbacks.faulted = [this] { return faulted_.load(); };
     frame_callbacks.report_fault = [this](std::string message) {
@@ -438,8 +242,6 @@ bool RuntimeSupervisor::Impl::start() {
         return false;
     }
 
-    // 相机配置可能在返回前启动 SDK 回调并发布就绪状态。
-    acquisition_sync_->restart();
     const SourceResult configure_result = frame_pipeline_->configure_source();
     if (configure_result.status != SourceStatus::ok) {
         set_fault(detail::format_source_error("camera source", "configure",
@@ -771,9 +573,8 @@ void RuntimeSupervisor::Impl::set_fault(const std::string& message) {
                 [&](std::uint64_t active_generation) {
                     if (active_generation == state->launch.generation) {
                         // 运行时故障时尽力清零，避免下位机继续保持上一条非零指令。
-                        const TimestampNs now_ns = monotonic_clock_->now_ns();
                         command_sink_->try_submit(detail::make_neutral_command(
-                            now_ns, state->launch.generation, true, false));
+                            state->time, state->launch.generation, true, false));
                     }
                 });
         }

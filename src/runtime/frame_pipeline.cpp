@@ -5,7 +5,7 @@
 #include "launch_generation_coordinator.hpp"
 #include "runtime_value_helpers.hpp"
 
-#include <mosas/runtime/clock.hpp>
+#include <mosas/runtime/frame_timing.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -17,22 +17,6 @@
 
 namespace mosas::runtime {
 namespace {
-
-const char* camera_timestamp_source_name(CameraTimestampSource source) {
-    switch (source) {
-        case CameraTimestampSource::sdk_monotonic:
-            return "sdk_monotonic";
-        case CameraTimestampSource::sdk_realtime_converted:
-            return "sdk_realtime_converted";
-        case CameraTimestampSource::simulation:
-            return "simulation";
-        case CameraTimestampSource::hardware_sync:
-            return "hardware_sync";
-        case CameraTimestampSource::unknown:
-        default:
-            return "unknown";
-    }
-}
 
 std::string
 format_imu_source_diagnostics(const ImuSourceDiagnostics& diagnostics) {
@@ -49,8 +33,8 @@ format_imu_source_diagnostics(const ImuSourceDiagnostics& diagnostics) {
         message << "N/A, pending_frames=N/A";
     }
     message << ", buffered_bytes=" << diagnostics.buffered_bytes
-            << ", latest_sample_timestamp_ns="
-            << diagnostics.latest_sample_timestamp_ns
+            << ", latest_receive_timestamp_ns="
+            << diagnostics.latest_receive_timestamp_ns
             << ", delivered_frames=" << diagnostics.delivered_sample_count
             << ", parse_error_count=" << diagnostics.parse_error_count
             << ", backlog_event_count=" << diagnostics.backlog_event_count
@@ -128,7 +112,7 @@ SourceResult FramePipeline::configure_source() {
     if (camera_source_ == nullptr) {
         return {SourceStatus::fatal, "camera source is null"};
     }
-    return camera_source_->configure(config_.camera_capture);
+    return camera_source_->configure();
 }
 
 void FramePipeline::reset() noexcept {
@@ -311,48 +295,11 @@ void FramePipeline::capture_worker() noexcept {
             if (callbacks_.stop_requested()) {
                 return;
             }
-            const bool hardware_trigger =
-                config_.camera_capture.mode == CameraCaptureMode::hardware_trigger;
-            if ((!hardware_trigger && frame.timestamp_ns < 0) || !frame.image.is_valid() ||
-                (hardware_trigger && !frame.trigger_event)) {
-                report_fault(
-                    "camera source capture returned ok with invalid frame");
-                return;
-            }
-            const auto capture_time = hardware_trigger ? domain::SensorTime{} :
-                detail::resolve_sensor_time(frame.timestamp_ns, frame.sensor_time);
-            if (!hardware_trigger &&
-                ((frame.timestamp_source == CameraTimestampSource::simulation) !=
-                 (capture_time.source == domain::TimestampSource::simulation))) {
-                report_fault("camera simulation label and sensor metadata disagree");
+            if (!frame.image.is_valid()) {
+                report_fault("camera source capture returned ok with invalid frame");
                 return;
             }
             frame.source_frame_id = next_frame_id++;
-            if (!hardware_trigger && frame.received_timestamp_ns >= 0 &&
-                frame.timestamp_source != CameraTimestampSource::unknown &&
-                !validate_camera_timestamp(
-                    frame.timestamp_ns, frame.received_timestamp_ns, -1,
-                    config_.max_camera_future_ns, config_.max_camera_age_ns)) {
-                const bool timestamp_is_future =
-                    frame.timestamp_ns > frame.received_timestamp_ns;
-                const TimestampNs timestamp_delta_ns =
-                    timestamp_is_future
-                        ? frame.timestamp_ns - frame.received_timestamp_ns
-                        : frame.received_timestamp_ns - frame.timestamp_ns;
-                std::ostringstream message;
-                message << "camera source returned an invalid capture timestamp"
-                        << " (source="
-                        << camera_timestamp_source_name(frame.timestamp_source)
-                        << ", capture_timestamp_ns=" << frame.timestamp_ns
-                        << ", received_timestamp_ns="
-                        << frame.received_timestamp_ns << ", "
-                        << (timestamp_is_future ? "future_ns=" : "age_ns=")
-                        << timestamp_delta_ns
-                        << ", max_future_ns=" << config_.max_camera_future_ns
-                        << ", max_age_ns=" << config_.max_camera_age_ns << ')';
-                report_fault(message.str());
-                return;
-            }
 
             capture_fps_meter_.record();
             record_timing(TimingStage::capture,
@@ -436,7 +383,7 @@ void FramePipeline::processing_worker() noexcept {
                             !callbacks_.faulted()) {
                             // 此路径仅在所选判据已触发后提交；零过载不清除状态标志。
                             auto neutral = detail::make_neutral_command(
-                                detail::resolve_sensor_time(timestamp_ns, result.frame.sensor_time),
+                                result.frame.time,
                                 *launch_generation, true, result.vision_detection.observation.valid);
                             neutral.source_frame_id = result.frame.source_frame_id;
                             neutral.invalid_reason = result.guidance.invalid_reason;
@@ -467,44 +414,18 @@ void FramePipeline::processing_worker() noexcept {
             if (callbacks_.stop_requested()) {
                 break;
             }
-            const auto acquisition = imu_pipeline_.acquisition_state();
-            if (!acquisition.ready || (camera_source_->uses_sequence_time() &&
-                result.frame.acquisition_epoch != acquisition.epoch)) {
+            const auto aligned = hard_sync_engine_->align_camera_frame(result.frame.trigger_event);
+            if (!aligned.time.is_valid()) {
                 reset_rate_segment();
                 result = ProcessedFrame{};
                 continue;
             }
-            hard_sync::CameraTriggerEvent trigger_event;
-            const bool hardware_trigger =
-                config_.camera_capture.mode == CameraCaptureMode::hardware_trigger;
-            if (hardware_trigger) {
-                trigger_event = *result.frame.trigger_event;
-            } else {
-                trigger_event.capture_time = detail::resolve_sensor_time(
-                    result.frame.timestamp_ns, result.frame.sensor_time);
-            }
-            const auto aligned = hard_sync_engine_->align_camera_frame(trigger_event);
-            if (hardware_trigger) {
-                if (!aligned.time.is_valid()) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= next_imu_match_log) {
-                        log("硬同步时间不可用，丢弃图像：状态=" +
-                            std::to_string(static_cast<int>(aligned.status)));
-                        next_imu_match_log = now + std::chrono::seconds(1);
-                    }
-                    reset_rate_segment();
-                    result = ProcessedFrame{};
-                    continue;
-                }
-                result.frame.timestamp_ns = aligned.time.monotonic_ns;
-                result.frame.sensor_time = aligned.time;
-                result.frame.timestamp_source = CameraTimestampSource::hardware_sync;
-                if (!validate_camera_timestamp(result.frame.timestamp_ns,
-                        result.frame.received_timestamp_ns, -1,
-                        config_.max_camera_future_ns, config_.max_camera_age_ns)) {
-                    report_fault("hard sync returned an invalid exposure timestamp");
-                    return;
-                }
+            result.frame.time = aligned.time;
+            if (!validate_camera_timestamp(aligned.time.monotonic_ns,
+                    callbacks_.now_ns(), -1,
+                    config_.max_camera_future_ns, config_.max_camera_age_ns)) {
+                report_fault("sync engine returned an invalid exposure timestamp");
+                return;
             }
             const auto processing_started = std::chrono::steady_clock::now();
             const auto prepare_started = std::chrono::steady_clock::now();
@@ -518,7 +439,7 @@ void FramePipeline::processing_worker() noexcept {
             if (prepare_result.status != SourceStatus::ok) {
                 if (prepare_result.status == SourceStatus::timeout) {
                     reset_rate_segment();
-                    if (!submit_neutral_command(result.frame.timestamp_ns)) {
+                    if (!submit_neutral_command(result.frame.time.monotonic_ns)) {
                         return;
                     }
                     result = ProcessedFrame{};
@@ -544,9 +465,8 @@ void FramePipeline::processing_worker() noexcept {
                                       processing_started);
                     return enqueue_result(std::move(result));
                 };
-            const TimestampNs timestamp_ns = result.frame.timestamp_ns;
-            const domain::SensorTime frame_time =
-                detail::resolve_sensor_time(timestamp_ns, result.frame.sensor_time);
+            const TimestampNs timestamp_ns = result.frame.time.monotonic_ns;
+            const domain::SensorTime frame_time = result.frame.time;
             result.vision_detection = {};
             result.vision_detection.observation.source_frame_id =
                 result.frame.source_frame_id;
@@ -711,14 +631,7 @@ void FramePipeline::processing_worker() noexcept {
             result.flight_state.launch.phase =
                 is_launched ? domain::LaunchPhase::launched
                             : domain::LaunchPhase::pre_launch;
-            result.flight_state.launch.transition_time =
-                aligned.launch_transition_time_ns >= 0
-                    ? (frame_time.source == domain::TimestampSource::simulation
-                           ? domain::make_simulation_time(
-                                 aligned.launch_transition_time_ns)
-                           : detail::make_monotonic_time(
-                                 aligned.launch_transition_time_ns))
-                    : domain::SensorTime{};
+            result.flight_state.launch.transition_time = aligned.launch_transition_time;
             result.flight_state.launch.generation = current_generation;
             result.flight_state.launch.reason =
                 is_launched ? domain::LaunchReason::threshold_confirmed

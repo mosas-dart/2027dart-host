@@ -32,24 +32,14 @@ public:
     /**
      * @brief 创建串口 IMU 适配器并配置原始块/解码样本队列。
      * @param port 已配置的串口对象；必须保持共享所有权并在启动前打开。
-     * @param enable_interval_statistics 是否累计按 imu_index 重建的成功交付样本间隔。
-     * @param measurement_latency_ns IMU 测量到串口接收时间的延迟补偿（ns），不得为负。
+     * @param enable_interval_statistics 是否累计成功交付样本的真实接收间隔。
      * @param receive_config 原始接收线程的块大小和调度策略。
-     * @param timing 实际采样频率与同步窗口。
-     * @note 协议帧解码发生在 IMU 消费线程；时间补偿不会使无设备时间戳的样本变为精确时间。
+     * @note 协议帧解码发生在 IMU 消费线程，不生成采样时间。
      */
     SerialImuSource(
         std::shared_ptr<serial_package::SerialPort> port,
         bool enable_interval_statistics,
-        runtime::TimestampNs measurement_latency_ns,
-        const serial_package::ReceiveThreadConfig& receive_config,
-        domain::SequenceTimeConfig timing);
-
-    bool uses_sequence_time() const noexcept override { return true; }
-    /** @param sync 启动前绑定的同步屏障。 */
-    void bind_acquisition_sync(std::shared_ptr<domain::AcquisitionSync> sync) override {
-        decoder_.bind_sync(std::move(sync));
-    }
+        const serial_package::ReceiveThreadConfig& receive_config);
 
     /**
      * @brief 启动串口异步接收线程并重置解析状态。
@@ -77,9 +67,9 @@ public:
     void stop() noexcept override;
 
     /**
-     * @brief 获取成功交付样本之间的设备采样时间间隔统计。
+     * @brief 获取成功交付样本之间的首字节接收间隔统计。
      * @return 间隔次数、总时长及最小/最大间隔；未启用统计时计数为零。
-     * @note 间隔来自 imu_index 序号差和固定周期，不是主机接收抖动；包含中间丢失帧的时间。
+     * @note 间隔包含主机接收抖动，不表示设备采样时间。
      *       调用方应确保样本读取线程已停止。
      */
     SerialImuIntervalStatistics interval_statistics() const noexcept;
@@ -98,7 +88,6 @@ private:
     runtime::SourceResult fatal_result(const char* message);
 
     std::shared_ptr<serial_package::SerialPort> port_;
-    runtime::TimestampNs measurement_latency_ns_ = 0;
     std::string configuration_error_;
     bool interval_statistics_enabled_ = false;
 
@@ -113,7 +102,7 @@ private:
     bool has_interval_timestamp_ = false;
     runtime::TimestampNs last_interval_timestamp_ns_ = -1;
 
-    std::atomic<runtime::TimestampNs> last_sample_timestamp_ns_{-1};
+    std::atomic<runtime::TimestampNs> last_receive_timestamp_ns_{-1};
     std::atomic<std::uint64_t> delivered_sample_count_{0};
 };
 

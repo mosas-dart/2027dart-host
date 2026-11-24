@@ -31,9 +31,12 @@ std::int64_t SimulationSession::now_ns()const noexcept{std::lock_guard<std::mute
 void SimulationSession::cancel()noexcept{std::lock_guard<std::mutex> lock(mutex_);cancelled_=true;imu_.clear();image_.reset();cv_.notify_all();}
 void SimulationSession::fail(std::string error)noexcept{std::lock_guard<std::mutex> lock(mutex_);if(!failed_){error_=std::move(error);failed_=true;}imu_.clear();image_.reset();cv_.notify_all();}
 void SimulationSession::stop()noexcept{cancel();if(worker_.joinable())worker_.join();}
-bool SimulationSession::pop_imu(runtime::ImuAngularVelocitySample* sample)noexcept{std::lock_guard<std::mutex> lock(mutex_);if(!sample||failed_||cancelled_||imu_.empty())return false;*sample=std::move(imu_.front());imu_.pop_front();++delivered_;return true;}
+bool SimulationSession::pop_imu(runtime::ImuAngularVelocitySample* sample)noexcept{std::lock_guard<std::mutex> lock(mutex_);if(!sample||failed_||cancelled_||imu_.empty())return false;*sample=std::move(imu_.front().sample);imu_times_[sample->imu_index%imu_times_.size()]={sample->imu_index,imu_.front().time};imu_.pop_front();++delivered_;return true;}
 bool SimulationSession::wait_imu()noexcept{std::unique_lock<std::mutex> lock(mutex_);cv_.wait(lock,[&]{return failed_||cancelled_||!imu_.empty();});return !failed_&&!cancelled_;}
-runtime::ImuSourceDiagnostics SimulationSession::imu_diagnostics()const noexcept{std::lock_guard<std::mutex> lock(mutex_);runtime::ImuSourceDiagnostics d;d.available=true;d.latest_sample_timestamp_ns=last_imu_;d.delivered_sample_count=delivered_;d.queued_chunk_count=imu_.size();d.chunk_queue_capacity=256;return d;}
+runtime::ImuSourceDiagnostics SimulationSession::imu_diagnostics()const noexcept{std::lock_guard<std::mutex> lock(mutex_);runtime::ImuSourceDiagnostics d;d.available=true;d.delivered_sample_count=delivered_;d.queued_chunk_count=imu_.size();d.chunk_queue_capacity=256;return d;}
+std::int64_t SimulationSession::imu_time(std::uint32_t sequence)const noexcept{std::lock_guard<std::mutex> lock(mutex_);return imu_times_[sequence%imu_times_.size()].time;}
+std::uint32_t SimulationSession::remember_camera_time(std::int64_t time){std::lock_guard<std::mutex> lock(mutex_);const auto sequence=next_camera_sequence_++;camera_times_[sequence%camera_times_.size()]={sequence,time};return sequence;}
+std::optional<std::int64_t> SimulationSession::camera_time(std::uint32_t sequence)const noexcept{std::lock_guard<std::mutex> lock(mutex_);const auto& entry=camera_times_[sequence%camera_times_.size()];if(entry.sequence!=sequence||entry.time<0)return {};return entry.time;}
 std::optional<Message> SimulationSession::take_image(){std::lock_guard<std::mutex> lock(mutex_);if(failed_||cancelled_)return {};auto result=std::move(image_);image_.reset();return result;}
 void SimulationSession::wait_change(std::chrono::milliseconds timeout){std::unique_lock<std::mutex> lock(mutex_);if(!failed_&&!cancelled_)cv_.wait_for(lock,timeout);}
 void SimulationSession::bind_watermark(Watermark w){std::lock_guard<std::mutex> lock(watermark_mutex_);watermark_=std::move(w);}
@@ -54,9 +57,9 @@ void SimulationSession::accept(Message message){
         if(imu.validity_flags==3){
             valid_imu_seen_=true;
             if(imu_.size()==256)throw std::runtime_error("simulation IMU queue overflow");
-            runtime::ImuAngularVelocitySample sample;sample.timestamp_ns=t;sample.sensor_time=domain::make_simulation_time(t);
+            runtime::ImuAngularVelocitySample sample;sample.imu_index=next_imu_sequence_++;
             sample.acceleration={imu.specific_force_S[0],imu.specific_force_S[2],-imu.specific_force_S[1]};
-            sample.angular_velocity={imu.angular_velocity_S[0],imu.angular_velocity_S[2],-imu.angular_velocity_S[1]};imu_.push_back(sample);
+            sample.angular_velocity={imu.angular_velocity_S[0],imu.angular_velocity_S[2],-imu.angular_velocity_S[1]};imu_.push_back({sample,t});
         }break;
     }
     case Type::image:{

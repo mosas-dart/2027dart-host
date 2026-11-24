@@ -43,15 +43,11 @@ SourceResult ImuPipeline::start_source() {
 }
 
 void ImuPipeline::reset() noexcept {
-    const auto epoch = acquisition_state().epoch;
-    previous_sample_timestamp_ns_ = -1;
-    fallback_imu_seq_ = 0;
     if (hard_sync_engine_ != nullptr) {
         hard_sync_engine_->reset_to_static_calib();
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
     latest_state_.reset();
-    acquisition_epoch_.store(epoch);
 }
 
 void ImuPipeline::start_worker() {
@@ -81,18 +77,17 @@ void ImuPipeline::stop_source() noexcept {
 
 std::optional<ImuStateSnapshot> ImuPipeline::latest_state() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    const auto sync = acquisition_state();
-    if (!sync.ready || sync.epoch != acquisition_epoch_.load()) return std::nullopt;
+    if (!latest_state_ || !latest_state_->time.is_valid()) return std::nullopt;
+    return latest_state_;
+}
+
+std::optional<ImuStateSnapshot> ImuPipeline::latest_output_state() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     return latest_state_;
 }
 
 ImuSourceDiagnostics ImuPipeline::diagnostics() const noexcept {
     return source_ == nullptr ? ImuSourceDiagnostics{} : source_->diagnostics();
-}
-
-domain::AcquisitionSync::State ImuPipeline::acquisition_state() const noexcept {
-    return callbacks_.acquisition_sync ? callbacks_.acquisition_sync->state()
-                                       : domain::AcquisitionSync::State{0, true, false};
 }
 
 void ImuPipeline::report_fault(std::string message) noexcept {
@@ -111,12 +106,6 @@ void ImuPipeline::worker_loop() noexcept {
             generation_coordinator_.current();
         while (!callbacks_.stop_requested ||
                !callbacks_.stop_requested()) {
-            const auto before = acquisition_state();
-            if (before.epoch != acquisition_epoch_.load()) {
-                if (callbacks_.acquisition_reset) callbacks_.acquisition_reset();
-                reset();
-                estimator_generation = generation_coordinator_.current();
-            }
             ImuAngularVelocitySample sample{};
             if (!source_->try_pop(&sample)) {
                 if (!source_->wait_for_data()) {
@@ -129,10 +118,7 @@ void ImuPipeline::worker_loop() noexcept {
                 }
                 continue;
             }
-            const auto sync = acquisition_state();
-            if (!sync.ready || sync.epoch != acquisition_epoch_.load() ||
-                (source_->uses_sequence_time() && sample.acquisition_epoch != sync.epoch)) continue;
-            if (sample.timestamp_ns < 0 || !is_finite(sample.acceleration) ||
+            if (!is_finite(sample.acceleration) ||
                 !is_finite(sample.angular_velocity) ||
                 !std::isfinite(sample.servo_control_p_normalized) ||
                 !std::isfinite(sample.servo_control_y_normalized) ||
@@ -142,13 +128,7 @@ void ImuPipeline::worker_loop() noexcept {
                 return;
             }
 
-            if (sample.timestamp_ns <= previous_sample_timestamp_ns_) {
-                report_fault("imu sample timestamp is not increasing");
-                return;
-            }
-
             domain::ImuKinematicSample domain_sample{};
-            domain_sample.time = detail::resolve_sensor_time(sample.timestamp_ns, sample.sensor_time);
             domain_sample.acceleration = {sample.acceleration.x,
                                           sample.acceleration.y,
                                           sample.acceleration.z};
@@ -162,11 +142,11 @@ void ImuPipeline::worker_loop() noexcept {
             domain_sample.outer_loop_y_rad_s = sample.outer_loop_y_rad_s;
             domain_sample.outer_loop_p_rad_s = sample.outer_loop_p_rad_s;
             domain_sample.imu_index = sample.imu_index;
-            domain_sample.trigger_flag = sample.trigger_flag;
             domain_sample.last_trig_seq = sample.last_trig_seq;
+            domain_sample.trigger_flag = sample.trigger_flag;
 
             hard_sync::ImuSyncPacket packet{};
-            packet.imu_seq = sample.imu_index.value_or(fallback_imu_seq_++);
+            packet.imu_seq = sample.imu_index;
             packet.last_trig_seq = sample.last_trig_seq;
             packet.gyro_rad_s[0] = sample.angular_velocity.x;
             packet.gyro_rad_s[1] = sample.angular_velocity.y;
@@ -175,19 +155,27 @@ void ImuPipeline::worker_loop() noexcept {
             packet.acc_mps2[1] = sample.acceleration.y;
             packet.acc_mps2[2] = sample.acceleration.z;
             packet.host_rx_ms = static_cast<double>(sample.received_timestamp_ns) / 1e6;
-            packet.raw_sample = &domain_sample;
-            packet.sample_time = domain_sample.time;
 
             domain::FlightStateSnapshot snapshot{};
+            bool accepted = false;
             generation_coordinator_.with_generation(
                 [&](std::uint64_t active_generation) {
                     if (active_generation != estimator_generation) {
                         hard_sync_engine_->reset_to_static_calib();
                         estimator_generation = active_generation;
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        latest_state_.reset();
                     }
-                    hard_sync_engine_->on_imu_packet(packet);
+                    accepted = hard_sync_engine_->on_imu_packet(packet);
+                    if (!accepted) return;
                     const auto latest_pose = hard_sync_engine_->latest_imu_pose();
-
+                    const auto mode = latest_pose ? latest_pose->mode : hard_sync_engine_->diagnostics().mode;
+                    const bool is_launched = mode == hard_sync::AttitudeMode::dynamic_integration;
+                    snapshot.launch.phase = is_launched ? domain::LaunchPhase::launched
+                                                        : domain::LaunchPhase::pre_launch;
+                    snapshot.launch.generation = estimator_generation;
+                    snapshot.launch.reason = is_launched ? domain::LaunchReason::threshold_confirmed
+                                                         : domain::LaunchReason::not_started;
                     if (!latest_pose) return;
                     domain_sample.time = latest_pose->time;
                     snapshot.time = domain_sample.time;
@@ -217,48 +205,19 @@ void ImuPipeline::worker_loop() noexcept {
                          latest_pose->status == hard_sync::AlignStatus::
                              discarded_pre_trigger_dirty_frame);
 
-                    const bool is_launched =
-                        (latest_pose->mode == hard_sync::AttitudeMode::dynamic_integration);
-                    snapshot.launch.phase =
-                        is_launched ? domain::LaunchPhase::launched
-                                    : domain::LaunchPhase::pre_launch;
-                    snapshot.launch.generation = estimator_generation;
-                    snapshot.launch.reason =
-                        is_launched ? domain::LaunchReason::threshold_confirmed
-                                    : domain::LaunchReason::not_started;
-                    if (is_launched) {
-                        snapshot.launch.transition_time.monotonic_ns =
-                            latest_pose->launch_transition_time_ns >= 0
-                                ? latest_pose->launch_transition_time_ns
-                                : domain_sample.time.monotonic_ns;
-                        snapshot.launch.transition_time.source = domain_sample.time.source;
-                    } else {
-                        snapshot.launch.transition_time = {};
-                        snapshot.launch.transition_time.source = domain_sample.time.source;
-                    }
+                    snapshot.launch.transition_time = latest_pose->launch_transition_time;
                     snapshot.speed_mps = {latest_pose->speed_mps};
-
-                    if (snapshot.launch.phase == domain::LaunchPhase::launched &&
-                        callbacks_.acquisition_sync &&
-                        !callbacks_.acquisition_sync->latch_launch(sync.epoch))
-                        return;
 
                     snapshot.imu_sample.angular_velocity =
                         snapshot.attitude.corrected_angular_velocity;
                 });
-            const auto after = acquisition_state();
-            // 硬触发首帧尚未锚定时，引擎只做内部标定和积分，重置后也不能沿用旧状态。
-            if (!snapshot.time.is_valid()) {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                latest_state_.reset();
-                continue;
-            }
-            if (!after.ready || after.epoch != sync.epoch) continue;
-            previous_sample_timestamp_ns_ = sample.timestamp_ns;
+            if (!accepted) continue;
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 latest_state_ = snapshot;
             }
+            // 首帧前仅发送发射状态，不发布或记录临时采样时间。
+            if (!snapshot.time.is_valid()) continue;
             if (callbacks_.try_record_sample &&
                 !callbacks_.try_record_sample(domain_sample)) {
                 report_fault("failed to record IMU sample");

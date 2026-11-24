@@ -1,7 +1,7 @@
 /**
  * @file    runtime_value_helpers.hpp
  * @brief   定义运行时内部的状态和时间值辅助函数。
- * @details 统一数据源状态的文本表示以及传感器时间元数据的一致性检查。
+ * @details 格式化数据源错误，并用明确来源时间构造中性命令。
  */
 
 #ifndef MOSAS_RUNTIME_VALUE_HELPERS_HPP
@@ -10,8 +10,6 @@
 #include <mosas/runtime/runtime_interfaces.hpp>
 
 #include <cstdint>
-#include <optional>
-#include <stdexcept>
 #include <string>
 
 namespace mosas::runtime::detail {
@@ -28,33 +26,6 @@ inline std::string format_source_error(const char* source_name,
         message += ": source returned fatal without details";
     }
     return message;
-}
-
-inline domain::SensorTime make_monotonic_time(TimestampNs timestamp_ns) {
-    domain::SensorTime time{};
-    time.monotonic_ns = timestamp_ns;
-    time.source_domain = domain::ClockDomain::monotonic;
-    return time;
-}
-
-/** @brief 保留传入的采集元数据，拒绝不一致或伪装的时间信息。
- * @throws std::invalid_argument 时间戳不匹配或混用仿真与硬件标签时抛出。
- */
-inline domain::SensorTime resolve_sensor_time(
-    TimestampNs timestamp_ns, const std::optional<domain::SensorTime>& supplied) {
-    if (!supplied) return make_monotonic_time(timestamp_ns);
-    const auto& time = *supplied;
-    if (!time.is_valid() || time.monotonic_ns != timestamp_ns)
-        throw std::invalid_argument("sensor timestamp and metadata disagree");
-    const bool simulation = time.source == domain::TimestampSource::simulation ||
-        time.source_domain == domain::ClockDomain::simulation ||
-        time.quality == domain::TimestampQuality::simulation;
-    if (simulation && (time.source != domain::TimestampSource::simulation ||
-        time.source_domain != domain::ClockDomain::simulation ||
-        time.quality != domain::TimestampQuality::simulation ||
-        time.source_time_ns != timestamp_ns || time.uncertainty_ns != 0))
-        throw std::invalid_argument("simulation time must not claim hardware or host timing");
-    return time;
 }
 
 /**
@@ -75,16 +46,6 @@ inline GuidanceCommand make_neutral_command(const domain::SensorTime& source_tim
     command.launched = launched;
     command.target_found = target_found;
     return command;
-}
-
-/** @overload
- * @param timestamp_ns 不含采集元数据的命令所使用的主机单调时间戳。
- */
-inline GuidanceCommand make_neutral_command(TimestampNs timestamp_ns,
-                                            std::uint64_t generation,
-                                            bool launched, bool target_found) {
-    return make_neutral_command(make_monotonic_time(timestamp_ns), generation,
-                                launched, target_found);
 }
 
 } // namespace mosas::runtime::detail

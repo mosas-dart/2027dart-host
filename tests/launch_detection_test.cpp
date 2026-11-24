@@ -30,7 +30,8 @@ AttitudeEstimatorConfig two_stage_config() {
  */
 AttitudeEstimate update_at(AttitudeEstimator& estimator, std::int64_t ms,
                           Vector3 acceleration, Vector3 gyro = {}) {
-    return estimator.update({ms * kMs, acceleration, gyro, 0.0, 0.0});
+    return estimator.update({{ms * kMs}, {acceleration.x, acceleration.y, acceleration.z},
+                             {gyro.x, gyro.y, gyro.z}, 0.0, 0.0});
 }
 
 /**
@@ -271,7 +272,7 @@ int verify_timeout_boundary() {
             update_at(estimator, ms, {58.85, 0.0, 0.0});
         update_at(estimator, t + 55, {1.0, 0.0, 0.0});
         update_at(estimator, t + 60, {1.0, 0.0, 0.0});
-        const auto result = estimator.update({(t + 65) * kMs + delay_ns, {1.0, 0.0, 0.0}, {}, 0.0, 0.0});
+        const auto result = estimator.update({{(t + 65) * kMs + delay_ns}, {1.0, 0.0, 0.0}, {}, 0.0, 0.0});
         CHECK(result.launched == (delay_ns == 0));
         CHECK(result.launch_timestamp_ns == (delay_ns == 0 ? (t + 65) * kMs : -1));
     }

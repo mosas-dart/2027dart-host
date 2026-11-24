@@ -8,7 +8,7 @@ FakeCameraSource::FakeCameraSource(std::vector<runtime::CameraFrame> frames)
     : frames_(std::move(frames)) {}
 
 runtime::SourceResult
-FakeCameraSource::configure(const runtime::CameraCaptureConfig&) {
+FakeCameraSource::configure() {
     std::lock_guard<std::mutex> lock(mutex_);
     configured_ = true;
     cancelled_ = false;

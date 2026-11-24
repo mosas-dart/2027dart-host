@@ -3,14 +3,6 @@
 namespace mosas::runtime {
 namespace {
 
-Vector3 to_runtime_vector(const domain::AccelerationDartMps2& value) {
-    return {value.x, value.y, value.z};
-}
-
-Vector3 to_runtime_vector(const domain::AngularVelocityDartRadPerSec& value) {
-    return {value.x, value.y, value.z};
-}
-
 domain::SensorTime transition_time(const domain::SensorTime& sample_time,
                                    TimestampNs transition_ns) {
     if (transition_ns < 0) {
@@ -32,13 +24,7 @@ LegacyFlightStateEstimatorAdapter::LegacyFlightStateEstimatorAdapter(
 
 domain::FlightStateSnapshot LegacyFlightStateEstimatorAdapter::update(
     const domain::ImuKinematicSample& sample) {
-    const TimestampNs timestamp_ns = sample.time.monotonic_ns;
-    const ImuAngularVelocitySample legacy_sample{
-        timestamp_ns, to_runtime_vector(sample.acceleration),
-        to_runtime_vector(sample.angular_velocity),
-        sample.servo_control_p_normalized,
-        sample.servo_control_y_normalized};
-    const AttitudeEstimate estimate = estimator_.update(legacy_sample);
+    const AttitudeEstimate estimate = estimator_.update(sample);
 
     domain::FlightStateSnapshot snapshot{};
     snapshot.time = sample.time;

@@ -27,7 +27,7 @@ mosas::runtime::CameraFrame make_frame(std::int64_t timestamp_ns,
                                        std::uint8_t pixel_value) {
     auto pixels = std::make_shared<std::vector<std::uint8_t>>(12, pixel_value);
     mosas::runtime::CameraFrame frame{};
-    frame.timestamp_ns = timestamp_ns;
+    frame.trigger_event.exposure_start_ns = timestamp_ns;
     frame.image.owner = pixels;
     frame.image.data = pixels->data();
     frame.image.data_size_bytes = pixels->size();
@@ -164,15 +164,14 @@ int verify_initialization_logging() {
     outputs.video = std::move(video);
     outputs.logger = std::move(logger);
     auto dependencies = test::mapped_dependencies();
-    dependencies.flight_state_estimator =
-        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>();
+    dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(
+        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(), 32);
     dependencies.vision_detector = std::make_unique<test::FakeVisionDetector>();
     dependencies.los_estimator = std::make_unique<test::FakeLosEstimator>();
     dependencies.los_rate_filter = std::make_unique<test::FakeLosRateFilter>();
     dependencies.guidance_law = std::make_unique<test::FakeGuidanceLaw>();
-    dependencies.monotonic_clock = std::make_unique<test::FakeClock>(kStartNs);
+    dependencies.monotonic_clock = std::make_unique<test::FakeClock>(kStartNs + 500 * kMs);
     runtime::RuntimeSupervisorConfig config;
-    config.history_capacity = 32;
     config.capture_queue_capacity = 4;
     config.output_queue_capacity = 4;
     runtime::RuntimeSupervisor supervisor(
@@ -295,14 +294,13 @@ int main() {
 
     auto dependencies = test::mapped_dependencies();
     dependencies.vision_detector = std::move(vision);
-    dependencies.flight_state_estimator = std::move(flight_state);
+    dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(std::move(flight_state), 8);
     dependencies.los_estimator = std::move(los);
     dependencies.los_rate_filter = std::move(rate_filter);
     dependencies.guidance_law = std::move(guidance);
-    dependencies.monotonic_clock = std::make_unique<test::FakeClock>(77);
+    dependencies.monotonic_clock = std::make_unique<test::FakeClock>(kImuLastNs);
 
     runtime::RuntimeSupervisorConfig config;
-    config.history_capacity = 8;
     config.capture_queue_capacity = 2;
     config.output_queue_capacity = 4;
     config.camera_intrinsics = {100.0, 100.0, 1.0, 1.0};
@@ -317,6 +315,21 @@ int main() {
         CHECK(!missing_dependencies.start());
         CHECK(missing_dependencies.last_error() ==
               "runtime dependencies are incomplete");
+    }
+
+    {
+        auto no_sync = test::mapped_dependencies();
+        no_sync.vision_detector = std::make_unique<test::FakeVisionDetector>();
+        no_sync.los_estimator = std::make_unique<test::FakeLosEstimator>();
+        no_sync.los_rate_filter = std::make_unique<test::FakeLosRateFilter>();
+        no_sync.guidance_law = std::make_unique<test::FakeGuidanceLaw>();
+        no_sync.monotonic_clock = std::make_unique<test::FakeClock>(kImuLastNs);
+        runtime::RuntimeSupervisor missing_sync(
+            std::make_unique<test::FakeImuSource>(std::vector<runtime::ImuAngularVelocitySample>{}),
+            std::make_unique<test::FakeCameraSource>(std::vector<runtime::CameraFrame>{}),
+            std::make_unique<test::FakeCommandSink>(), config, std::move(no_sync), {});
+        CHECK(!missing_sync.start());
+        CHECK(missing_sync.last_error() == "runtime dependencies are incomplete");
     }
 
     runtime::RuntimeSupervisor runtime(
@@ -379,8 +392,6 @@ int main() {
     CHECK_NEAR(last_imu_sample.acceleration.x, 1.0, 1e-12);
     CHECK_NEAR(last_imu_sample.acceleration.y, 2.0, 1e-12);
     CHECK_NEAR(last_imu_sample.angular_velocity.z, 0.03, 1e-12);
-    CHECK_NEAR(last_imu_sample.servo_control_p_normalized, 0.25, 1e-12);
-    CHECK_NEAR(last_imu_sample.servo_control_y_normalized, -0.5, 1e-12);
     camera_source_control->release();
 
     const auto command_deadline =
@@ -443,7 +454,7 @@ int main() {
                      });
     CHECK(valid_frame != published.end());
     CHECK(valid_frame->frame.source_frame_id == 1);
-    CHECK(valid_frame->frame.timestamp_ns == kFrameSecondNs);
+    CHECK(valid_frame->frame.time.monotonic_ns == kFrameSecondNs);
     CHECK(valid_frame->state.time.monotonic_ns == kFrameSecondNs);
     CHECK(valid_frame->vision.observation.valid);
     CHECK(valid_frame->guidance.command.valid);
@@ -586,7 +597,7 @@ int main() {
         for (const auto& frame : video_recorder_control->frames()) {
             if (frame.guidance.valid) {
                 CHECK(frame.frame.source_frame_id == 1);
-                CHECK(frame.frame.timestamp_ns == kFrameSecondNs);
+                CHECK(frame.frame.time.monotonic_ns == kFrameSecondNs);
                 restarted_frame_seen = true;
             }
         }

@@ -12,19 +12,22 @@ int main() {
     using namespace mosas; using namespace dart_sim_transport;
     app::AppConfig original;std::string error;
     CHECK(app::AppConfigLoader::load(std::filesystem::path(MOSAS_SOURCE_DIR)/"config/mosas_guidance.conf",&original,&error));
-    CameraInfo camera;camera.width=640;camera.height=480;camera.stride=1920;camera.camera_hz=120;camera.imu_hz=original.imu.timing.frequency_hz;
+    CameraInfo camera;camera.width=640;camera.height=480;camera.stride=1920;camera.camera_hz=120;camera.imu_hz=200;
     camera.fx=486.244430986463;camera.fy=486.544705399672;camera.cx=308.810501121211;camera.cy=244.693205492819;
     ServerSnapshot good{101,0,Session{0,Phase::ready,3},camera};
     app::validate_simulation_metadata(original,good);
     auto bad=good;bad.camera.width=320;CHECK(rejects(original,bad,"width"));
     bad=good;bad.camera.height=240;CHECK(rejects(original,bad,"height"));
     for(const auto pair : {std::make_pair(&CameraInfo::camera_hz,"camera_hz"),
-                          std::make_pair(&CameraInfo::imu_hz,"imu_hz"),
                           std::make_pair(&CameraInfo::fx,"fx"),std::make_pair(&CameraInfo::fy,"fy"),
                           std::make_pair(&CameraInfo::cx,"cx"),std::make_pair(&CameraInfo::cy,"cy")}) {
         bad=good;bad.camera.*pair.first+=1;CHECK(rejects(original,bad,pair.second));
         bad=good;bad.camera.*pair.first=std::numeric_limits<double>::quiet_NaN();CHECK(rejects(original,bad,pair.second));
     }
+    for (double hz : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+        bad=good;bad.camera.imu_hz=hz;CHECK(rejects(original,bad,"imu_hz"));
+    }
+    bad=good;bad.camera.imu_hz=137;app::validate_simulation_metadata(original,bad);
     bad=good;bad.camera.fx+=0.0001;app::validate_simulation_metadata(original,bad);
     bad=good;bad.camera.fx+=0.001;CHECK(rejects(original,bad,"fx"));
     bad=good;bad.camera.R_S_from_C={0,-1,0,1,0,0,0,0,1};CHECK(rejects(original,bad,"rotation"));

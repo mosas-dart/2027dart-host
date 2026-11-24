@@ -15,7 +15,7 @@ void SimulationImuSource::stop()noexcept{session_->stop();}
 void SimulationImuSource::cancel()noexcept{session_->cancel();}
 runtime::ImuSourceDiagnostics SimulationImuSource::diagnostics()const noexcept{return session_->imu_diagnostics();}
 SimulationCameraSource::SimulationCameraSource(std::shared_ptr<SimulationSession> session,std::int64_t budget):session_(std::move(session)),budget_(budget){if(budget<=0)throw std::invalid_argument("nonpositive simulation sync budget");}
-runtime::SourceResult SimulationCameraSource::configure(const runtime::CameraCaptureConfig& config){if(config.mode!=runtime::CameraCaptureMode::free_run)return {runtime::SourceStatus::fatal,"simulation camera is free-run"};return status(*session_);}
+runtime::SourceResult SimulationCameraSource::configure(){return status(*session_);}
 runtime::SourceResult SimulationCameraSource::capture(runtime::CameraFrame* frame){
     if(!frame)return {runtime::SourceStatus::fatal,"null camera frame"};
     auto deadline=std::chrono::steady_clock::now()+100ms;
@@ -29,8 +29,10 @@ runtime::SourceResult SimulationCameraSource::capture(runtime::CameraFrame* fram
                 auto watermark=session_->processed_state();
                 if(watermark && watermark->attitude.valid && watermark->time.source==domain::TimestampSource::simulation && watermark->time.monotonic_ns>=t){
                     auto image=std::make_shared<dart_sim_transport::Image>(std::get<dart_sim_transport::Image>(std::move(pending_->payload)));
-                    frame->timestamp_ns=t;frame->received_timestamp_ns=session_->now_ns();frame->source_frame_id=pending_->header.sequence;
-                    frame->timestamp_source=runtime::CameraTimestampSource::simulation;frame->sensor_time=domain::make_simulation_time(t);
+                    frame->source_frame_id=pending_->header.sequence;
+                    frame->trigger_event={};
+                    frame->trigger_event.hw_frame_cnt=session_->remember_camera_time(t);
+                    frame->time={};
                     frame->image={image,image->pixels.data(),image->pixels.size(),static_cast<int>(image->width),static_cast<int>(image->height),image->stride,domain::PixelFormat::rgb8};
                     pending_.reset();return {runtime::SourceStatus::ok,{}};
                 }

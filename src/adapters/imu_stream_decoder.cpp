@@ -1,10 +1,7 @@
 #include <mosas/adapters/imu_stream_decoder.hpp>
 
-#include <mosas/domain/imu_time_model.hpp>
-
 #include <serial_package/serial_protocol.hpp>
 
-#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
@@ -12,6 +9,12 @@
 namespace mosas::app {
 namespace {
 
+constexpr std::array<std::uint8_t, 2> kImuFrameHeader{0x55, 0xAA};
+constexpr std::array<std::uint8_t, 2> kImuFrameTrailer{0x0D, 0x0A};
+constexpr std::size_t kImuFrameTrailerOffset =
+    serial_package::kImuFrameSize - kImuFrameTrailer.size();
+
+/** @brief 时间戳相加时饱和到可表示范围，避免有符号溢出。 */
 runtime::TimestampNs saturating_add(runtime::TimestampNs left,
                                     runtime::TimestampNs right) noexcept {
     if (right > 0 &&
@@ -28,28 +31,21 @@ runtime::TimestampNs saturating_add(runtime::TimestampNs left,
 }  // namespace
 
 ImuStreamDecoder::ImuStreamDecoder(
-    runtime::TimestampNs wire_byte_period_ns,
-    runtime::TimestampNs measurement_latency_ns, std::size_t output_capacity,
-    domain::SequenceTimeConfig timing)
-    : wire_byte_period_ns_(wire_byte_period_ns),
-      measurement_latency_ns_(measurement_latency_ns),
-      output_queue_(output_capacity), timeline_(timing) {}
+    runtime::TimestampNs wire_byte_period_ns, std::size_t output_capacity)
+    : wire_byte_period_ns_(wire_byte_period_ns), output_queue_(output_capacity) {}
 
-void ImuStreamDecoder::reset(runtime::TimestampNs now_ns) noexcept {
+void ImuStreamDecoder::reset() noexcept {
     clear_buffer();
     output_queue_.reset();
     has_chunk_sequence_ = false;
     expected_chunk_sequence_ = 0;
-    imu_sequence_.reset();
-    previous_sample_sequence_.reset();
-    timeline_.start(now_ns - measurement_latency_ns_);
     parse_error_count_.store(0, std::memory_order_relaxed);
     sequence_gap_count_.store(0, std::memory_order_relaxed);
     crc_error_count_.store(0, std::memory_order_relaxed);
     dropped_sample_count_.store(0, std::memory_order_relaxed);
 }
 
-void ImuStreamDecoder::consume(const runtime::RawSerialChunk& chunk, runtime::TimestampNs now_ns) noexcept {
+void ImuStreamDecoder::consume(const runtime::RawSerialChunk& chunk) noexcept {
     if (chunk.size == 0 || chunk.size > chunk.bytes.size() ||
         chunk.first_byte_timestamp_ns < 0) {
         parse_error_count_.fetch_add(1, std::memory_order_relaxed);
@@ -82,32 +78,19 @@ void ImuStreamDecoder::consume(const runtime::RawSerialChunk& chunk, runtime::Ti
                 buffer_.data(), serial_package::kImuFrameSize, &values,
                 nullptr)) {
             parse_error_count_.fetch_add(1, std::memory_order_relaxed);
-            const bool intact_boundary = buffer_[27] == 0x0D && buffer_[28] == 0x0A;
-            if (intact_boundary) crc_error_count_.fetch_add(1, std::memory_order_relaxed);
+            // align_buffer 已确认帧头；帧尾也完整时，解码失败只能是 CRC 错误。
+            const bool has_valid_trailer =
+                buffer_[kImuFrameTrailerOffset] == kImuFrameTrailer[0] &&
+                buffer_[kImuFrameTrailerOffset + 1] == kImuFrameTrailer[1];
+            if (has_valid_trailer) {
+                crc_error_count_.fetch_add(1, std::memory_order_relaxed);
+            }
             discard_prefix(1);
             continue;
         }
-        const auto sequence = imu_sequence_.push(values.imu_index);
-        if (!sequence) {
-            timeline_.sequence_error();
-            discard_prefix(serial_package::kImuFrameSize);
-            continue;
-        }
-        if (previous_sample_sequence_ && *sequence - *previous_sample_sequence_ > 1) {
-            timeline_.missing(*sequence - *previous_sample_sequence_ - 1);
-        }
-        previous_sample_sequence_ = *sequence;
-        const auto receive = domain::estimate_imu_sample_time(
-            buffer_first_timestamp_ns_, measurement_latency_ns_);
-        const auto stamp = timeline_.observe(*sequence, receive.monotonic_ns,
-            receive.monotonic_ns, now_ns - measurement_latency_ns_);
-        if (!stamp) {
-            if (receive.monotonic_ns < 0) parse_error_count_.fetch_add(1, std::memory_order_relaxed);
-            discard_prefix(serial_package::kImuFrameSize);
-            continue;
-        }
+
         runtime::ImuAngularVelocitySample sample{
-            stamp->timestamp_ns,
+            buffer_first_timestamp_ns_,
             {values.acceleration_x_mps2, values.acceleration_y_mps2,
              values.acceleration_z_mps2},
             {values.angular_velocity_x_rad_s,
@@ -115,17 +98,11 @@ void ImuStreamDecoder::consume(const runtime::RawSerialChunk& chunk, runtime::Ti
              values.angular_velocity_z_rad_s},
             values.servo_control_p_normalized,
             values.servo_control_y_normalized};
-        sample.sensor_time = receive;
-        sample.sensor_time->source = domain::TimestampSource::sequence_fixed_period;
-        sample.sensor_time->source_time_ns = receive.monotonic_ns;
-        sample.sensor_time->monotonic_ns = stamp->timestamp_ns;
-        sample.acquisition_epoch = stamp->epoch;
-        sample.sample_sequence = *sequence;
         sample.outer_loop_y_rad_s = values.outer_loop_y_rad_s;
         sample.outer_loop_p_rad_s = values.outer_loop_p_rad_s;
         sample.imu_index = values.imu_index;
+        sample.last_trig_seq = values.last_trig_seq;
         sample.trigger_flag = values.trigger_flag;
-        sample.received_timestamp_ns = buffer_first_timestamp_ns_;
         if (!publish(sample)) {
             dropped_sample_count_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -177,7 +154,8 @@ void ImuStreamDecoder::align_buffer() noexcept {
 
     std::size_t header_offset = buffered_size_;
     for (std::size_t index = 0; index + 1 < buffered_size_; ++index) {
-        if (buffer_[index] == 0x55 && buffer_[index + 1] == 0xAA) {
+        if (buffer_[index] == kImuFrameHeader[0] &&
+            buffer_[index + 1] == kImuFrameHeader[1]) {
             header_offset = index;
             break;
         }
@@ -190,9 +168,11 @@ void ImuStreamDecoder::align_buffer() noexcept {
         return;
     }
 
-    const std::size_t keep = buffer_[buffered_size_ - 1] == 0x55 ? 1 : 0;
-    if (buffered_size_ > keep) {
-        discard_prefix(buffered_size_ - keep);
+    // 最后一个字节可能是跨接收块帧头的起点，留给下次追加后匹配。
+    const std::size_t partial_header_size =
+        buffer_[buffered_size_ - 1] == kImuFrameHeader[0] ? 1 : 0;
+    if (buffered_size_ > partial_header_size) {
+        discard_prefix(buffered_size_ - partial_header_size);
     }
 }
 

@@ -26,8 +26,6 @@ function(configure_mosas_target target)
 endfunction()
 
 add_library(mosas_contract_core STATIC
-    src/domain/imu_time_model.cpp
-    src/domain/sequence_time.cpp
     src/runtime/clock.cpp
     src/runtime/frame_timing.cpp
     src/serial_package/serial_protocol.cpp
@@ -72,8 +70,6 @@ configure_mosas_target(mosas_guidance)
 add_library(mosas_runtime STATIC
     src/runtime/attitude_estimator.cpp
     src/runtime/legacy_flight_state_adapter.cpp
-    src/runtime/attitude_history.cpp
-    src/runtime/imu_angular_velocity_history.cpp
     src/runtime/async_info_logger.cpp
     src/runtime/command_output.cpp
     src/runtime/frame_pipeline.cpp
@@ -131,8 +127,6 @@ endif()
 if(MOSAS_BUILD_APPLICATION OR MOSAS_BUILD_OPENCV_ADAPTERS)
     add_library(mosas_app_core STATIC
         src/app/app_config.cpp
-        src/app/camera_imu_sync_session.cpp
-        src/app/camera_imu_sync_sources.cpp
         src/app/config_parsing.cpp
         src/simulation/simulation_config.cpp
         src/app/default_guidance_algorithms.cpp
@@ -150,6 +144,7 @@ if(MOSAS_BUILD_SIMULATION_APPLICATION)
     add_library(mosas_simulation STATIC
         src/simulation/simulation_session.cpp
         src/simulation/simulation_sources.cpp
+        src/simulation/simulation_sync_engine.cpp
         src/simulation/simulation_command_sink.cpp
         src/simulation/simulation_vision_audit.cpp
         src/simulation/simulation_audit.cpp
@@ -260,11 +255,9 @@ if(MOSAS_BUILD_WIRELESS)
     target_link_libraries(mosas_app PUBLIC mosas_wireless)
 endif()
 
-foreach(application mosas_guidance_app mosas_sync_calibration_app)
-    add_executable(${application} main/${application}.cpp)
-    configure_mosas_target(${application})
-    target_link_libraries(${application} PRIVATE mosas_app)
-endforeach()
+add_executable(mosas_guidance_app main/mosas_guidance_app.cpp)
+configure_mosas_target(mosas_guidance_app)
+target_link_libraries(mosas_guidance_app PRIVATE mosas_app)
 
 set(MOSAS_INSTALL_TARGETS
     mosas_contract_core
@@ -277,7 +270,6 @@ set(MOSAS_INSTALL_TARGETS
     mosas_app_core
     mosas_app
     mosas_guidance_app
-    mosas_sync_calibration_app
 )
 if(MOSAS_BUILD_WIRELESS)
     list(APPEND MOSAS_INSTALL_TARGETS
@@ -290,11 +282,10 @@ install(TARGETS ${MOSAS_INSTALL_TARGETS}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES config/mosas_guidance.conf config/mosas_sync_calibration.conf
+install(FILES config/mosas_guidance.conf
     DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/mosas
 )
-install(PROGRAMS scripts/run_guidance.sh scripts/run_sync_calibration.sh
-    scripts/calibrate_camera_imu_sync.py
+install(PROGRAMS scripts/run_guidance.sh
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES "${MOSAS_CAMERA_SDK_LIBRARY}"
@@ -303,15 +294,14 @@ install(FILES "${MOSAS_CAMERA_SDK_LIBRARY}"
 endif()  # MOSAS_BUILD_APPLICATION
 
 if(BUILD_TESTING)
-    # 仅部署 C++ 程序的主机无需安装离线 Python 分析依赖。
+    # 设备入口与安装测试仅在 Python 解释器可用时登记。
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        if(TARGET mosas_sync_calibration_app)
+        if(TARGET mosas_guidance_app)
             add_test(NAME device_application_entry_test
                 COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/device_application_entry_test.py
-                    $<TARGET_FILE:mosas_sync_calibration_app> $<TARGET_FILE:mosas_guidance_app>
-                    ${PROJECT_SOURCE_DIR}/config/mosas_guidance.conf
-                    ${PROJECT_SOURCE_DIR}/config/mosas_sync_calibration.conf)
+                    $<TARGET_FILE:mosas_guidance_app>
+                    ${PROJECT_SOURCE_DIR}/config/mosas_guidance.conf)
             set_tests_properties(device_application_entry_test PROPERTIES TIMEOUT 20)
             add_test(NAME device_application_install_test
                 COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/device_application_install_test.py
@@ -319,18 +309,9 @@ if(BUILD_TESTING)
             set_tests_properties(device_application_install_test PROPERTIES
                 TIMEOUT 60 RESOURCE_LOCK mosas_install_manifest)
         endif()
-        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy; import cv2"
-            RESULT_VARIABLE MOSAS_SYNC_PYTHON_AVAILABLE
-            OUTPUT_QUIET ERROR_QUIET)
-        if(MOSAS_SYNC_PYTHON_AVAILABLE EQUAL 0)
-            add_test(NAME camera_imu_sync_calibration_test
-                COMMAND ${Python3_EXECUTABLE} -B
-                    ${PROJECT_SOURCE_DIR}/tests/camera_imu_sync_calibration_test.py)
-            set_tests_properties(camera_imu_sync_calibration_test PROPERTIES TIMEOUT 60)
-        endif()
     endif()
     if(TARGET mosas_simulation)
-        foreach(test simulation_sources_test simulation_command_sink_test simulation_sync_test simulation_runner_test simulation_contract_test simulation_recording_test simulation_audit_test)
+        foreach(test simulation_sources_test simulation_command_sink_test simulation_sync_test simulation_runner_test simulation_contract_test simulation_recording_test simulation_audit_test simulation_time_test)
             add_executable(${test} tests/${test}.cpp)
             configure_mosas_target(${test})
             target_compile_definitions(${test} PRIVATE MOSAS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -364,18 +345,6 @@ if(BUILD_TESTING)
     add_test(NAME algorithm_port_contracts_test
         COMMAND algorithm_port_contracts_test)
 
-    add_executable(acquisition_pipeline_test tests/acquisition_pipeline_test.cpp)
-    configure_mosas_target(acquisition_pipeline_test)
-    target_include_directories(acquisition_pipeline_test PRIVATE src/runtime)
-    target_link_libraries(acquisition_pipeline_test PRIVATE mosas_runtime)
-    add_test(NAME acquisition_pipeline_test COMMAND acquisition_pipeline_test)
-    set_tests_properties(acquisition_pipeline_test PROPERTIES TIMEOUT 10)
-
-    add_executable(sequence_time_test tests/sequence_time_test.cpp)
-    configure_mosas_target(sequence_time_test)
-    target_link_libraries(sequence_time_test PRIVATE mosas_contract_core)
-    add_test(NAME sequence_time_test COMMAND sequence_time_test)
-
     add_executable(camera_time_test tests/camera_time_test.cpp)
     configure_mosas_target(camera_time_test)
     target_link_libraries(camera_time_test PRIVATE mosas_contract_core)
@@ -388,16 +357,16 @@ if(BUILD_TESTING)
 
     add_executable(test_hard_sync tests/test_hard_sync.cpp)
     configure_mosas_target(test_hard_sync)
-    target_link_libraries(test_hard_sync PRIVATE mosas_hard_sync)
+    target_link_libraries(test_hard_sync PRIVATE mosas_runtime)
     add_test(NAME test_hard_sync COMMAND test_hard_sync)
 
-    add_executable(imu_time_model_test
-        tests/imu_time_model_test.cpp
+    add_executable(imu_stream_decoder_test
+        tests/imu_stream_decoder_test.cpp
         src/adapters/imu_stream_decoder.cpp
     )
-    configure_mosas_target(imu_time_model_test)
-    target_link_libraries(imu_time_model_test PRIVATE mosas_contract_core)
-    add_test(NAME imu_time_model_test COMMAND imu_time_model_test)
+    configure_mosas_target(imu_stream_decoder_test)
+    target_link_libraries(imu_stream_decoder_test PRIVATE mosas_contract_core)
+    add_test(NAME imu_stream_decoder_test COMMAND imu_stream_decoder_test)
 
     add_executable(raw_imu_receive_buffer_test
         tests/raw_imu_receive_buffer_test.cpp
@@ -537,15 +506,8 @@ if(BUILD_TESTING)
     target_include_directories(imu_pipeline_test PRIVATE
         ${PROJECT_SOURCE_DIR}/src/runtime
     )
-    target_link_libraries(imu_pipeline_test PRIVATE mosas_runtime)
+    target_link_libraries(imu_pipeline_test PRIVATE mosas_runtime mosas_guidance)
     add_test(NAME imu_pipeline_test COMMAND imu_pipeline_test)
-
-    add_executable(simulation_time_test tests/simulation_time_test.cpp
-        tests/fakes/fake_imu_source.cpp tests/fakes/fake_camera_source.cpp)
-    configure_mosas_target(simulation_time_test)
-    target_include_directories(simulation_time_test PRIVATE ${PROJECT_SOURCE_DIR}/src/runtime)
-    target_link_libraries(simulation_time_test PRIVATE mosas_runtime)
-    add_test(NAME simulation_time_test COMMAND simulation_time_test)
 
     if(MOSAS_BUILD_APPLICATION OR MOSAS_BUILD_OPENCV_ADAPTERS)
         add_executable(output_mapping_test tests/output_mapping_test.cpp)
@@ -569,19 +531,6 @@ if(BUILD_TESTING)
         add_test(NAME output_sink_diagnostics_test
             COMMAND output_sink_diagnostics_test)
 
-        add_executable(camera_imu_sync_capture_test tests/camera_imu_sync_capture_test.cpp)
-        configure_mosas_target(camera_imu_sync_capture_test)
-        target_include_directories(camera_imu_sync_capture_test PRIVATE ${PROJECT_SOURCE_DIR}/src/app)
-        target_link_libraries(camera_imu_sync_capture_test PRIVATE mosas_app_core)
-        add_test(NAME camera_imu_sync_capture_test COMMAND camera_imu_sync_capture_test)
-        set_tests_properties(camera_imu_sync_capture_test PROPERTIES TIMEOUT 15)
-
-        add_executable(camera_imu_sync_composition_test tests/camera_imu_sync_composition_test.cpp)
-        configure_mosas_target(camera_imu_sync_composition_test)
-        target_link_libraries(camera_imu_sync_composition_test PRIVATE mosas_app_core)
-        add_test(NAME camera_imu_sync_composition_test COMMAND camera_imu_sync_composition_test)
-        set_tests_properties(camera_imu_sync_composition_test PROPERTIES TIMEOUT 15)
-
         add_executable(mode_composition_test tests/mode_composition_test.cpp)
         configure_mosas_target(mode_composition_test)
         target_link_libraries(mode_composition_test PRIVATE mosas_app_core)
@@ -597,7 +546,7 @@ if(BUILD_TESTING)
         target_link_libraries(command_adapter_test PRIVATE mosas_app)
         add_test(NAME command_adapter_test COMMAND command_adapter_test)
 
-        foreach(test nori_sequence_time_test serial_sequence_time_test)
+        foreach(test nori_hard_trigger_test serial_imu_source_test)
             add_executable(${test} tests/${test}.cpp)
             configure_mosas_target(${test})
             target_link_libraries(${test} PRIVATE mosas_app)
@@ -652,7 +601,7 @@ if(BUILD_TESTING)
         add_test(NAME default_guidance_algorithms_test
             COMMAND default_guidance_algorithms_test)
     endif()
-    foreach(test runtime_supervisor_test runtime_supervisor_lifecycle_test runtime_output_isolation_test simulation_time_test)
+    foreach(test runtime_supervisor_test runtime_supervisor_lifecycle_test runtime_output_isolation_test)
         target_link_libraries(${test} PRIVATE mosas_guidance)
     endforeach()
 endif()

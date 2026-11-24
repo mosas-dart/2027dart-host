@@ -17,17 +17,6 @@ std::optional<TimestampNs> checked_add(TimestampNs left,
     return left + right;
 }
 
-std::optional<TimestampNs> checked_subtract(TimestampNs left,
-                                            TimestampNs right) noexcept {
-    if ((right < 0 &&
-         left > std::numeric_limits<TimestampNs>::max() + right) ||
-        (right > 0 &&
-         left < std::numeric_limits<TimestampNs>::min() + right)) {
-        return std::nullopt;
-    }
-    return left - right;
-}
-
 TimestampNs read_clock(clockid_t clock_id) noexcept {
     timespec time{};
     if (clock_gettime(clock_id, &time) != 0 || time.tv_sec < 0 ||
@@ -69,20 +58,6 @@ std::optional<TimestampNs> timeval_to_nanoseconds(
     const TimestampNs seconds_ns = seconds * 1'000'000'000;
     const TimestampNs microseconds_ns = microseconds * 1'000;
     return checked_add(seconds_ns, microseconds_ns);
-}
-
-std::optional<TimestampNs> realtime_to_monotonic(
-    TimestampNs source_ns, TimestampNs source_now_ns,
-    TimestampNs target_now_ns) noexcept {
-    if (source_ns < 0 || source_now_ns < 0 || target_now_ns < 0) {
-        return std::nullopt;
-    }
-
-    const auto offset = checked_subtract(source_ns, source_now_ns);
-    if (!offset.has_value()) {
-        return std::nullopt;
-    }
-    return checked_add(target_now_ns, offset.value());
 }
 
 }  // namespace mosas::runtime

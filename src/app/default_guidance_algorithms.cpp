@@ -5,7 +5,6 @@
 #include <mosas/guidance/pinhole_los_estimator.hpp>
 #include <mosas/guidance/inertial_angle_los_filter.hpp>
 #include <mosas/runtime/clock.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
 #include <mosas/vision/opencv_vision_detector.hpp>
 
 #include <memory>
@@ -18,9 +17,6 @@ runtime::RuntimeSupervisorDependencies make_default_guidance_algorithms(
     runtime::RuntimeSupervisorDependencies dependencies;
     dependencies.vision_detector =
         std::make_unique<vision::OpenCvVisionDetector>(config.vision_config);
-    dependencies.flight_state_estimator =
-        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(
-            config.attitude);
     dependencies.los_estimator =
         std::make_unique<guidance::PinholeLosEstimator>();
 

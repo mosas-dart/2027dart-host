@@ -37,8 +37,8 @@ int main() {
                             domain::PixelFormat::bgr8};
     domain::SensorTime time{};
     time.monotonic_ns = 123;
-    time.source = domain::TimestampSource::camera_sdk_capture;
-    time.quality = domain::TimestampQuality::calibrated;
+    time.source = domain::TimestampSource::hardware_sync;
+    time.quality = domain::TimestampQuality::estimated;
 
     test::FakeVisionDetector vision;
     domain::VisionDetection detection{};

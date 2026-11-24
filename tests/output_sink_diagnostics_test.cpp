@@ -118,6 +118,7 @@ mosas::domain::ImuKinematicSample make_imu_sample(std::int64_t timestamp) {
     sample.outer_loop_y_rad_s = -1.234;
     sample.outer_loop_p_rad_s = 2.345;
     sample.imu_index = UINT32_MAX;
+    sample.last_trig_seq = 0xCDEFu;
     sample.trigger_flag = 1;
     return sample;
 }
@@ -183,8 +184,8 @@ int main() {
         CHECK(header.find("sample_index,timestamp_ns,") == 0);
         CHECK(row.find("0,100,") == 0);
         CHECK(header.find(
-            "outer_loop_y_rad_s,outer_loop_p_rad_s,imu_index,trigger_flag") != std::string::npos);
-        CHECK(row.find(",0.25,-0.25,-1.234,2.345,4294967295,1") != std::string::npos);
+            "outer_loop_y_rad_s,outer_loop_p_rad_s,imu_index,trigger_flag,last_trig_seq") != std::string::npos);
+        CHECK(row.find(",0.25,-0.25,-1.234,2.345,4294967295,1,52719") != std::string::npos);
 
         CHECK(recorder.start());
         diagnostics = recorder.diagnostics();
@@ -193,7 +194,8 @@ int main() {
         CHECK(diagnostics.dropped_count == 0);
         CHECK(diagnostics.failure_count == 0);
         auto simulated = make_imu_sample(200);
-        simulated.imu_index.reset();
+        simulated.imu_index = 0;
+        simulated.last_trig_seq = 0;
         simulated.trigger_flag = 0;
         CHECK(recorder.try_record(simulated));
         recorder.stop();
@@ -206,7 +208,7 @@ int main() {
         std::ifstream restarted_csv(restarted_path);
         CHECK(std::getline(restarted_csv, header));
         CHECK(std::getline(restarted_csv, row));
-        CHECK(row.find(",-1.234,2.345,,0") != std::string::npos);
+        CHECK(row.find(",-1.234,2.345,0,0,0") != std::string::npos);
     }
 
     {

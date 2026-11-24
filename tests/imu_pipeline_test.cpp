@@ -3,6 +3,8 @@
 #include "test_support.hpp"
 
 #include <mosas/hard_sync/hard_sync_engine.hpp>
+#include <mosas/guidance/command_output_mapper.hpp>
+#include <mosas/runtime/legacy_flight_state_adapter.hpp>
 
 #include "imu_pipeline.hpp"
 #include "launch_generation_coordinator.hpp"
@@ -98,9 +100,103 @@ int main() {
     std::mutex fault_mutex;
     std::condition_variable fault_condition;
     std::string fault_message;
+    {
+        runtime::ImuAngularVelocitySample first{1, {0.0, 9.80665, 0.0}, {}, 0.0, 0.0};
+        first.imu_index = 9; first.last_trig_seq = 1; first.trigger_flag = 1;
+        auto duplicate = first; duplicate.acceleration.x = 123;
+        auto backward = first; backward.imu_index = 8;
+        auto next = first; next.imu_index = 10; next.trigger_flag = 0;
+        auto source = std::make_unique<test::FakeImuSource>(
+            std::vector<runtime::ImuAngularVelocitySample>{first, duplicate, backward, next});
+        auto* input = source.get();
+        hard_sync::HardSyncConfig config; config.trig_div = 8;
+        std::shared_ptr<hard_sync::IHardSyncEngine> engine = hard_sync::create_hard_sync_engine(
+            config, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
+        std::vector<std::pair<std::uint32_t, std::uint8_t>> recorded;
+        runtime::ImuPipelineCallbacks recording;
+        recording.stop_requested = [&] { return stop_requested.load(); };
+        recording.try_record_sample = [&](const domain::ImuKinematicSample& sample) {
+            std::lock_guard<std::mutex> lock(fault_mutex);
+            recorded.emplace_back(sample.imu_index, sample.trigger_flag);
+            fault_condition.notify_all(); return true;
+        };
+        runtime::ImuPipeline sequence_pipeline(std::move(source), engine, generation_coordinator, recording);
+        CHECK(sequence_pipeline.start_source().status == runtime::SourceStatus::ok);
+        sequence_pipeline.reset();
+        hard_sync::ImuSyncPacket packet; packet.acc_mps2[1] = 9.80665;
+        for (std::uint32_t i = 0; i <= 200; ++i) {
+            packet.imu_seq = 0U - 200U + i;
+            CHECK(engine->on_imu_packet(packet));
+        }
+        packet.imu_seq = 8; packet.last_trig_seq = 1;
+        CHECK(engine->on_imu_packet(packet));
+        CHECK(engine->align_camera_frame({0, false, 0, 0, 1'000'000'000, 0, 1'000'000'000}).status == hard_sync::AlignStatus::ok);
+        sequence_pipeline.start_worker(); input->release();
+        {
+            std::unique_lock<std::mutex> lock(fault_mutex);
+            CHECK(fault_condition.wait_for(lock, 1s, [&] { return recorded.size() >= 2; }));
+            CHECK((recorded == std::vector<std::pair<std::uint32_t, std::uint8_t>>{{9, 1}, {10, 0}}));
+        }
+        CHECK(sequence_pipeline.latest_state()->time.monotonic_ns == 1'002'000'000);
+        stop_requested = true;
+        sequence_pipeline.cancel_source(); sequence_pipeline.join_worker(); sequence_pipeline.stop_source();
+        stop_requested = false;
+    }
+    {
+        std::vector<runtime::ImuAngularVelocitySample> samples;
+        for (std::uint32_t seq = 0; seq <= 222; ++seq) {
+            runtime::ImuAngularVelocitySample sample{
+                static_cast<std::int64_t>(seq) * 1'000'000,
+                {seq <= 200 ? 0.0 : 40.0, seq <= 200 ? 9.80665 : 0.0, 0},
+                {}, 0, 0};
+            sample.imu_index = seq;
+            samples.push_back(sample);
+        }
+        auto source = std::make_unique<test::FakeImuSource>(samples);
+        auto* input = source.get();
+        auto engine = hard_sync::create_hard_sync_engine(
+            {}, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
+        runtime::ImuPipelineCallbacks launch_callbacks;
+        launch_callbacks.stop_requested = [&] { return stop_requested.load(); };
+        std::atomic<int> recorded{0};
+        launch_callbacks.try_record_sample = [&](const domain::ImuKinematicSample&) {
+            ++recorded;
+            return true;
+        };
+        runtime::ImuPipeline launch_pipeline(std::move(source), std::move(engine),
+                                              generation_coordinator, launch_callbacks);
+        CHECK(launch_pipeline.start_source().status == runtime::SourceStatus::ok);
+        launch_pipeline.reset();
+        launch_pipeline.start_worker();
+        input->release();
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (!launch_pipeline.latest_output_state().has_value() ||
+               launch_pipeline.latest_output_state()->launch.phase != domain::LaunchPhase::launched) {
+            CHECK(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        CHECK(!launch_pipeline.latest_state());
+        CHECK(recorded == 0);
+        domain::CommandOutputContext context;
+        context.generation = context.active_generation = generation_coordinator.current();
+        context.latest_state = launch_pipeline.latest_output_state();
+        context.output_enabled = true;
+        CHECK(!context.latest_state->time.is_valid());
+        CHECK(!context.latest_state->attitude.valid);
+        const auto command = guidance::CommandOutputMapper().map({}, context).command;
+        CHECK(command.launched && !command.target_found && !command.valid);
+        CHECK(command.overload_g.y == 0 && command.overload_g.z == 0);
+        stop_requested = true;
+        launch_pipeline.cancel_source();
+        launch_pipeline.join_worker();
+        launch_pipeline.stop_source();
+        launch_pipeline.reset();
+        CHECK(!launch_pipeline.latest_output_state());
+        stop_requested = false;
+    }
     auto bad_source = std::make_unique<test::FakeImuSource>(
         std::vector<runtime::ImuAngularVelocitySample>{
-            {-1, {0.0, 0.0, 9.80665}, {0.0, 0.0, 0.0}, 0.0, 0.0}});
+            {0, {std::numeric_limits<double>::quiet_NaN(), 0.0, 9.80665}, {}, 0.0, 0.0}});
     auto* bad_source_control = bad_source.get();
     runtime::ImuPipelineCallbacks callbacks;
     callbacks.stop_requested = [&] { return stop_requested.load(); };
@@ -116,7 +212,7 @@ int main() {
     };
     runtime::ImuPipeline pipeline(
         std::move(bad_source),
-        hard_sync::create_hard_sync_engine({}),
+        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>()),
         generation_coordinator, callbacks);
     CHECK(pipeline.start_source().status == runtime::SourceStatus::ok);
     pipeline.reset();
@@ -144,8 +240,8 @@ int main() {
     recording_sample.outer_loop_y_rad_s = -1.234;
     recording_sample.outer_loop_p_rad_s = 2.345;
     recording_sample.imu_index = UINT32_MAX;
-    recording_sample.trigger_flag = 1;
     recording_sample.last_trig_seq = 321;
+    recording_sample.trigger_flag = 1;
     auto recording_failure_source = std::make_unique<test::FakeImuSource>(
         std::vector<runtime::ImuAngularVelocitySample>{recording_sample});
     auto* recording_failure_source_control = recording_failure_source.get();
@@ -156,7 +252,7 @@ int main() {
     recording_failure_callbacks.try_record_sample =
         [&](const domain::ImuKinematicSample& sample) {
             recording_metadata_preserved = sample.imu_index == UINT32_MAX &&
-                sample.trigger_flag == 1 && sample.last_trig_seq == 321 &&
+                sample.last_trig_seq == 321 && sample.trigger_flag == 1 &&
                 sample.outer_loop_y_rad_s == -1.234 &&
                 sample.outer_loop_p_rad_s == 2.345 &&
                 sample.time.monotonic_ns == 17'000'000;
@@ -170,9 +266,9 @@ int main() {
         fault_condition.notify_all();
     };
     hard_sync::HardSyncConfig recording_config;
-    recording_config.enable_first_frame_check = false;
+    recording_config.trig_div = 8;
     std::shared_ptr<hard_sync::IHardSyncEngine> recording_engine =
-        hard_sync::create_hard_sync_engine(recording_config);
+        hard_sync::create_hard_sync_engine(recording_config, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
     runtime::ImuPipeline recording_failure_pipeline(
         std::move(recording_failure_source),
         recording_engine,
@@ -180,6 +276,12 @@ int main() {
     CHECK(recording_failure_pipeline.start_source().status ==
           runtime::SourceStatus::ok);
     recording_failure_pipeline.reset();
+    for (std::uint32_t i = 0; i <= 200; ++i) {
+        hard_sync::ImuSyncPacket packet;
+        packet.imu_seq = UINT32_MAX - 208U + i;
+        packet.acc_mps2[1] = 9.80665;
+        CHECK(recording_engine->on_imu_packet(packet));
+    }
     for (std::uint32_t i = 0; i < 7; ++i) {
         hard_sync::ImuSyncPacket packet;
         packet.imu_seq = UINT32_MAX - 7 + i;
@@ -188,7 +290,8 @@ int main() {
         recording_engine->on_imu_packet(packet);
     }
     hard_sync::CameraTriggerEvent first_frame;
-    first_frame.capture_time.monotonic_ns = 10'000'000;
+    first_frame.exposure_start_ns = 10'000'000;
+    first_frame.first_exposure_start_ns = 10'000'000;
     CHECK(recording_engine->align_camera_frame(first_frame).status == hard_sync::AlignStatus::ok);
     recording_failure_pipeline.start_worker();
     recording_failure_source_control->release();
@@ -207,8 +310,8 @@ int main() {
     CHECK(recorded_state->time.monotonic_ns == 17'000'000);
     CHECK(recorded_state->imu_sample.time.monotonic_ns == 17'000'000);
     CHECK(recorded_state->imu_sample.imu_index == UINT32_MAX);
-    CHECK(recorded_state->imu_sample.trigger_flag == 1);
     CHECK(recorded_state->imu_sample.last_trig_seq == 321);
+    CHECK(recorded_state->imu_sample.trigger_flag == 1);
     CHECK_NEAR(recorded_state->imu_sample.outer_loop_y_rad_s, -1.234, 1e-12);
     CHECK_NEAR(recorded_state->imu_sample.outer_loop_p_rad_s, 2.345, 1e-12);
 
@@ -229,7 +332,7 @@ int main() {
     };
     runtime::ImuPipeline blocked_pipeline(
         std::move(blocked_source),
-        hard_sync::create_hard_sync_engine({}),
+        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>()),
         generation_coordinator, std::move(blocked_callbacks));
     CHECK(blocked_pipeline.start_source().status == runtime::SourceStatus::ok);
     blocked_pipeline.reset();

@@ -40,7 +40,7 @@ int main() {
     };
     CHECK(load(base));
     CHECK(cfg.app.camera.width == 640 && cfg.app.camera.height == 480);
-    CHECK(cfg.app.camera.fps == 120 && cfg.app.imu.timing.frequency_hz == 1000);
+    CHECK(cfg.app.camera.fps == 120);
     CHECK(cfg.app.algorithms.attitude.launch_speed_mps == 16);
     CHECK(cfg.app.algorithms.attitude.launch_detection_mode == runtime::LaunchDetectionMode::two_stage);
     CHECK_NEAR(cfg.app.algorithms.los_filter.sigma_a, 8.0, 1e-12);
@@ -99,7 +99,6 @@ int main() {
                               "[guidance]\nlaunch_speed_mps=25\n", "[output]\nmode=debug\n"}) CHECK(!load(base + suffix));
     CHECK(cfg.app.algorithms.attitude.launch_speed_mps == 16); // Atomic on failure.
     fixture.change("mode=match", "mode=rtsp"); CHECK(!load(base));
-    fixture.change("mode=free_run", "mode=hardware_trigger"); CHECK(!load(base));
     fixture.change("matrix_m01=0", "matrix_m01=1"); CHECK(!load(base));
     fixture.change("match_window_duration_ms=4000", "match_window_duration_ms=20000"); CHECK(!load(base));
     fixture.change("launch_speed_mps=16", "launch_speed_mps=17"); CHECK(load(base));

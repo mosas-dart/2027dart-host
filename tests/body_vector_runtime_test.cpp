@@ -61,7 +61,7 @@ private:
 mosas::runtime::CameraFrame make_frame(std::int64_t timestamp) {
     auto pixels = std::make_shared<std::vector<std::uint8_t>>(3, 0);
     mosas::runtime::CameraFrame frame;
-    frame.timestamp_ns = timestamp;
+    frame.trigger_event.exposure_start_ns = timestamp;
     frame.image.owner = pixels;
     frame.image.data = pixels->data();
     frame.image.data_size_bytes = pixels->size();
@@ -122,8 +122,8 @@ int verify_dynamic_speed(mosas::runtime::LaunchDetectionMode mode) {
     runtime::AttitudeEstimatorConfig estimator_config;
     estimator_config.launch_detection_mode = mode;
     estimator_config.launch_speed_mps = 16.0;
-    dependencies.flight_state_estimator =
-        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(estimator_config);
+    dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(
+        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(estimator_config), 256);
     dependencies.vision_detector = std::move(vision);
     dependencies.los_estimator = std::move(los);
     dependencies.los_rate_filter = std::move(rate);
@@ -200,13 +200,13 @@ int verify_hard_sync_time() {
     using namespace mosas;
     constexpr std::int64_t origin = 1'000'000'000;
     std::vector<runtime::ImuAngularVelocitySample> samples;
-    for (std::uint32_t seq = 0; seq <= 40; ++seq) {
+    // 先完成 200 ms 静止确认；-23..-3 ms 连续加速，原估计器在 -3 ms 确认且不回溯。
+    for (int seq = -224; seq <= 40; ++seq) {
         runtime::ImuAngularVelocitySample sample{
             origin + 500'000'000 + seq * 1'000'000, {0.0, 9.80665, 0.0}, {}, 0.0, 0.0};
-        if (seq == 4 || seq == 5) sample.acceleration.x = 40.0;
-        sample.imu_index = seq;
-        sample.last_trig_seq = seq / 8;
-        sample.trigger_flag = 1;
+        if (seq >= -23 && seq <= -3) sample.acceleration.x = 40.0;
+        sample.imu_index = static_cast<std::uint32_t>(seq);
+        sample.last_trig_seq = seq < 8 ? 0 : seq / 8;
         sample.received_timestamp_ns = origin + seq * 1'000'000 + 10'000'000 + (seq % 8) * 1'000'000;
         samples.push_back(sample);
     }
@@ -217,10 +217,11 @@ int verify_hard_sync_time() {
                                            origin + 24'500'000};
     for (unsigned i = 0; i < exposures.size(); ++i) {
         auto frame = make_frame(i == 0 ? -1 : 9'000'000'000);
-        frame.received_timestamp_ns = origin + (i + 1) * 8'000'000 + 13'000'000 + i * 1'000'000;
+        const auto received_ns = origin + (i + 1) * 8'000'000 + 13'000'000 + i * 1'000'000;
         frame.trigger_event = hard_sync::CameraTriggerEvent{
-            65535 + i, false, exposures[i], frame.received_timestamp_ns / 1e6,
-            {i == 0 ? origin + 8'000'000 : 9'000'000'000}};
+            65535 + i, false, exposures[i], received_ns / 1e6,
+            i == 0 ? origin + 8'000'000 : 9'000'000'000,
+            65535, origin + 8'000'000};
         frames.push_back(frame);
     }
     auto imu = std::make_unique<test::FakeImuSource>(samples);
@@ -236,17 +237,16 @@ int verify_hard_sync_time() {
     auto rate = std::make_unique<test::FakeLosRateFilter>();
     auto* rate_control = rate.get();
     auto dependencies = test::mapped_dependencies();
-    // 硬触发配置不能误选默认的软件估计器。
-    dependencies.flight_state_estimator =
-        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>();
+    hard_sync::HardSyncConfig sync_config;
+    sync_config.trig_div = 8;
+    dependencies.hard_sync_engine = hard_sync::create_hard_sync_engine(
+        sync_config, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
     dependencies.monotonic_clock = std::make_unique<test::FakeClock>(origin + 40'000'000);
     dependencies.vision_detector = std::move(vision);
     dependencies.los_estimator = std::move(los);
     dependencies.los_rate_filter = std::move(rate);
     dependencies.guidance_law = std::make_unique<guidance::BallisticPngGuidance>();
     runtime::RuntimeSupervisorConfig config;
-    config.camera_capture.mode = runtime::CameraCaptureMode::hardware_trigger;
-    config.hard_sync.t_net_ms = 3.0;
     config.capture_queue_capacity = config.output_queue_capacity = 3;
     auto video = std::make_unique<CapturingVideoRecorder>();
     auto* video_control = video.get();
@@ -279,7 +279,7 @@ int verify_hard_sync_time() {
     }
     auto next_sample = samples.back();
     next_sample.imu_index = 41;
-    next_sample.timestamp_ns += 1'000'000;
+    next_sample.received_timestamp_ns += 1'000'000;
     imu_control->push(next_sample);
     while (!runtime.latest_state() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
@@ -287,7 +287,7 @@ int verify_hard_sync_time() {
     CHECK(runtime.latest_state()->time.monotonic_ns == origin + 41'000'000);
     CHECK(runtime.latest_state()->imu_sample.time.monotonic_ns == origin + 41'000'000);
     CHECK(runtime.latest_state()->attitude.time.monotonic_ns == origin + 41'000'000);
-    CHECK(runtime.latest_state()->launch.transition_time.monotonic_ns == origin + 5'000'000);
+    CHECK(runtime.latest_state()->launch.transition_time.monotonic_ns == origin - 3'000'000);
     runtime.stop();
     CHECK(!runtime.faulted());
     const auto recorded = video_control->frames();
@@ -296,8 +296,8 @@ int verify_hard_sync_time() {
     CHECK(submitted.size() == targets.size());
     CHECK(rate_control->inputs().size() == targets.size());
     for (unsigned i = 0; i < targets.size(); ++i) {
-        CHECK(recorded[i].frame.timestamp_ns == targets[i]);
-        CHECK(recorded[i].frame.sensor_time->source == domain::TimestampSource::hardware_sync);
+        CHECK(recorded[i].frame.time.monotonic_ns == targets[i]);
+        CHECK(recorded[i].frame.time.source == domain::TimestampSource::hardware_sync);
         CHECK(recorded[i].vision_detection.observation.time.monotonic_ns == targets[i]);
         CHECK(recorded[i].flight_state.time.monotonic_ns == targets[i]);
         CHECK(recorded[i].flight_state.attitude.time.monotonic_ns == targets[i]);
@@ -340,7 +340,7 @@ int main() {
     auto los = std::make_unique<test::FakeLosEstimator>();
     auto *los_control = los.get();
     auto dependencies = test::mapped_dependencies();
-    dependencies.flight_state_estimator = std::move(flight);
+    dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(std::move(flight), 128);
     dependencies.vision_detector = std::move(vision);
     dependencies.los_estimator = std::move(los);
     guidance::InertialAngleLosFilterConfig filter_config;
@@ -352,8 +352,8 @@ int main() {
     dependencies.monotonic_clock = std::make_unique<test::FakeClock>(1'800'000'000);
     runtime::RuntimeSupervisorConfig config;
     config.capture_queue_capacity = 16;
+    config.max_camera_future_ns = 200'000'000;
     config.output_queue_capacity = 16;
-    config.history_capacity = 128;
     auto video = std::make_unique<CapturingVideoRecorder>();
     auto* video_control = video.get();
     runtime::RuntimeOutputPorts outputs;

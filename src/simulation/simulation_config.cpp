@@ -56,8 +56,6 @@ bool SimulationConfigLoader::load(const std::filesystem::path& path,
     const auto parent = std::filesystem::absolute(path).parent_path();
     loaded.app_config_path = (parent / app_path).lexically_normal();
     if (!AppConfigLoader::load(loaded.app_config_path, &loaded.app, error)) return false;
-    if (loaded.app.camera.capture_mode != runtime::CameraCaptureMode::free_run)
-        return fail_global(path, "仿真相机仅支持 free_run", error);
     if (loaded.app.output.mode != output::OutputMode::debug &&
         loaded.app.output.mode != output::OutputMode::match)
         return fail_global(path, "仿真内录要求原配置 output.mode=debug|match", error);

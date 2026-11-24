@@ -87,10 +87,7 @@ int runtime_exposure_age() {
         cv::Mat image = cv::Mat::zeros(40, 40, CV_8UC3);
         cv::rectangle(image, {10, 10, 20, 20}, {0, 255, 0}, cv::FILLED);
         runtime::CameraFrame frame;
-        frame.timestamp_ns = ms * 1'000'000LL;
-        frame.received_timestamp_ns = frame.timestamp_ns; // 接收校验通过，但发送时图像已旧。
-        frame.sensor_time = command_test_time(frame.timestamp_ns);
-        frame.timestamp_source = runtime::CameraTimestampSource::sdk_monotonic;
+        frame.trigger_event.exposure_start_ns = ms * 1'000'000LL;
         CHECK(vision::assign_bgr8_mat(&frame.image, std::move(image)));
         frames.push_back(std::move(frame));
     }
@@ -99,8 +96,27 @@ int runtime_exposure_age() {
     auto dependencies = app::make_default_guidance_algorithms({});
     auto flight = std::make_unique<FakeFlightStateEstimator>();
     auto* set_flight = flight.get();
-    dependencies.flight_state_estimator = std::move(flight);
-    dependencies.monotonic_clock = std::make_unique<FakeClock>(230'000'000);
+    dependencies.hard_sync_engine = std::make_shared<EstimatorSyncEngine>(std::move(flight), 256);
+    auto clock = std::make_unique<FakeClock>(120'000'000);
+    class DelayedVision final : public ports::IVisionDetector {
+    public:
+        DelayedVision(std::unique_ptr<ports::IVisionDetector> detector, FakeClock& clock)
+            : detector_(std::move(detector)), clock_(clock) {}
+        domain::VisionDetection detect(const domain::ImageView& image, std::uint64_t id,
+                                      const domain::SensorTime& time) override {
+            auto result = detector_->detect(image, id, time);
+            // 第二帧通过采集时有效性检查后，模拟识别处理消耗的时间。
+            if (++count_ == 2) clock_.set(230'000'000);
+            return result;
+        }
+        void reset() noexcept override { detector_->reset(); count_ = 0; }
+    private:
+        std::unique_ptr<ports::IVisionDetector> detector_;
+        FakeClock& clock_;
+        unsigned count_ = 0;
+    };
+    dependencies.vision_detector = std::make_unique<DelayedVision>(std::move(dependencies.vision_detector), *clock);
+    dependencies.monotonic_clock = std::move(clock);
     app::CommandAppConfig command;
     command.send_rate_hz = 1000;
     std::ostringstream errors;
@@ -188,7 +204,7 @@ int quantized_output() {
         request.source_frame_id = ++index;
         runtime::ProcessedFrame frame;
         frame.frame.source_frame_id = request.source_frame_id;
-        frame.frame.timestamp_ns = request.source_time.monotonic_ns;
+        frame.frame.time = request.source_time;
         frame.pending_command_emission = sink.track_emission(request);
         const auto receipt = frame.pending_command_emission;
         CHECK(dispatcher.enqueue(frame));

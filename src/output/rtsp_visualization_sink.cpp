@@ -75,7 +75,7 @@ bool RtspVisualizationSink::publish(const runtime::ProcessedFrame& frame) {
         } else {
             effective_frame->copyTo(rtsp_frame_);
         }
-        if (!streamer->send_bgr(rtsp_frame_, frame.frame.timestamp_ns, &error)) {
+        if (!streamer->send_bgr(rtsp_frame_, frame.frame.time.monotonic_ns, &error)) {
             return fail(error.empty() ? "failed to send RTSP frame"
                                       : std::move(error));
         }
