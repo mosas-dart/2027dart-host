@@ -64,17 +64,13 @@ struct SinkDiagnostics {
 ## 2. 时间戳契约
 
 ```cpp
-enum class ClockDomain { unknown, monotonic, realtime, device };
+enum class ClockDomain { unknown, monotonic, simulation };
 enum class TimestampSource {
     unknown,
-    camera_sdk_capture,
-    host_callback_receive,
-    imu_uart_receive_estimate,
-    sequence_fixed_period,
     hardware_sync,
     simulation,
 };
-enum class TimestampQuality { unknown, estimated, calibrated, hardware_synchronized };
+enum class TimestampQuality { unknown, estimated, hardware_synchronized, simulation };
 
 struct SensorTime {
     std::int64_t monotonic_ns;   // runtime 唯一比较/插值/deadline 轴；无效为 -1
@@ -85,36 +81,17 @@ struct SensorTime {
     TimestampQuality quality;
 };
 
-struct RawSdkTime {
-    std::int64_t seconds;
-    std::int64_t microseconds;
-    ClockDomain configured_domain;
-};
-struct TimeConversion {
-    bool valid;
-    SensorTime time;
-    std::uint32_t error_code;
-};
-struct SyncDiagnostics {
-    TimestampQuality quality;
-    ClockDomain camera_domain;
-    std::int64_t camera_offset_ns;
-    std::int64_t camera_bias_ns;
-    std::int64_t imu_latency_compensation_ns;
-    std::int64_t estimated_uncertainty_ns;
-    std::uint64_t rejected_timestamp_count;
-};
 ```
 
 规则：
 
 1. 运行时比较、历史查询、滤波 `dt` 和 deadline 全用 `monotonic_ns`。
 2. `CLOCK_REALTIME` 仅作为日志/会话时间；格式化事件可带 `wall_time_ns`，不得用于控制耗时。
-3. 自由采集保留 SDK `Frame_Time` 转换值；硬触发通过 `trigger_event.capture_time` 传递 SDK `buffer.timestamp` 的单调曝光开始时间，必须具备 `MONOTONIC + SOE` 标志；对齐前 `timestamp_ns=-1`，无有效 SDK 时间时不回退到 `Frame_Time` 或接收时间。
-4. 自由采集的串口 IMU 根据接收估算基线及采样频率建立序号时间轴，相机使用自己的 `sequence_fixed_period` 时间。硬触发以首个匹配到触发沿的 SDK 曝光开始时间 `T0` 及其 IMU 序号 `n0` 建立统一时间轴 `T(n) = T0 + (n - n0) * 1 ms`，默认触发到曝光延迟为 0；串口接收时间和测量延迟补偿不决定此基线。首帧前 IMU 仅内部标定和积分，不发布状态或记录临时时间。硬触发相机仅使用 `IHardSyncEngine` 返回的曝光中点 `SensorTime`，后续 SDK 时间不调整基线，也不得按相机帧率重建或用接收时间替代。
-5. 启动时通过稳定观察窗口建立基线与同步屏障；发射前发生未知失步可重新同步并重置跨时间段状态；发射后时间轴基线与周期锁定，时间异常只记入诊断，不触发重锚或清零，既有陈旧输入与 I/O 保护仍由其自身机制判定。
-6. 队列积压、串口未知失步、时钟域不明都会降低时间质量或使样本不可用；不根据接收时间猜测补号。
-7. 自由采集相机固定序号时钟的候选基线、接收观察、当前及启动时间均使用同一个 bias 平移，禁止仅补偿基线或仅补偿接收时间。`sensor_time.source_time_ns` 保留未补偿的 SDK 单调转换值，帧的 `received_timestamp_ns` 保留原始主机接收时间。固定补偿不进入失步残差、不改变预热时长；原有未来／过旧保护仍使用原始接收时间。负时间和有符号溢出必须拒绝，不做饱和修补。
+3. 正式采集只有硬触发。`trigger_event.exposure_start_ns` 传递 SDK `buffer.timestamp` 的单调曝光开始时间，必须具备 `MONOTONIC + SOE` 标志；对齐前 `CameraFrame::time` 无效，不回退到 `Frame_Time` 或接收时间。
+4. callback 在图像入队前保存第一张有效曝光的 SDK 帧号和曝光开始时间 `T0`，对应 trigger=1 的 IMU 序号 `n0`；引擎据此建立 `T(n) = T0 + (n - n0) * 1 ms`。曝光中点再加半曝光时长和 `dt_cal_ms`；后续 SDK 时间和主机接收时间不调整基线。首帧前 IMU 继续内部标定和积分，仅向发送端提供发射状态，不发布或记录临时时间。
+5. 原始 IMU 输入没有采样时间。相机对齐后的时间只保存于 `CameraFrame::time`，下游观测、状态、命令和记录共用。发射时刻由引擎输出完整 `SensorTime`，不在流水线补标签或回退到当前时间。
+6. 软件采样时钟、预热/稳定屏障、固定相机偏置和 UART 测量延迟估算均已删除，旧配置拒绝加载。停止 trigger 只清触发表和帧号锁定，显式重置才清除 SDK 基线。
+7. 仿真时间关联、估计和插值仅在仿真层完成，输出保留仿真来源，不填充硬件时间字段。帧龄使用已有注入时钟；原始接收时刻仅用于延迟诊断，不冒充采样时间。
 
 ## 3. 坐标、向量与单位
 
@@ -165,7 +142,6 @@ struct CameraConfig {
     std::uint32_t device_id;
     int width, height, fps;
     PixelFormat pixel_format;
-    bool hardware_trigger;
 };
 enum class ObservationReason { found, not_found, invalid_frame, stale_frame };
 enum class LaunchReason { threshold_confirmed, not_started, invalid_imu, stale_imu };
@@ -189,20 +165,20 @@ struct ImageBuffer {
 };
 
 struct CameraFrame {
-    std::uint64_t host_frame_id; // 主机诊断序号，不代表相机硬件序号
-    SensorTime capture_time;
-    std::int64_t callback_receive_monotonic_ns;
-    ImageBuffer image;
+    std::uint64_t source_frame_id;
+    ImageFrame image;
+    CameraTriggerEvent trigger_event; // 原始 SDK 事件，必需
+    SensorTime time;                 // 对齐后唯一帧时间
 };
 
+// 原始采集输入不含 SensorTime；完整字段以 runtime/imu_angular_velocity.hpp 为准。
 struct ImuSample {
-    std::uint64_t host_receive_chunk_id; // 诊断信息；不是协议中的 MCU 样本序号
-    SensorTime sample_time;
-    std::int64_t first_byte_receive_monotonic_ns;
+    std::int64_t received_timestamp_ns;
     Vec3<DartFrameTag> acceleration_mps2;
     Vec3<DartFrameTag> angular_velocity_rad_s;
-    double servo_p_normalized;
-    double servo_y_normalized;
+    std::uint32_t imu_index;
+    std::uint16_t last_trig_seq;
+    std::uint8_t trigger_flag; // 原始标志，仅记录
 };
 
 struct TargetObservation {
@@ -389,7 +365,7 @@ public:
 
 class ICameraSource {
 public:
-    virtual ResultCode configure(const CameraConfig&) noexcept = 0;
+    virtual SourceResult configure() = 0;
     virtual ResultCode start() noexcept = 0;
     virtual bool try_pop(CameraFrame* out) noexcept = 0;
     virtual WaitResult wait_for_frame_for(std::chrono::nanoseconds timeout) noexcept = 0;
@@ -399,24 +375,22 @@ public:
     virtual ~ICameraSource() = default;
 };
 
-class ITimeSyncProvider {
+// 当前同步入口，完整声明见 hard_sync_interface.hpp。
+class IHardSyncEngine {
 public:
-    virtual TimeConversion convert_camera_time(
-        RawSdkTime sdk_time,
-        std::int64_t receive_monotonic_ns) noexcept = 0;
-    virtual SyncDiagnostics diagnostics() const noexcept = 0;
-    virtual ~ITimeSyncProvider() = default;
+    virtual bool on_imu_packet(const ImuSyncPacket&) noexcept = 0;
+    virtual SyncAlignedPose align_camera_frame(const CameraTriggerEvent&) noexcept = 0;
 };
 ```
 
 契约：
 
 - 回调入口尽早采样主机单调接收时间；只复制/取得拥有型帧缓冲并入有界队列，不做解码、识别、日志或串口操作。
-- SDK capture time 与 callback receive time 是不同字段。SDK 时间域未知时不得悄悄回退成 capture time=receive time。
-- `ImuSource` 仅接受下述 29-byte 上行协议；协议 parser 不拥有 UART fd，不兼容旧 20-byte 帧。
-- `imu_index` 为每个 IMU 上行帧递增的 uint32 设备计数器，不是图像序号。解回绕后的序号差用于丢帧、频率统计及固定周期时间戳重建；周期由 `[imu].sample_rate_hz` 提供（当前默认 1000 Hz，即 1 ms）。串口 chunk id 只统计原始接收块缺失，不能当作样本号。
-- 重复、回退或不小于半个 uint32 序号空间的跳变被丢弃并计入 `sequence_errors`；正常回绕保持连续。CRC 错误、字节失步及接收缺块后，由下一有效 `imu_index` 确认 `known_missing`，不按坏帧次数或主机接收间隔猜号，也不因单纯重新找帧头而重建基线。设备计数器重启后须重启采集。
-- `trigger_flag` 仅作记录，不得转换成硬同步接口的触发计数。现有 29-byte 协议保持不变；内部独立的可选 `last_trig_seq` 暂不由串口解码器填入，待后续协议升级接入。
+- SDK 曝光开始与主机回调接收是不同字段。SDK 没有单调曝光开始标志时拒绝该帧，不使用其他字段代替。Nori 首帧基准尚未建立时，缺少有效 SDK 时间戳的丢帧通过设备应用绑定的异步日志端口报告设备、帧号、时间标志和原始时间，并提示后续触发配对可能错位；不终止采集或改变同步逻辑，不在回调中执行同步日志 I/O。
+- 串口源仅接受下述固定 31 字节上行帧，parser 不拥有 UART fd，不探测或兼容旧帧。
+- `imu_index` 是必需的 uint32 设备采样计数，正常自然回绕；硬同步展开序号后按 1 ms 推进。接收块序号只识别字节缺口，不补造设备序号。
+- CRC 错误帧不交付；重复、倒退或半序号空间以上跳变由硬同步拒绝并计入间隙警告。`on_imu_packet()` 返回是否接受，拒绝时流水线不发布旧位姿配新数据。设备计数重启须重启采集。
+- `last_trig_seq` 为必需的两字节计数：0 为待机，每次触发加 1，65535 后回到 1。独立一字节 `trigger_flag` 原样传至运行时、领域样本及 CSV，仅记录，不参与同步映射或补号。
 
 ### IMU 上行协议
 
@@ -431,20 +405,22 @@ public:
 | 16 | 2 | 外环 Y 输出 | int16，0.001 rad/s/LSB |
 | 18 | 2 | 外环 P 输出 | int16，0.001 rad/s/LSB |
 | 20 | 4 | `imu_index` | uint32，每个 IMU 上行帧递增 |
-| 24 | 1 | `trigger_flag` | uint8，0 未触发 / 1 已触发；当前仅记录 |
-| 25 | 2 | CRC-16 | 覆盖字节 2..24（共 23 字节） |
-| 27 | 2 | 帧尾 | `0D 0A` |
+| 24 | 2 | `last_trig_seq` | uint16，0 待机；1..65535 非零循环 |
+| 26 | 1 | `trigger_flag` | uint8，原始触发标志，仅记录 |
+| 27 | 2 | CRC-16 | 覆盖字节 2..26（共 25 字节） |
+| 29 | 2 | 帧尾 | `0D 0A` |
 
 外环两个字段均为实际角速度乘以 1000 后的整数，范围 -32.768..32.767 rad/s；不采用加速度或 deg/s 标度。
 
 ### 硬同步内部接口
 
-- `ImuSyncPacket` 携带原始 uint32 `imu_seq`、可选 uint16 `last_trig_seq`、输入样本时间 `sample_time` 和原始 `host_rx_ms`。硬同步仅按设备序号推进内部时钟，忽略输入 `sample_time`；自由采集/仿真适配器继续使用该采样时间。`last_trig_seq` 空值表示未提供，0 表示待机，1..65535 循环计数。
-- `CameraFrame::trigger_event` 携带原始相机帧号、计数位宽、固定曝光微秒值、SDK 单调曝光开始时间及原始主机接收时间。Nori 的 `buffer.sequence` 为 32 位，允许首帧为 0；不能用本地主机帧号或展开后的采集槽位冒充。
+- `ImuSyncPacket` 只携带必需的 uint32 IMU 序列、uint16 trigger 序列、物理量和原始 `host_rx_ms`；没有输入采样时间、触发标志或原始领域样本指针。
+- `CameraFrame::trigger_event` 携带原始相机帧号、计数位宽、固定曝光微秒值、SDK 单调曝光开始时间及原始主机接收时间；`first_hw_frame_cnt` 和 `first_exposure_start_ns` 保存 callback 在入队前捕获的首帧基准，随每帧传递，不随图像队列淘汰。首帧号无需为 0，按帧号差与 trigger=1 配对，不使用接收延迟猜测漏触发。约束是采集启用前无曝光、一脉冲一帧且首张有效曝光到 callback 之前不丢失。Nori 的 `buffer.sequence` 为 32 位，允许首帧为 0；不能用本地主机帧号或展开后的采集槽位冒充。
 - 已确认触发沿位于 `imu_seq % trig_div == 0`，且 SDK 帧号与曝光一一对应。引擎在 IMU 的 1000 Hz 时间轴上推算触发沿，曝光中点为 `T(edge) + exposure_us * 500 ns + dt_cal_ms * 1e6 ns`。
 - `SyncAlignedPose::time` 是下游唯一采集时间；图像、曝光姿态、识别结果、滤波 dt、制导请求、CSV 和录像共用。IMU 状态及发射确认时刻也在同一单调时间轴上。接收时刻和处理耗时仅作诊断或实际发送 deadline，不冒充采集时间。
-- 缺少触发计数返回 `trigger_metadata_unavailable`，继续内部推进 IMU 姿态，但丢弃没有同步时间的图像；若尚未获得首帧基线，也不发布 IMU 状态或记录临时时间，不生成伪时间或回退至软件匹配。
-- 硬触发模式选择真实硬同步引擎；自由采集/仿真估计器只用于相应模式。重复的流水线姿态/角速度历史查询已移除，曝光匹配由同步引擎独占。
+- 首帧尚未锚定时不发布完整 IMU 状态或记录临时时间；发送端可通过 `latest_output_state()` 读取发射状态，其时间、发射时刻和姿态仍无效，仅允许下发发射位，识别位和过载为零。这样下位机能在发射位置 1 后开始触发，不与首帧形成循环依赖。图像没有同步时间就丢弃，不回退到软件匹配。设备默认 `trig_div=10`，全局分频不因允许触发而重新起算。
+- 设备和仿真均通过既有 `RuntimeSupervisorDependencies::hard_sync_engine` 显式注入引擎；缺少依赖时拒绝启动，监督器不再隐式构造。设备工厂 `create_hard_sync_engine(config, estimator, logger)` 必须接管一个已有 `IFlightStateEstimator`，不保留旧工厂重载。设备应用将硬同步日志接入同一运行时已有的异步端口，不回退到同步 I/O。
+- 硬同步内部以固定 1 ms 序号时间调用原估计器，SDK 锚定只平移输出与发射时间，不改变内部积分 dt。删除内置估计器、预运动缓存和历史回溯；跨发射确认边界的插值返回不可用状态，不借用未来状态。
 - SDK 未提供逐帧曝光时长，因此 Nori 硬触发要求固定曝光，使用 SDK 读回值而非流水线常量。SDK 首帧基线在停止触发、恢复触发或丢失元数据时保持不变；显式 `reset_to_static_calib()` 同时清除姿态、设备序号时钟、触发映射及 SDK 基线，等待新的首帧。硬触发模式下 `buffer.timestamp` 与物理曝光的误差仍待实机验证，时间质量为 `estimated`，不标记为已验证的硬同步精度。
 
 ## 6. 算法接口
@@ -473,9 +449,8 @@ public:
 
 class IFlightStateEstimator {
 public:
-    virtual ResultCode update(const ImuSample&,
-                              FlightStateSnapshot*) noexcept = 0;
-    virtual void reset(std::uint64_t generation) noexcept = 0;
+    virtual domain::FlightStateSnapshot update(const domain::ImuKinematicSample&) = 0;
+    virtual void reset() noexcept = 0;
     virtual ~IFlightStateEstimator() = default;
 };
 
@@ -507,12 +482,14 @@ public:
 契约：
 
 - 识别只输出 observation，不更新全局状态、不提交命令。
-- Attitude 与 Launch 作为不同概念供下游使用。运行时先依赖 `IFlightStateEstimator`，由现有 `AttitudeEstimator` 适配器一次更新并返回姿态、起飞状态和纵向速度，避免重复消费 IMU；在行为回归通过后，内部实现才可组合独立 `IAttitudeEstimator` 和 `ILaunchDetector`。
+- Attitude 与 Launch 为不同的下游状态。设备硬同步与仿真同步均通过既有 `IFlightStateEstimator` 复用原 `AttitudeEstimator`，每个接受的 IMU 样本只更新一次。应用负责组装，不恢复监督器的软件时间兼容入口。
 - LOS/filter/guidance 的有状态实例固定由 FramePipeline 单线程调用；新会话显式 reset 清除全部状态，新起飞 generation 由 update 重新初始化。丢目标、长丢帧或时间异常只中断 LOS 角状态，不清除独立的距离积分状态。所选发射判据触发前可识别目标和计算 LOS，但不更新飞行 LOS 速率滤波器、不计算制导或下发制导指令；触发后的首个有效图像仅建立新的速率基准。
 - `IGuidanceLaw::calculate()` 返回含弹道系请求的 `GuidanceOutput`；`GuidanceCommand::overload_g` 固定为 `BallisticOverloadG`，不在计算阶段做 body 选轴、限幅或协议量化。`ICommandOutputMapper::map()` 在输出边界生成含 `DartOverloadG` 的 `MappedGuidanceCommand`，设备编码器只消费映射后的命令。
 - 对无效状态返回原因，不用“零向量”代表 invalid。由 Runtime 的基线兼容策略决定是否提交/不提交；不得由单个算法隐式发安全命令。
 
-### 6.1 同步纵向速度估计
+### 6.1 设备与仿真共用的状态估计
+
+设备和仿真均使用 `LegacyFlightStateEstimatorAdapter` 复用以下原估计器语义，参数统一来自 `[guidance]`。硬同步的独立静止阈值/窗口、运动判据、预运动回溯、初速和重力配置已删除，旧键明确拒绝；`imu_period_s` 也不再作为配置保留。`max_seq_gap` 和陀螺饱和门限只统计诊断，不替代原估计器的积分连续性判断。
 
 `[guidance] launch_speed_mps` 的配置键保持不变，内部由 `AttitudeEstimatorConfig::launch_speed_mps` 持有，要求有限且大于零，表示发射触发确认帧采用的标定初速。触发前、确认帧和 reset 后保持该初值；确认帧不积分姿态或速度，下一连续有效 IMU 样本起，先传播姿态，再执行：
 
@@ -649,7 +626,7 @@ GuidanceLaw::calculate() → GuidanceOutput / GuidanceCommand（曝光时刻的�
 
 - 生产者使用现有 latest-value mailbox 发布最新结果，发送线程仅采样最新值，不积压 FIFO、不插值。
 - 结果更新较慢时重复最近值，但 `[command].command_timeout_ms`（默认 100 ms，必须大于 0）从新命令提交的单调时刻计算，既不从首次消费时刻计算，也不因重发而续期；来源图像时间和 frame ID 不变。该超时检测命令生产断流，不替代曝光时间、IMU 匹配和输入有效性检查。
-- 正常 PNG 每次发送／重发还须检查 `emit_time_ns - source_time.monotonic_ns <= max_camera_age_ms × 1e6`，边界可用；来源时间无效、在发送时刻之后或总年龄超限时，清零过载及识别位并报告 `stale_input`。此检查包含曝光后的排队、解码和识别耗时，独立于提交超时；不能通过重新提交旧曝光请求续期。该配置仍保留原曝光到接收年龄校验，默认 2000 ms 不变；两种固定过载模式不新增此门控。
+- 正常 PNG 每次发送／重发还须检查 `emit_time_ns - source_time.monotonic_ns <= max_camera_age_ms × 1e6`，边界可用；来源时间无效、在发送时刻之后或总年龄超限时，清零过载及识别位并报告 `stale_input`。此检查包含曝光后的排队、解码和识别耗时，独立于提交超时；不能通过重新提交旧曝光请求续期。该配置同时校验对齐曝光到当前注入时钟的年龄，默认 2000 ms 不变；两种固定过载模式不新增此门控。
 - 正常制导超时后清零过载及识别位；发射标志始终来自当前代际最新 IMU，未发射为 `0`、已发射为 `1`，不依赖视觉邮箱。新代际及重启清除视觉缓存，正常制导收到新命令前发送零过载和零识别位，发射位仍跟随 IMU。
 - 取消或停止会唤醒发送线程并停止周期发送；串口写失败计数保留，调度或写入延迟只跳过错过的周期，不突发补发。
 
@@ -670,9 +647,9 @@ GuidanceLaw::calculate() → GuidanceOutput / GuidanceCommand（曝光时刻的�
 | 10..11 | CRC-16/CCITT-FALSE，小端，覆盖 bytes 2..9（含发射标志和识别位） |
 | 12..13 | 帧尾 `0D 0A` |
 
-正常制导（`debug_mode=disabled`）的发射位始终来自当前代际最新 IMU：`acceleration` 加速确认即置 `1`，`two_stage` 还须离架确认；未确认、无当前代际状态或复位后为 `0`。即使尚无视觉命令，发射确认后也周期发送发射位 `1`、识别位 `0` 和零过载。目标丢失、制导失效或命令超时均不清除 IMU 已确认的发射状态。
+正常制导（`debug_mode=disabled`）的发射位始终来自当前代际最新同步状态：正式设备与仿真均以第 6.1 节所选原估计器判据为准；未确认、无当前代际状态或复位后为 `0`。即使尚无视觉命令，发射确认后也周期发送发射位 `1`、识别位 `0` 和零过载。目标丢失、制导失效或命令超时均不清除 IMU 已确认的发射状态。
 
-正常制导的识别位来自未过期且自身标记为发射后的最近视觉命令，不与 PNG 有效性绑定。触发后的首个有效识别图像仅建立速率基准，发送 `(发射位=1, 识别位=1, 零过载)`；后续制导有效时才发送非零指令。健康未检出不刷新邮箱，沿用最近请求直至 `command_timeout_ms` 超时，再清零过载及识别位；图像或观测异常则及时提交零指令覆盖旧值，不新增识别锁存。触发前不提交制导命令；曝光时刻早于确认的历史图像，包括插值区间跨触发边界的图像，不得借用最新 IMU 的已触发状态更新识别位或过载，周期发射位仍独立跟随 IMU。运行时故障清零时识别位为 `0`。下位机须按此布局解析，不再将 bytes 2..3 解释为双字节 Roll 过载。IMU 上行帧采用第 5 节定义的 29-byte 布局，下行控制帧不受此次上行扩展影响。
+正常制导的识别位来自未过期且自身标记为发射后的最近视觉命令，不与 PNG 有效性绑定。触发后的首个有效识别图像仅建立速率基准，发送 `(发射位=1, 识别位=1, 零过载)`；后续制导有效时才发送非零指令。健康未检出不刷新邮箱，沿用最近请求直至 `command_timeout_ms` 超时，再清零过载及识别位；图像或观测异常则及时提交零指令覆盖旧值，不新增识别锁存。触发前不提交制导命令；曝光时刻早于确认的历史图像，包括插值区间跨触发边界的图像，不得借用最新 IMU 的已触发状态更新识别位或过载，周期发射位仍独立跟随 IMU。运行时故障清零时识别位为 `0`。下位机须按此布局解析，不再将 bytes 2..3 解释为双字节 Roll 过载。IMU 上行帧采用第 5 节定义的 31-byte 布局，下行控制帧不受此次上行扩展影响。
 
 ## 8. 运行时组装和输出模式
 
@@ -692,7 +669,7 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 
 逐帧 CSV 用 `imu_roll_rad,imu_pitch_rad,imu_yaw_rad` 替换原三轴 IMU 角速度列，同时移除重复的旧 pitch/roll 列。三轴角与画面的 `Exposure attitude` 都从插值到 `frame_timestamp_ns` 的同一完整姿态矩阵提取，不使用发送时刻的最新姿态，也不直接积分日志中的角速度。欧拉角约定为 `R_N_from_D = R_Y(-yaw) R_Z(pitch) R_X(roll)`；俯仰极点选取 yaw=0 的等价姿态。CSV 单位 rad，画面单位 °；姿态无效时 CSV 三列留空且 `imu_attitude_valid=0`，画面显示 N/A。yaw 是局部导航系相对航向，不是绝对航向。逐帧 CSV 共 38 列（末三列为 `png_compensated_pitch_rate_rad_s,body_overload_y_unlimited_g,body_overload_z_unlimited_g`），删除与全流程 IMU CSV 重复的 `imu_acceleration_x_mps2,imu_acceleration_y_mps2,imu_acceleration_z_mps2,servo_control_p_normalized,servo_control_y_normalized`，同时删除与曝光帧时间恒等的 `imu_timestamp_ns`，统一通过 `frame_timestamp_ns` 关联 IMU 时间轴。保留曝光姿态三轴角、姿态有效位和发射状态，这些是处理状态而非原始 IMU 记录。本次 CSV 字段结构不保留旧别名，读取方须按表头取列。
 
-全量原始 IMU CSV 不变，保留三轴加速度、三轴角速度及舵机 P/Y 参数，以及 `outer_loop_y_rad_s,outer_loop_p_rad_s,imu_index,trigger_flag`；外环两列单位 rad/s，固定三位小数。`imu_index` 保留原始 uint32 值（回绕后可归零），不提供设备帧号的模拟源该列留空；`sample_index` 仍仅为本文件行序号。`timestamp_ns` 来自序号差与固定周期，不压缩丢帧占用的时间。
+全量 IMU CSV 保留物理量和舵机 P/Y 参数，元数据列为 `outer_loop_y_rad_s,outer_loop_p_rad_s,imu_index,trigger_flag,last_trig_seq`；外环单位 rad/s，固定三位小数。IMU 序号保留 uint32，新增 trigger 序号为 uint16，原触发标志仍为独立 uint8 数值列。仿真使用会话本地 IMU 序号、待机 trigger 和零触发标志，不保留空设备序号兼容。`sample_index` 只是文件行号，`timestamp_ns` 必须来自同步结果。逐帧 CSV 的接收时间列从原始 trigger 事件派生，仿真未提供真实接收时间时留空，不在 `CameraFrame` 中重复存储。
 
 录像与 RTSP 在左上角共用 `Lever-arm distance: 12.34 m` 距离展示，位于两行 LOS 数据之后，保留两位小数。距离直接来自滤波器 `sample()` 的本帧实际补偿距离，经 `GuidanceOverlay` 和显示映射传递，不在可视化端重新积分，也不依赖角速率有效位：首帧建基准后即可显示配置初值，后续显示积分后的距离，下限为 `1.00 m`；关闭杆臂补偿、尚未初始化、丢失目标或输入异常导致角状态无效时显示 `N/A`，不沿用上一帧显示值；内部距离仍保留，恢复角度基准帧即可显示跨缺失区间积分后的距离，不回到初值。读取诊断快照不推进时间、不改变补偿或滤波行为。
 
@@ -718,7 +695,7 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 - **发射触发**：`launch_detection_test`、`attitude_adapter_test` 验证默认加速触发、可选两阶段确认、误触发拒绝、超时边界、断流/异常样本及复位重校准；`body_vector_runtime_test` 在两种模式及两种 PN 下验证触发前不建立飞行滤波状态、跨触发边界不下发、使用触发后的动态速度；默认算法和仿真测试覆盖参数解析、缺省/非法模式、确认时刻元数据及两种模式下真实 Socket 录制链路。
 - **控制通道**：`guidance_adapter_test`、`body_vector_pn_guidance_test` 验证滚转后的单通道选择、关闭轴精确置零、正负指令、两级限幅及诊断一致性；`default_guidance_algorithms_test` 验证 `both/pitch/yaw` 解析、缺省、非法值和两种算法的工厂输出；`png_calculation_trace_test` 验证各通道下只读追踪不改变计算结果。
 - **输出新鲜度与精度**：`command_output_mapper_test` 覆盖单调／仿真时间轴的曝光年龄边界、陈旧零请求和固定模式豁免，以及量化后通道、两级限幅和坐标诊断。`serial_output_consistency_test` 使用真实 PTY 串口及 CSV worker，验证陈旧曝光不因新提交恢复有效、运行时传递 `max_camera_age_ns` 拦截 100 ms 处理延迟，以及 0.01 g 半 LSB、近零、双轴合成限幅、加速度限幅和固定模式下实际字节／回执／CSV 一致。
-- **协议回归**：串口协议测试验证 29-byte 上行帧、外环 Y/P 三位量化及边界、完整数据区 CRC 覆盖、旧帧拒绝；时间模型和伪终端测试验证设备序号驱动的丢帧、重复/回退拒绝、uint32 回绕、拆粘包及固定周期时间重建。下行测试继续验证固定帧长、过载量化、两个标志独立为 0/1 且都参与 CRC；命令适配器和运行时测试验证正常制导、首帧速率不可用、目标丢失及故障清零的状态标志，并保持所选判据触发前不提交制导命令。`command_output_mapper_test` 和 `serial_command_sink_test` 验证正常模式无视觉命令时独立发布 IMU 发射位、识别首帧零过载及发射前历史请求门控；后者使用 Linux 伪终端验证启动零过载、120 Hz 结果按 100 Hz 采样、慢更新时重发、按提交时刻超时、失效归零、代际隔离、重启和可中断停止；触发前的周期串口帧始终为零过载。
+- **协议回归**：串口协议测试验证 31-byte 上行帧、外环 Y/P 三位量化及边界、完整数据区 CRC 覆盖、旧帧拒绝；硬同步和伪终端测试验证设备序号驱动的丢帧、重复/回退拒绝、16 位 trigger 非零回绕、拆粘包及真实接收时间传递。下行测试继续验证固定帧长、过载量化、两个标志独立为 0/1 且都参与 CRC；命令适配器和运行时测试验证正常制导、首帧速率不可用、目标丢失及故障清零的状态标志，并保持所选判据触发前不提交制导命令。`command_output_mapper_test` 和 `serial_command_sink_test` 验证正常模式无视觉命令时独立发布 IMU 发射位、识别首帧零过载及发射前历史请求门控；后者使用 Linux 伪终端验证启动零过载、120 Hz 结果按 100 Hz 采样、慢更新时重发、按提交时刻超时、失效归零、代际隔离、重启和可中断停止；触发前的周期串口帧始终为零过载。
 
 设置 `MOSAS_BUILD_APPLICATION=OFF`、`MOSAS_BUILD_OPENCV_ADAPTERS=ON`、`BUILD_TESTING=ON` 可构建本地输出及模式组合测试，无需配置 Nori SDK；`MOSAS_BUILD_WIRELESS` 控制是否构建 RTSP 适配器及链接 FFmpeg。纯 runtime 测试不需要 OpenCV。
 
@@ -726,16 +703,17 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 
 ## 10. 可选 Gazebo Socket 仿真边界
 
-`MOSAS_BUILD_SIMULATION_APPLICATION=ON` 构建 `mosas_simulation_app`，要求 OpenCV adapters 和已安装的 `dart_sim_transport::dart_sim_transport`，不要求 Nori、ROS 或 Gazebo。原 `config/mosas_guidance.conf` 是相机/IMU、算法、起飞/速度及输出策略的唯一来源，通过同一 `AppConfigLoader` 加载且只读；硬件设备、曝光和时间戳 bias 不用于仿真。
+`MOSAS_BUILD_SIMULATION_APPLICATION=ON` 构建 `mosas_simulation_app`，要求 OpenCV adapters 和已安装的 `dart_sim_transport::dart_sim_transport`，不要求 Nori、ROS 或 Gazebo。原 `config/mosas_guidance.conf` 是相机/IMU、算法、起飞/速度及输出策略的唯一来源，通过同一 `AppConfigLoader` 加载且只读；硬件设备和曝光不用于仿真，软件时间戳 bias 配置已删除。
 
-`config/mosas_simulation.conf` 仅接受 `[simulation]`：必填 `app_config`、`recording_directory`，可选 `socket_directory`、`sync_budget_ms`。相对路径按包装 INI 目录解析。原 recording_path 的基础文件名保留，只重定向父目录；旧私有 `[guidance]`/`[output]`、rtsp、非 free_run 和不可表示的 K 明确拒绝。ROS 管理器/CLI 的配置引用须与 app_config 一致，更改原配置后两侧重启并重装模型。
+`config/mosas_simulation.conf` 仅接受 `[simulation]`：必填 `app_config`、`recording_directory`，可选 `socket_directory`、`sync_budget_ms`。相对路径按包装 INI 目录解析。原 recording_path 的基础文件名保留，只重定向父目录；旧私有 `[guidance]`/`[output]`、rtsp 和不可表示的 K 明确拒绝，不再要求或支持 free_run 配置。ROS 管理器/CLI 的配置引用须与 app_config 一致，更改原配置后两侧重启并重装模型。
 
 - `SimulationSession` 拥有双 Socket 和独立接收线程；IMU 有界 FIFO、图像 latest-only。不可恢复的失图、缺样/溢出、回退或断开使该 session 失败，不在同一 session 重启算法。
 - `SimulationImuSource`/`SimulationCameraSource` 实现原 runtime ports；RGB8 拥有型帧只转 BGR，不更改几何。Gazebo (+X 前,+Y 左,+Z 上) 转 Dart 为 `(x,z,-y)`，安装旋转为 `A*R*Aᵀ`。
+- `SimulationSyncEngine` 在仿真层按本地 IMU/相机序号查有界会话时间关联，并持有软件估计器和 256 条状态历史；不把仿真时间装进 SDK 曝光或主机接收字段，不量化为硬件 1 ms。监督器仅接收显式注入。
 - `SimulationClock` 仅返回 session 仿真时间。采集元数据使用 `ClockDomain::simulation`、`TimestampSource::simulation`、`TimestampQuality::simulation`；`monotonic_ns` 在此 session 内是仿真 ns，不是主机单调时钟。
 - 相机等待 `latest_state()` 的已处理水位，默认预算为 10 ms 仿真时间。预算不足丢帧；主机短时等待超时保留待处理帧。水位不代替原历史插值和 generation 验证。
 - `SimulationCommandSink` 先通过共享 `CommandOutputProcessor` 完成输出映射，再从 `MappedGuidanceCommand::overload_g` 取镖体系分量，按 `left_g=-overload_g.z`、`up_g=overload_g.y` 提交，保留来源图像时间及 frame ID。Socket session 与 MOSAS generation 分别检查；generation 切换清除未发送旧命令。
-- `validate_simulation_metadata` 按已加载原配置核对握手尺寸/RGB8、相机/IMU rate、fx/fy/cx/cy、安装旋转、世界重力和 g0；保持 1e-6 相对/绝对容差。实际渲染须使用原非中心 K，Gazebo 侧恢复已知 XML 序列化精度后校验完整投影才报告 camera_ready，不只修改握手标定。
+- `validate_simulation_metadata` 核对握手尺寸/RGB8、相机频率、内参、安装旋转、世界重力和 g0，保持 1e-6 相对/绝对容差；IMU 频率取有效握手元数据，不与硬件固定周期绑定。实际渲染须使用原非中心 K，Gazebo 侧恢复已知 XML 序列化精度后校验完整投影才报告 camera_ready，不只修改握手标定。
 - `SimulationRunner` 为每个 ready 新 session 创建 RuntimeSupervisor，复用原算法、输出工厂并注入仿真 clock。启动/请求速度使用原配置，不从物理真值更新；不匹配则拒绝。配置的输出 sink 在报告 ready 前及运行中须健康；这是仿真应用层策略，不改变硬件 Runtime 的非致命 IMU/logger 故障策略。
 - `SimulationRunner::timing()` / `output_diagnostics()` 只读封装原诊断。`timing()` 通过监督器所有权互斥锁与创建、销毁同步，可由其他线程查询，但运行器对象须保持存活；它不是无等待接口。其他公开方法、输出诊断和析构均由同一生命周期线程调用。finish 先 stop/join、编码/刷新，再报告各 sink 的 accepted/dropped/failures/last_error，最后清水位并销毁 session。配置 Hz 与主机实测吞吐分别报告；SimulationCameraSource 不把握手标称 Hz 冒充实际 capture FPS。
 - 原 debug/match 输出使用独立运行目录，保存 AVI、遥测 CSV 和全程 IMU CSV。match 由原起飞判据自然触发，未满窗口正常停止也保存部分数据；下一 session 不覆盖上一发。当前 640×480 / 120 Hz、match 4000 ms 的 BGR 窗口约 442 MB，内存上限仍为 1,105,920,000 bytes，超限启动前拒绝；默认父目录 `/home/panshenghe/dart_sim_ws/recordings/`。
@@ -744,16 +722,10 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 
 实际步骤、DSIM v1 和验收状态见 SIM 仓库 `docs/mosas-simulation.md`。2026-10-14 的实际尝试受无可用 X/Ogre 渲染及 DDS 服务未 ready 阻塞，没有发射/实际录制；历史 PNG 非零执行证据采用旧参数，不能替代当前配置验收。
 
-## 11. 原程序负载下的相机／IMU 标定采集
+## 11. 设备入口与安装
 
-实际场上运行由 `main/mosas_guidance_app.cpp` / `scripts/run_guidance.sh` 启动，默认读取 `config/mosas_guidance.conf`；标定采集由独立的 `main/mosas_sync_calibration_app.cpp` / `scripts/run_sync_calibration.sh` 启动，默认读取 `config/mosas_sync_calibration.conf`。两个入口均为无参数 `main()`，不再解析命令行参数。两个配置文件各自包含完整的设备、算法和输出设置，互不引用；标定文件另有 `[sync_calibration] output_dir/seconds/fps/max_mib`，两者各自通过 `[app] enable_timing_statistics` 控制退出统计。标定目录的相对路径按配置文件所在目录解析，只在标定入口执行采集预检。源码脚本仅保留构建选项，切到项目根目录后无参数启动程序；直接启动源码构建的二进制也须在项目根目录执行。安装后脚本直接启动同目录的可执行文件，不调用 CMake；程序通过 Linux `/proc/self/exe` 定位 CMake 安装配置目录，默认是 `<prefix>/etc/mosas/`，不依赖启动工作目录。安装配置目录或文件缺失时明确失败，不回退到当前目录的配置。公共 `device_application` 支持负责设备初始化、原算法／输出组装和统计，各入口独立选择命令 sink 并控制生命周期。
+设备入口为 `main/mosas_guidance_app.cpp` / `scripts/run_guidance.sh`，默认读取 `config/mosas_guidance.conf`，仅硬触发。自由采集标定应用、源装饰器、专用配置、启动脚本和离线分析脚本均已删除。
 
-标定入口通过输入源装饰器旁路记录，不增加第二个相机／串口读取者，不增加人工压力，不改变原算法及源时间补偿。它只构造无设备资源的内存 CommandSink，不构造串口命令发送端，连清零帧也不发送；执行器仍须物理断能。场上入口固定构造 SerialCommandSink，并使用配置中的串口发送参数，不含标定分支。
+入口为无参数 `main()`；源码脚本只接受构建选项，切到项目根目录后启动。安装脚本直接运行同目录二进制，不调用 CMake；程序通过 `/proc/self/exe` 定位安装配置目录，默认 `<prefix>/etc/mosas/`。缺少安装配置时明确失败，不回退到工作目录中的配置。
 
-原 SDK 图像在 prepare 前独立拷贝，后台转灰度写入 version=2 数据目录；不能共享会被 prepare 原地翻转的像素。相机倒装 180°且现有内参来自正立图像，离线分析复现原 resize／180° flip 后使用该内参。IMU 全速记录未经估计器修正的数据，图像默认抽样 30 Hz，均保留整数纳秒的运行时间和逆补偿时间。
-
-旁路队列／文件有界，记录溢出、数据错误、预算超限、文件关闭失败及中断均不能写 complete=true。原生产者退出、记录队列排空并成功关闭文件后才原子完成元数据。报告保留接收诊断、原阶段实际样本数和记录开销；停发 TX、缺失发射后分支及额外记录负载限制必须明确，不宣称完全等价于所有实际运行状态或硬件同步。
-
-`device_application_entry_test` 验证源码入口的默认文件隔离、预检和失败清理；`device_application_install_test` 将真实安装产物放入临时前缀，从其他工作目录验证无参数启动、采集目录解析，以及缺失安装配置时不回退。测试只使用不存在的串口，临时产物在结束后清理。
-
-使用步骤、内参方向、文件格式、偏移符号及拒绝条件见 [`CAMERA_IMU_SYNC_CALIBRATION.md`](CAMERA_IMU_SYNC_CALIBRATION.md)。
+`device_application_entry_test` 验证默认配置、旧键拒绝和安全失败；`device_application_install_test` 通过临时安装前缀验证入口、配置定位及不再安装标定产物。测试仅使用不存在的串口，不访问真实设备。
