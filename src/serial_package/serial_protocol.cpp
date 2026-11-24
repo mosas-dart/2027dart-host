@@ -121,7 +121,7 @@ bool encode_control_frame(
 
 std::uint16_t calculate_imu_frame_crc(
     const std::array<std::uint8_t, kImuFrameSize>& frame) noexcept {
-    return calculate_crc16_ccitt_false(frame.data() + 2, 23);
+    return calculate_crc16_ccitt_false(frame.data() + 2, 25);
 }
 
 bool decode_imu_frame(const std::uint8_t* data, std::size_t size,
@@ -148,10 +148,10 @@ bool decode_imu_frame(const std::uint8_t* data, std::size_t size,
         set_error(message.str(), error);
         return false;
     }
-    if (data[27] != 0x0D || data[28] != 0x0A) {
+    if (data[29] != 0x0D || data[30] != 0x0A) {
         std::ostringstream message;
-        message << "IMU 帧尾错误: received=" << hex_byte(data[27]) << ' '
-                << hex_byte(data[28]) << ", expected=0x0D 0x0A";
+        message << "IMU 帧尾错误: received=" << hex_byte(data[29]) << ' '
+                << hex_byte(data[30]) << ", expected=0x0D 0x0A";
         set_error(message.str(), error);
         return false;
     }
@@ -160,8 +160,8 @@ bool decode_imu_frame(const std::uint8_t* data, std::size_t size,
     std::copy(data, data + kImuFrameSize, frame.begin());
     const std::uint16_t expected_crc = calculate_imu_frame_crc(frame);
     const std::uint16_t received_crc =
-        static_cast<std::uint16_t>(data[25]) |
-        static_cast<std::uint16_t>(static_cast<std::uint16_t>(data[26]) << 8u);
+        static_cast<std::uint16_t>(data[27]) |
+        static_cast<std::uint16_t>(static_cast<std::uint16_t>(data[28]) << 8u);
     if (received_crc != expected_crc) {
         std::ostringstream message;
         message << "IMU CRC 错误: received=" << hex_word(received_crc)
@@ -200,7 +200,9 @@ bool decode_imu_frame(const std::uint8_t* data, std::size_t size,
                         (static_cast<std::uint32_t>(data[21]) << 8u) |
                         (static_cast<std::uint32_t>(data[22]) << 16u) |
                         (static_cast<std::uint32_t>(data[23]) << 24u);
-    decoded.trigger_flag = data[24];
+    decoded.last_trig_seq = static_cast<std::uint16_t>(data[24]) |
+                            static_cast<std::uint16_t>(data[25] << 8u);
+    decoded.trigger_flag = data[26];
     decoded.crc = received_crc;
     *values = decoded;
     if (error != nullptr) {
