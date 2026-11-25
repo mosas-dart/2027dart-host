@@ -13,7 +13,7 @@ namespace {
 
 bool is_finite(double value) noexcept { return std::isfinite(value); }
 
-bool is_finite(const Vector3& value) noexcept {
+bool is_finite(const common::math::Vector3& value) noexcept {
     return is_finite(value.x) && is_finite(value.y) && is_finite(value.z);
 }
 

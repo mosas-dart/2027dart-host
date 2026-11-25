@@ -1,4 +1,10 @@
 #include <mosas/domain/contracts.hpp>
+#include <mosas/ports/flight_state_estimator.hpp>
+#include <mosas/ports/guidance_law.hpp>
+#include <mosas/ports/launch_detector.hpp>
+#include <mosas/ports/los_estimator.hpp>
+#include <mosas/ports/los_rate_filter.hpp>
+#include <mosas/ports/vision_detector.hpp>
 
 #include "test_support.hpp"
 
@@ -18,6 +24,13 @@ using CameraAngularRate =
 static_assert(!std::is_convertible_v<CameraAcceleration, DartAcceleration>);
 static_assert(!std::is_convertible_v<CameraAcceleration, CameraAngularRate>);
 
+static_assert(std::is_abstract_v<mosas::ports::IVisionDetector>);
+static_assert(std::is_abstract_v<mosas::ports::ILaunchDetector>);
+static_assert(std::is_abstract_v<mosas::ports::IFlightStateEstimator>);
+static_assert(std::is_abstract_v<mosas::ports::ILosEstimator>);
+static_assert(std::is_abstract_v<mosas::ports::ILosRateFilter>);
+static_assert(std::is_abstract_v<mosas::ports::IGuidanceLaw>);
+
 int main() {
     using namespace mosas::domain;
     const Rotation3<DartFrameTag, CameraFrameTag> camera_to_dart(
@@ -36,17 +49,8 @@ int main() {
 
     GuidanceCommand command{};
     CHECK(!command.valid);
-    command.valid = true;
-    command.overload_g = {0.0, 0.0, 0.0};
-    CHECK(command.valid);
-    CHECK(command.overload_g.x == 0.0);
 
     TargetObservation observation{};
     CHECK(!observation.valid);
-    observation.valid = true;
-    observation.reason = ObservationReason::found;
-    observation.center = {320.0, 240.0};
-    CHECK(observation.valid);
-    CHECK(observation.reason == ObservationReason::found);
     return 0;
 }

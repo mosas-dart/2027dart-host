@@ -7,7 +7,7 @@
 #ifndef MOSAS_ADAPTERS_RAW_IMU_RECEIVE_BUFFER_HPP
 #define MOSAS_ADAPTERS_RAW_IMU_RECEIVE_BUFFER_HPP
 
-#include <mosas/common/spsc_ring.hpp>
+#include <mosas/common/containers/spsc_ring.hpp>
 #include <mosas/runtime/raw_serial_chunk.hpp>
 
 #include <atomic>
@@ -107,7 +107,7 @@ public:
     }
 
 private:
-    common::SpscRing<runtime::RawSerialChunk> queue_;
+    common::containers::SpscRing<runtime::RawSerialChunk> queue_;
 
     // 串行化接收、关闭和重置，保护 closed_、wait_generation_、next_sequence_。
     std::mutex wait_mutex_;

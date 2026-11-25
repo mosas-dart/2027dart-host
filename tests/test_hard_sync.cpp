@@ -1,6 +1,6 @@
 #include <mosas/hard_sync/hard_sync_engine.hpp>
-#include <mosas/common/quaternion.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/common/math/quaternion.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -11,8 +11,8 @@
 namespace {
 
 using namespace mosas::hard_sync;
-using mosas::common::Quaternion;
-using mosas::runtime::LegacyFlightStateEstimatorAdapter;
+using mosas::common::math::Quaternion;
+using mosas::runtime::FlightStateEstimator;
 
 #define CHECK(expr) do {                                                        \
     if (!(expr)) {                                                              \
@@ -89,7 +89,7 @@ void matrix_conversion() {
 void trigger_uint16_wrap() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine);
     const double first_rx = host_origin_ms + 8.0 * (UINT16_MAX - 2ULL);
     for (std::uint32_t i = 0; i < 3; ++i) {
@@ -114,7 +114,7 @@ void normal_alignment() {
     cfg.trig_div = 8;
     cfg.enable_latency_profiling = true;
     cfg.cam_to_body_yaw_rad = 0.4;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     const auto extrinsic = engine->r_body_from_cam();
     CHECK(near(extrinsic[0], std::cos(0.4)) && near(extrinsic[6], std::sin(0.4)));
     CHECK(!engine->latest_imu_pose());
@@ -165,7 +165,7 @@ void imu_counter_wrap() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
     cfg.dt_cal_ms = -1.0;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     constexpr std::uint32_t base = 0xfffffff0U;
     calibrate(*engine, base - 25U);
     for (std::uint32_t i = 24; i >= 4; --i) {
@@ -195,7 +195,7 @@ void imu_counter_wrap() {
 void trigger_counter_wrap() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine);
     for (std::uint32_t trig = 1; trig <= 65537; ++trig) {
         const auto tick = trig * 8;
@@ -214,7 +214,7 @@ void trigger_counter_wrap() {
 void trigger_backfill() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine);
     for (std::uint32_t tick = 1; tick <= 32; ++tick) {
         if ((tick >= 16 && tick <= 18) || (tick >= 20 && tick <= 31)) {
@@ -246,7 +246,7 @@ void trigger_backfill() {
 void camera_drops_at_wrap() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine);
     std::uint64_t dropped = 0;
     for (std::uint16_t trig = 1; trig <= 10; ++trig) {
@@ -269,7 +269,7 @@ void camera_drops_at_wrap() {
 void standby_and_heal() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine);
     CHECK(frame(*engine, 990, host_origin_ms, host_origin_ms).status == AlignStatus::discarded_pre_trigger_dirty_frame);
     imu(*engine, 8, 1, host_origin_ms + 8);
@@ -302,12 +302,12 @@ void standby_and_heal() {
 void launch_speed_dynamics_and_interpolation() {
     using mosas::runtime::LaunchDetectionMode;
     for (const auto mode : {LaunchDetectionMode::acceleration, LaunchDetectionMode::two_stage}) {
-        mosas::runtime::AttitudeEstimatorConfig attitude;
+        mosas::runtime::FlightStateEstimatorConfig attitude;
         attitude.launch_detection_mode = mode;
         attitude.launch_speed_mps = 25.0;
         HardSyncConfig cfg;
         cfg.trig_div = 8;
-        auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>(attitude));
+        auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>(attitude));
         calibrate(*engine);
         const std::uint32_t confirmed = mode == LaunchDetectionMode::acceleration ? 21 : 32;
         for (std::uint32_t seq = 1; seq <= 41; ++seq) {
@@ -340,7 +340,7 @@ void launch_speed_dynamics_and_interpolation() {
 void initialization_gating() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     for (std::uint32_t seq = 0; seq <= 200; ++seq) {
         imu(*engine, seq, seq < 8 ? 0 : seq / 8, host_origin_ms + seq);
         if (seq == 8) {
@@ -358,7 +358,7 @@ void launch_boundary() {
     HardSyncConfig cfg;
     cfg.trig_div = 1;
     cfg.dt_cal_ms = -0.5;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine);
     for (std::uint32_t seq = 1; seq <= 22; ++seq) {
         imu(*engine, seq, seq, host_origin_ms + seq, {}, {40, 0, 0});
@@ -376,7 +376,7 @@ void launch_boundary() {
 void sdk_baseline() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
-    auto engine = create_hard_sync_engine(cfg, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine, 200);
     for (std::uint32_t seq = 201; seq <= 232; ++seq) {
         const auto trig = static_cast<std::uint16_t>(seq < 224 ? 0 : (seq - 224) / 8 + 1);
@@ -410,7 +410,7 @@ void sdk_baseline() {
 
 /** @brief 首帧图像被淘汰且帧号回绕时，仍按 callback 基准匹配 10 分频触发。 */
 void callback_origin_survives_first_frame_drop() {
-    auto engine = create_hard_sync_engine({}, std::make_unique<LegacyFlightStateEstimatorAdapter>());
+    auto engine = create_hard_sync_engine({}, std::make_unique<FlightStateEstimator>());
     calibrate(*engine, 200);
     for (std::uint32_t seq = 201; seq <= 231; ++seq) {
         CHECK(imu(*engine, seq, seq < 210 ? 0 : (seq - 210) / 10 + 1,

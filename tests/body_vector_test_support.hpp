@@ -8,7 +8,7 @@
 #define MOSAS_BODY_VECTOR_TEST_SUPPORT_HPP
 
 #include <mosas/domain/algorithm_results.hpp>
-#include <mosas/runtime/rotation_matrix3.hpp>
+#include <mosas/common/math/rotation_matrix3.hpp>
 
 #include <array>
 #include <cmath>
@@ -39,7 +39,7 @@ inline domain::AttitudeState vector_test_attitude(double pitch = 0.0, double rol
  * @param yaw 航向角，单位 rad。
  * @return 从镖体系到导航系的旋转矩阵。
  */
-inline RotationMatrix3 runtime_test_rotation(double pitch = 0.0, double roll = 0.0,
+inline common::math::RotationMatrix3 runtime_test_rotation(double pitch = 0.0, double roll = 0.0,
                                             double yaw = 0.0) {
     const auto attitude = vector_test_attitude(pitch, roll, yaw);
     const auto& m = attitude.navigation_from_dart.matrix();

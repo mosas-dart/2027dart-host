@@ -1,11 +1,11 @@
 /**
- * @file    latest_value_mailbox.hpp
+ * @file    mailbox.hpp
  * @brief   定义优先交付最新值的邮箱。
  * @details 消费者取走最新的已发布值，较旧值会被丢弃并计数。
  */
 
-#ifndef MOSAS_RUNTIME_LATEST_VALUE_MAILBOX_HPP
-#define MOSAS_RUNTIME_LATEST_VALUE_MAILBOX_HPP
+#ifndef MOSAS_COMMON_CONTAINERS_MAILBOX_HPP
+#define MOSAS_COMMON_CONTAINERS_MAILBOX_HPP
 
 #include <array>
 #include <atomic>
@@ -13,29 +13,33 @@
 #include <limits>
 #include <type_traits>
 
-namespace mosas::runtime {
+namespace mosas::common::containers {
 
-// 单生产者、单消费者的最新值槽；固定双槽、无锁状态转换，不分配内存。
-// 当消费者来不及处理时，生产者只覆盖尚未被消费者占用的旧值。
+/**
+ * @brief 单生产者、单消费者的最新值邮箱；固定双槽、无锁、不分配内存。
+ * @tparam T 可平凡复制且可默认构造的值类型。
+ * @note 消费时淘汰较旧发布值；生产者不会覆盖正在读取的槽，不保证交付每次发布。
+ */
 template <typename T>
-class LatestValueMailbox final {
+class Mailbox final {
 public:
     static_assert(std::is_trivially_copyable_v<T>,
-                  "LatestValueMailbox requires trivially copyable values");
+                  "Mailbox requires trivially copyable values");
     static_assert(std::atomic<std::uint8_t>::is_always_lock_free,
-                  "LatestValueMailbox requires lock-free byte atomics");
+                  "Mailbox requires lock-free byte atomics");
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
-                  "LatestValueMailbox requires lock-free sequence atomics");
+                  "Mailbox requires lock-free sequence atomics");
     static_assert(std::atomic<bool>::is_always_lock_free,
-                  "LatestValueMailbox requires lock-free bool atomics");
+                  "Mailbox requires lock-free bool atomics");
 
-    LatestValueMailbox() = default;
+    Mailbox() = default;
 
-    LatestValueMailbox(const LatestValueMailbox&) = delete;
-    LatestValueMailbox& operator=(const LatestValueMailbox&) = delete;
+    Mailbox(const Mailbox&) = delete;
+    Mailbox& operator=(const Mailbox&) = delete;
 
     bool is_lock_free() const noexcept { return true; }
 
+    /** @brief 非阻塞发布。 @param value 待发布值。 @return 关闭或未取得可写槽时为 false。 */
     bool try_publish(const T& value) noexcept {
         if (closed_.load(std::memory_order_acquire)) {
             return false;
@@ -56,6 +60,7 @@ public:
         return true;
     }
 
+    /** @brief 非阻塞消费最新发布值。 @param value 输出位置。 @return 无可读值或输出为空时为 false。 */
     bool try_consume(T* value) noexcept {
         if (value == nullptr) {
             return false;
@@ -91,9 +96,10 @@ public:
         return false;
     }
 
+    /** @brief 禁止后续发布；已发布值仍可消费。 */
     void close() noexcept { closed_.store(true, std::memory_order_release); }
 
-    // 仅允许在生产者和消费者均停止后调用。
+    /** @brief 清空值与淘汰计数并重新打开；仅在生产者和消费者均停止后调用。 */
     void reset() noexcept {
         for (Slot& slot : slots_) {
             slot.state.store(kFree, std::memory_order_relaxed);
@@ -223,6 +229,6 @@ private:
     std::atomic<bool> closed_{false};
 };
 
-}  // namespace mosas::runtime
+}  // namespace mosas::common::containers
 
-#endif  // MOSAS_RUNTIME_LATEST_VALUE_MAILBOX_HPP
+#endif  // MOSAS_COMMON_CONTAINERS_MAILBOX_HPP

@@ -7,7 +7,7 @@
 #define MOSAS_ADAPTERS_HOST_ADAPTERS_HPP
 
 #include <mosas/app/app_config.hpp>
-#include <mosas/runtime/latest_value_mailbox.hpp>
+#include <mosas/common/containers/mailbox.hpp>
 #include <serial_package/serial_port.hpp>
 
 #include <chrono>
@@ -116,7 +116,7 @@ private:
     CommandAppConfig config_;
     std::ostream* output_ = nullptr;
 
-    runtime::LatestValueMailbox<PendingCommand> mailbox_;
+    common::containers::Mailbox<PendingCommand> mailbox_;
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> cancel_requested_{false};

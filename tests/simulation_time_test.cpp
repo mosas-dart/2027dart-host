@@ -1,6 +1,6 @@
 #include <mosas/simulation/simulation_sources.hpp>
 #include <mosas/simulation/simulation_sync_engine.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 #include "fakes/fake_algorithm_ports.hpp"
 #include "fakes/fake_command_sink.hpp"
@@ -92,8 +92,8 @@ int verify_frame_metadata() {
 int main(){
     using namespace mosas;
     for(const auto mode:{runtime::LaunchDetectionMode::acceleration,runtime::LaunchDetectionMode::two_stage}){
-        runtime::AttitudeEstimatorConfig config;config.launch_detection_mode=mode;
-        runtime::LegacyFlightStateEstimatorAdapter estimator(config);
+        runtime::FlightStateEstimatorConfig config;config.launch_detection_mode=mode;
+        runtime::FlightStateEstimator estimator(config);
         domain::FlightStateSnapshot flight;
         const int trigger=mode==runtime::LaunchDetectionMode::two_stage?72:54;
         for(int i=0;i<80;++i){

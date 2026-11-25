@@ -10,7 +10,7 @@
 #include <mosas/runtime/log_event.hpp>
 #include <mosas/runtime/output_ports.hpp>
 #include <mosas/runtime/runtime_types.hpp>
-#include <mosas/common/spsc_ring.hpp>
+#include <mosas/common/containers/spsc_ring.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -79,7 +79,7 @@ private:
     std::ostream* output_ = nullptr;
     // 多个 worker 只尝试取得生产者锁，保持底层环形队列单生产者语义且不阻塞控制链。
     std::mutex producer_mutex_;
-    common::SpscRing<RuntimeLogEvent> queue_;
+    common::containers::SpscRing<RuntimeLogEvent> queue_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> accepted_count_{0};

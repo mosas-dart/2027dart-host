@@ -6,7 +6,7 @@
 #define MOSAS_RUNTIME_IMU_ANGULAR_VELOCITY_HPP
 
 #include <mosas/runtime/clock.hpp>
-#include <mosas/runtime/vector3.hpp>
+#include <mosas/common/math/vector3.hpp>
 
 namespace mosas::runtime {
 
@@ -14,8 +14,8 @@ namespace mosas::runtime {
 struct ImuAngularVelocitySample {
     /** @brief 串口帧首字节接收时间，仅用于首帧校验和延迟诊断，不是测量时间。 */
     TimestampNs received_timestamp_ns = -1;
-    Vector3 acceleration{0.0, 0.0, 0.0};
-    Vector3 angular_velocity{0.0, 0.0, 0.0};
+    common::math::Vector3 acceleration{0.0, 0.0, 0.0};
+    common::math::Vector3 angular_velocity{0.0, 0.0, 0.0};
     double servo_control_p_normalized = 0.0;
     double servo_control_y_normalized = 0.0;
     double outer_loop_y_rad_s = 0.0;

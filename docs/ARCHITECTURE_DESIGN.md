@@ -50,7 +50,7 @@
 
 1. `GuidanceRuntime` 同时编排传感器读取、姿态/起飞估计、时间历史、视觉、LOS、滤波、PNG、命令提交、记录和生命周期。
 2. runtime 数据类型和接口穿透 `cv::Mat`、`VisionResult` 等视觉实现类型；指导算法目标也直接依赖视觉库类型。
-3. `AttitudeEstimator` 同时维护姿态和实际起飞状态；替换其中一个算法时，容易牵动另一个状态。
+3. 旧实现同时维护姿态和实际起飞状态，却另设结果类型和适配层，造成数据契约重复；现统一为直接实现 `IFlightStateEstimator` 的 `FlightStateEstimator`。
 4. `FrameSink` / `OutputController` 汇集可视化、RTSP、视频、CSV 和 IMU 记录；单一 sink 的错误语义容易让可选输出影响运行时。
 5. 基线 CMake 没有注册 CTest 测试目标。构建目录中的旧测试产物不作为可重复验收证据。
 6. SDK 头文件将 `Frame_Time` 标为采集时间戳，但未声明其时钟域。当前配置中的时钟域、相机偏置和 IMU 延迟都要实机标定。
@@ -97,14 +97,18 @@ Domain/Ports 不依赖 Nori SDK、串口类、FFmpeg、OpenCV UI 类型或具体
 
 ## 4. 模块职责
 
+通用基础设施按目录与命名空间区分，不依赖业务模块：
+
+- `include/mosas/common/containers/`（`mosas::common::containers`）：`Queue`、`Mailbox`、`SpscRing` 等并发容器。
+- `include/mosas/common/math/`（`mosas::common::math`）：`Vector3`、`RotationMatrix3`、`Quaternion` 等数学类型及其运算，不拆分类型与运算方法。
+
 | 模块 | 唯一职责 | 替换/测试边界 |
 |---|---|---|
 | `CameraSource` | 获取拥有生命周期的图像帧及 SDK 时间戳、接收时间 | Nori 实现 / Fake / 回放 |
 | `ImuSource` | 解码物理量、设备序号和接收时间，不估算采样时间 | 串口实现 / Fake |
 | `IHardSyncEngine` | 设备序号计时、触发映射和曝光中点匹配，调用已注入估计器 | 设备和仿真均由 App 显式组装 |
 | `VisionDetector` | 单帧目标识别，输出像素目标观测；不访问串口、日志或界面 | 当前识别器 / 替代识别器 |
-| `FlightStateEstimator` | 设备和仿真共用的姿态、速度与起飞估计 | 复用原 `AttitudeEstimator`，两类同步实现各自独占调用 |
-| `AttitudeEstimator` / `LaunchDetector` | 可独立替换的姿态和起飞判据子模块 | 在行为回归通过后拆开组合；起飞判据先保持不变 |
+| `FlightStateEstimator` | 设备和仿真共用的姿态、速度与起飞估计 | 直接实现 `IFlightStateEstimator`，输入领域 IMU 样本、输出领域飞行快照；两类同步实现各自独占调用，不另设适配层或拆分估计器 |
 | `LosEstimator` | 像素观测、相机内参和固定外参转换为镖体系 LOS | 纯逻辑单测 |
 | `LosRateFilter` | 使用带时间戳 LOS 与同步角速度估计 LOS 角速度 | 当前 Kalman / 其他滤波器 |
 | `GuidanceLaw` | 使用曝光同步速度及导航系 LOS 状态，计算未选轴、未限幅的弹道系请求与计算诊断 | 当前 PNG / 替代制导律 |
@@ -175,7 +179,7 @@ Nori 输入传递原始 32 位 `buffer.sequence`、带 `MONOTONIC + SOE` 标志�
 
 ### 共用状态估计，隔离同步时间
 
-设备 App 使用 `[guidance]` 的原姿态、发射判据、初速和重力配置创建 `LegacyFlightStateEstimatorAdapter`，通过既有 `IFlightStateEstimator` 注入硬同步工厂。仿真也复用同一算法。监督器只接管已组装引擎，缺少依赖时拒绝启动，不再隐式创建默认引擎。
+设备 App 使用 `[guidance]` 的原姿态、发射判据、初速和重力配置创建 `FlightStateEstimator`，通过既有 `IFlightStateEstimator` 注入硬同步工厂。仿真也复用同一算法。监督器只接管已组装引擎，缺少依赖时拒绝启动，不再隐式创建默认引擎。
 
 硬同步不再实现自己的静止标定、两帧高加速度运动判定或历史回溯积分；对应 `[hard_sync]` 专用算法配置一并删除，不替换成隐藏常量。设备同样遵循连续静止确认、所选发射判据及确认帧不积分的原语义。`imu_period_s` 已删除，硬件序号周期固定为协议规定的 1 ms；积分 dt 由原估计器读取内部连续时间，SDK 锚定只平移对外时间。序号间隙和陀螺饱和门限仅作诊断。
 

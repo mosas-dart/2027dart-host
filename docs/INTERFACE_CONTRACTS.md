@@ -433,13 +433,6 @@ public:
     virtual ~IVisionDetector() = default;
 };
 
-class IAttitudeEstimator {
-public:
-    virtual ResultCode update(const ImuSample&, AttitudeState*) noexcept = 0;
-    virtual void reset(std::uint64_t generation) noexcept = 0;
-    virtual ~IAttitudeEstimator() = default;
-};
-
 class ILaunchDetector {
 public:
     virtual ResultCode update(const ImuSample&, LaunchState*) noexcept = 0;
@@ -482,16 +475,16 @@ public:
 契约：
 
 - 识别只输出 observation，不更新全局状态、不提交命令。
-- Attitude 与 Launch 为不同的下游状态。设备硬同步与仿真同步均通过既有 `IFlightStateEstimator` 复用原 `AttitudeEstimator`，每个接受的 IMU 样本只更新一次。应用负责组装，不恢复监督器的软件时间兼容入口。
+- Attitude 与 Launch 为同一飞行快照中的不同下游状态。设备硬同步与仿真同步均通过既有 `IFlightStateEstimator` 使用 `FlightStateEstimator`，直接消费领域样本并返回领域快照，不经过旧结果类型或适配器；每个接受的 IMU 样本只更新一次。应用负责组装，不恢复监督器的软件时间兼容入口。
 - LOS/filter/guidance 的有状态实例固定由 FramePipeline 单线程调用；新会话显式 reset 清除全部状态，新起飞 generation 由 update 重新初始化。丢目标、长丢帧或时间异常只中断 LOS 角状态，不清除独立的距离积分状态。所选发射判据触发前可识别目标和计算 LOS，但不更新飞行 LOS 速率滤波器、不计算制导或下发制导指令；触发后的首个有效图像仅建立新的速率基准。
 - `IGuidanceLaw::calculate()` 返回含弹道系请求的 `GuidanceOutput`；`GuidanceCommand::overload_g` 固定为 `BallisticOverloadG`，不在计算阶段做 body 选轴、限幅或协议量化。`ICommandOutputMapper::map()` 在输出边界生成含 `DartOverloadG` 的 `MappedGuidanceCommand`，设备编码器只消费映射后的命令。
 - 对无效状态返回原因，不用“零向量”代表 invalid。由 Runtime 的基线兼容策略决定是否提交/不提交；不得由单个算法隐式发安全命令。
 
 ### 6.1 设备与仿真共用的状态估计
 
-设备和仿真均使用 `LegacyFlightStateEstimatorAdapter` 复用以下原估计器语义，参数统一来自 `[guidance]`。硬同步的独立静止阈值/窗口、运动判据、预运动回溯、初速和重力配置已删除，旧键明确拒绝；`imu_period_s` 也不再作为配置保留。`max_seq_gap` 和陀螺饱和门限只统计诊断，不替代原估计器的积分连续性判断。
+设备和仿真均使用 `FlightStateEstimator` 实现以下估计语义，参数统一来自 `[guidance]`。硬同步的独立静止阈值/窗口、运动判据、预运动回溯、初速和重力配置已删除，旧键明确拒绝；`imu_period_s` 也不再作为配置保留。`max_seq_gap` 和陀螺饱和门限只统计诊断，不替代原估计器的积分连续性判断。
 
-`[guidance] launch_speed_mps` 的配置键保持不变，内部由 `AttitudeEstimatorConfig::launch_speed_mps` 持有，要求有限且大于零，表示发射触发确认帧采用的标定初速。触发前、确认帧和 reset 后保持该初值；确认帧不积分姿态或速度，下一连续有效 IMU 样本起，先传播姿态，再执行：
+`[guidance] launch_speed_mps` 的配置键保持不变，内部由 `FlightStateEstimatorConfig::launch_speed_mps` 持有，要求有限且大于零，表示发射触发确认帧采用的标定初速。触发前、确认帧和 reset 后保持该初值；确认帧不积分姿态或速度，下一连续有效 IMU 样本起，先传播姿态，再执行：
 
 ```
 V_k = V_(k-1) + (ax_imu_k - gravity_mps2 * sin(pitch_k)) * dt
@@ -692,7 +685,7 @@ App 是唯一 Composition Root。`make_runtime_output_ports` 按既有 `output.m
 - **观测坐标与时间**：`runtime_supervisor_test` 验证建基准帧的导航系角度及有效滤波帧的同源 LOS 角度/速率；`output_mapping_test` 验证曝光矩阵的三轴姿态提取、时间插值和俯仰极点约定；`local_recorders_test` 验证 38 列 CSV 表头不含原始 IMU 重复项、无效姿态留空、独立于输出快照的补偿速率、限幅前 P/Y 精度与有效零值，以及 CSV 与显示数据一致，并通过真实遥测 worker 和 CSV writer 验证异步发送回执、首次输出不被重发覆盖、未发送留空与已发送零指令的区别。
 - **记录器和故障语义**：`local_recorders_test` 检查视频/CSV、窗口、部分停止及 rearm；`output_sink_diagnostics_test` 和 `imu_pipeline_test` 检查 IMU 队列故障传播以及日志丢弃/写入/flush 故障不升级为 runtime fault。
 - **模式组合**：`mode_composition_test` 验证 debug/match/rtsp 组合、所有模式的 IMU recorder/logger、路径分配，以及 RTSP 适配器的懒启动/错误/重置；无线关闭时验证拒绝真实 RTSP 组装。
-- **发射触发**：`launch_detection_test`、`attitude_adapter_test` 验证默认加速触发、可选两阶段确认、误触发拒绝、超时边界、断流/异常样本及复位重校准；`body_vector_runtime_test` 在两种模式及两种 PN 下验证触发前不建立飞行滤波状态、跨触发边界不下发、使用触发后的动态速度；默认算法和仿真测试覆盖参数解析、缺省/非法模式、确认时刻元数据及两种模式下真实 Socket 录制链路。
+- **发射触发**：`launch_detection_test`、`flight_state_estimator_test` 验证默认加速触发、可选两阶段确认、误触发拒绝、超时边界、断流/异常样本及复位重校准；`body_vector_runtime_test` 在两种模式及两种 PN 下验证触发前不建立飞行滤波状态、跨触发边界不下发、使用触发后的动态速度；默认算法和仿真测试覆盖参数解析、缺省/非法模式、确认时刻元数据及两种模式下真实 Socket 录制链路。
 - **控制通道**：`guidance_adapter_test`、`body_vector_pn_guidance_test` 验证滚转后的单通道选择、关闭轴精确置零、正负指令、两级限幅及诊断一致性；`default_guidance_algorithms_test` 验证 `both/pitch/yaw` 解析、缺省、非法值和两种算法的工厂输出；`png_calculation_trace_test` 验证各通道下只读追踪不改变计算结果。
 - **输出新鲜度与精度**：`command_output_mapper_test` 覆盖单调／仿真时间轴的曝光年龄边界、陈旧零请求和固定模式豁免，以及量化后通道、两级限幅和坐标诊断。`serial_output_consistency_test` 使用真实 PTY 串口及 CSV worker，验证陈旧曝光不因新提交恢复有效、运行时传递 `max_camera_age_ns` 拦截 100 ms 处理延迟，以及 0.01 g 半 LSB、近零、双轴合成限幅、加速度限幅和固定模式下实际字节／回执／CSV 一致。
 - **协议回归**：串口协议测试验证 31-byte 上行帧、外环 Y/P 三位量化及边界、完整数据区 CRC 覆盖、旧帧拒绝；硬同步和伪终端测试验证设备序号驱动的丢帧、重复/回退拒绝、16 位 trigger 非零回绕、拆粘包及真实接收时间传递。下行测试继续验证固定帧长、过载量化、两个标志独立为 0/1 且都参与 CRC；命令适配器和运行时测试验证正常制导、首帧速率不可用、目标丢失及故障清零的状态标志，并保持所选判据触发前不提交制导命令。`command_output_mapper_test` 和 `serial_command_sink_test` 验证正常模式无视觉命令时独立发布 IMU 发射位、识别首帧零过载及发射前历史请求门控；后者使用 Linux 伪终端验证启动零过载、120 Hz 结果按 100 Hz 采样、慢更新时重发、按提交时刻超时、失效归零、代际隔离、重启和可中断停止；触发前的周期串口帧始终为零过载。

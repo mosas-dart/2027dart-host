@@ -1,5 +1,5 @@
 #include <mosas/runtime/runtime_supervisor.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 
 #include "body_vector_test_support.hpp"
 #include "fakes/fake_algorithm_ports.hpp"
@@ -165,7 +165,7 @@ int verify_initialization_logging() {
     outputs.logger = std::move(logger);
     auto dependencies = test::mapped_dependencies();
     dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(
-        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(), 32);
+        std::make_unique<runtime::FlightStateEstimator>(), 32);
     dependencies.vision_detector = std::make_unique<test::FakeVisionDetector>();
     dependencies.los_estimator = std::make_unique<test::FakeLosEstimator>();
     dependencies.los_rate_filter = std::make_unique<test::FakeLosRateFilter>();

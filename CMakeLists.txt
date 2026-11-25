@@ -68,8 +68,7 @@ add_library(mosas_guidance STATIC
 configure_mosas_target(mosas_guidance)
 
 add_library(mosas_runtime STATIC
-    src/runtime/attitude_estimator.cpp
-    src/runtime/legacy_flight_state_adapter.cpp
+    src/runtime/flight_state_estimator.cpp
     src/runtime/async_info_logger.cpp
     src/runtime/command_output.cpp
     src/runtime/frame_pipeline.cpp
@@ -337,14 +336,6 @@ if(BUILD_TESTING)
     target_link_libraries(image_frame_test PRIVATE mosas_contract_core)
     add_test(NAME image_frame_test COMMAND image_frame_test)
 
-    add_executable(algorithm_port_contracts_test
-        tests/algorithm_port_contracts_test.cpp
-    )
-    configure_mosas_target(algorithm_port_contracts_test)
-    target_link_libraries(algorithm_port_contracts_test PRIVATE mosas_contract_core)
-    add_test(NAME algorithm_port_contracts_test
-        COMMAND algorithm_port_contracts_test)
-
     add_executable(camera_time_test tests/camera_time_test.cpp)
     configure_mosas_target(camera_time_test)
     target_link_libraries(camera_time_test PRIVATE mosas_contract_core)
@@ -416,10 +407,10 @@ if(BUILD_TESTING)
         add_test(NAME image_adapter_test COMMAND image_adapter_test)
     endif()
 
-    add_executable(attitude_adapter_test tests/attitude_adapter_test.cpp)
-    configure_mosas_target(attitude_adapter_test)
-    target_link_libraries(attitude_adapter_test PRIVATE mosas_runtime)
-    add_test(NAME attitude_adapter_test COMMAND attitude_adapter_test)
+    add_executable(flight_state_estimator_test tests/flight_state_estimator_test.cpp)
+    configure_mosas_target(flight_state_estimator_test)
+    target_link_libraries(flight_state_estimator_test PRIVATE mosas_runtime)
+    add_test(NAME flight_state_estimator_test COMMAND flight_state_estimator_test)
 
     add_executable(launch_detection_test tests/launch_detection_test.cpp)
     configure_mosas_target(launch_detection_test)

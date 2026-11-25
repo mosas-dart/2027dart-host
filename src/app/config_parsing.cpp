@@ -691,7 +691,7 @@ bool validate_guidance(const std::filesystem::path& path, const AppConfig& confi
         !guidance::CommandOutputMapper::valid_config(mapping)) {
         return fail_global(path, "惯性系角度滤波或弹道系比例导引参数无效", error);
     }
-    if (!runtime::AttitudeEstimator::valid_config(attitude)) {
+    if (!runtime::FlightStateEstimator::valid_config(attitude)) {
         return fail_global(path, "姿态/发射触发参数无效", error);
     }
     const auto& intrinsics = config.guidance.camera_intrinsics;

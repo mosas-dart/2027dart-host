@@ -9,7 +9,7 @@
 
 #include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/runtime/frame_rate_meter.hpp>
-#include <mosas/runtime/latest_frame_queue.hpp>
+#include <mosas/common/containers/queue.hpp>
 #include <mosas/runtime/runtime_interfaces.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 #include <mosas/runtime/timing_distribution.hpp>
@@ -143,7 +143,7 @@ class FramePipeline final {
     LaunchGenerationCoordinator& generation_coordinator_;
     OutputDispatcher& output_dispatcher_;
     FramePipelineCallbacks callbacks_;
-    LatestFrameQueue<QueuedCameraFrame> capture_queue_;
+    common::containers::Queue<QueuedCameraFrame> capture_queue_;
     std::thread capture_thread_;
     std::thread processing_thread_;
     FrameRateMeter capture_fps_meter_;

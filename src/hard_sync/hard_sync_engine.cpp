@@ -42,7 +42,7 @@ bool finite(const Vec3d& v) noexcept {
 
 struct PoseSample {
     std::uint32_t imu_seq = 0;
-    common::Quaternion q;
+    common::math::Quaternion q;
     Vec3d gyro;
     double speed_mps = 0.0;
     AttitudeMode mode = AttitudeMode::static_calib;
@@ -50,7 +50,7 @@ struct PoseSample {
     std::int64_t launch_transition_time_ns = -1;
 };
 
-void store_attitude(SyncAlignedPose& pose, const common::Quaternion& q, const Vec3d& gyro,
+void store_attitude(SyncAlignedPose& pose, const common::math::Quaternion& q, const Vec3d& gyro,
                     double speed_mps, AttitudeMode mode) noexcept {
     pose.q_w_from_b = q;
     pose.r_w_from_b = q.to_matrix();
@@ -399,7 +399,7 @@ public:
                    std::unique_ptr<ports::IFlightStateEstimator> estimator, LogCallback logger)
         : cfg_(config),
           logger_(std::move(logger)),
-          r_body_from_cam_(common::Quaternion::from_euler(
+          r_body_from_cam_(common::math::Quaternion::from_euler(
               cfg_.cam_to_body_roll_rad, cfg_.cam_to_body_pitch_rad, cfg_.cam_to_body_yaw_rad).to_matrix()),
           estimator_(std::move(estimator)),
           aligner_(cfg_) {}
@@ -441,7 +441,7 @@ public:
                 ? AttitudeMode::dynamic_integration : AttitudeMode::static_calib;
             if (state.attitude.valid) {
                 const auto& corrected = state.attitude.corrected_angular_velocity;
-                imu_.push({packet.imu_seq, common::Quaternion::from_matrix(state.attitude.navigation_from_dart.matrix()),
+                imu_.push({packet.imu_seq, common::math::Quaternion::from_matrix(state.attitude.navigation_from_dart.matrix()),
                            {corrected.x, corrected.y, corrected.z}, state.speed_mps.value,
                            diag_.mode, sample.time, state.launch.transition_time.monotonic_ns});
                 wrote_pose = true;

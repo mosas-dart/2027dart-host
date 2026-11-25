@@ -3,7 +3,7 @@
 #include <mosas/app/output_factory.hpp>
 #include <mosas/simulation/simulation_contract.hpp>
 #include <mosas/simulation/simulation_sync_engine.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 #include <mosas/simulation/simulation_command_sink.hpp>
 #include <mosas/simulation/simulation_vision_audit.hpp>
 #include <algorithm>
@@ -152,7 +152,7 @@ void SimulationRunner::step() {
             auto algorithms=make_default_guidance_algorithms(config_.app.algorithms,std::move(observer));
             algorithms.monotonic_clock=std::make_unique<adapters::SimulationClock>(session_);
             algorithms.hard_sync_engine=std::make_shared<adapters::SimulationSyncEngine>(
-                session_,std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(config_.app.algorithms.attitude),
+                session_,std::make_unique<runtime::FlightStateEstimator>(config_.app.algorithms.attitude),
                 runtime_config.dart_from_camera.matrix());
             auto camera=std::make_unique<adapters::SimulationCameraSource>(session_,config_.sync_budget_ns);
             camera_=camera.get();

@@ -8,7 +8,7 @@
 #define MOSAS_OUTPUT_IMU_CSV_RECORDER_HPP
 
 #include <mosas/runtime/output_ports.hpp>
-#include <mosas/common/spsc_ring.hpp>
+#include <mosas/common/containers/spsc_ring.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -59,7 +59,7 @@ private:
 
     std::string recording_base_path_;
     std::string imu_csv_path_;
-    common::SpscRing<domain::ImuKinematicSample> sample_queue_;
+    common::containers::SpscRing<domain::ImuKinematicSample> sample_queue_;
     std::ofstream writer_;
     std::thread worker_;
     std::atomic<bool> accepting_samples_{false};

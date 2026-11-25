@@ -1,5 +1,5 @@
 #include <mosas/simulation/simulation_audit.hpp>
-#include <mosas/common/spsc_ring.hpp>
+#include <mosas/common/containers/spsc_ring.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -113,7 +113,7 @@ std::optional<SimulationAuditOptions> parse_simulation_audit_options(const std::
     validate_options(options);return options;
 }
 struct SimulationAudit::Impl {
-    std::array<std::unique_ptr<common::SpscRing<Event>>,roles> queues;
+    std::array<std::unique_ptr<common::containers::SpscRing<Event>>,roles> queues;
     std::array<std::atomic_flag,roles> producer_busy{};
     std::array<std::uint64_t,roles> last_frame{};
     SimulationAuditOptions options;std::uint64_t session;int fd=-1;std::thread worker;
@@ -145,7 +145,7 @@ struct SimulationAudit::Impl {
         if(std::isfinite(metadata.maximum_command_acceleration)) real(meta,metadata.maximum_command_acceleration);
         else meta<<"null"; // +inf 表示禁用，不写入非法 JSON 数字。
         meta<<"}\n";
-        for(std::size_t role=0;role<roles;++role){queues[role]=std::make_unique<common::SpscRing<Event>>(capacity);producer_busy[role].clear();}
+        for(std::size_t role=0;role<roles;++role){queues[role]=std::make_unique<common::containers::SpscRing<Event>>(capacity);producer_busy[role].clear();}
         std::filesystem::create_directories(options.directory);
         const auto directory=options.directory/("session-"+std::to_string(id));
         if(!std::filesystem::create_directory(directory))throw std::runtime_error("audit session directory already exists");

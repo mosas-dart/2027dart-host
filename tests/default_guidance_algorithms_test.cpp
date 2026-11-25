@@ -2,7 +2,7 @@
 #include <mosas/app/app_config.hpp>
 #include <mosas/guidance/inertial_angle_los_filter.hpp>
 #include <mosas/guidance/pinhole_los_estimator.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 #include "command_output_test_support.hpp"
 #include "test_support.hpp"
 #include <filesystem>
@@ -135,7 +135,7 @@ int main() {
     CHECK(config.algorithms.attitude.stationary_confirm_ns==300'000'000);
     for(const std::string mode:{"acceleration","two_stage"}) {
         CHECK(file.load("launch_detection_mode="+mode+"\n",config,error));
-        runtime::LegacyFlightStateEstimatorAdapter estimator(config.algorithms.attitude);
+        runtime::FlightStateEstimator estimator(config.algorithms.attitude);
         domain::ImuKinematicSample imu;
         imu.acceleration={0,9.80665,0};
         for(std::int64_t ms=0;ms<=200;ms+=5) {

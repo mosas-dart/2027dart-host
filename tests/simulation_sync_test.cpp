@@ -1,7 +1,7 @@
 #include <mosas/simulation/simulation_sources.hpp>
 #include <mosas/simulation/simulation_sync_engine.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 #include "fakes/fake_algorithm_ports.hpp"
 #include "fakes/fake_clock.hpp"
 #include "fakes/fake_command_sink.hpp"

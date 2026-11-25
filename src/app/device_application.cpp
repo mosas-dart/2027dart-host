@@ -3,7 +3,7 @@
 #include <mosas/adapters/host_adapters.hpp>
 #include <mosas/app/default_guidance_algorithms.hpp>
 #include <mosas/app/output_factory.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 
 #include <algorithm>
 #include <csignal>
@@ -196,7 +196,7 @@ int start_device_runtime(const AppConfig& config, DeviceApplicationComponents& c
     components.camera_source_status->set_logger(*outputs.logger);
     algorithms.hard_sync_engine = hard_sync::create_hard_sync_engine(
         config.hard_sync,
-        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(config.algorithms.attitude),
+        std::make_unique<runtime::FlightStateEstimator>(config.algorithms.attitude),
         [logger = outputs.logger.get(), clock = algorithms.monotonic_clock.get()](const std::string& message) {
             runtime::RuntimeLogEvent event{};
             event.kind = runtime::RuntimeLogEventKind::text;

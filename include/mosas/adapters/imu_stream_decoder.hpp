@@ -7,7 +7,7 @@
 #ifndef MOSAS_ADAPTERS_IMU_STREAM_DECODER_HPP
 #define MOSAS_ADAPTERS_IMU_STREAM_DECODER_HPP
 
-#include <mosas/common/spsc_ring.hpp>
+#include <mosas/common/containers/spsc_ring.hpp>
 #include <mosas/runtime/imu_angular_velocity.hpp>
 #include <mosas/runtime/raw_serial_chunk.hpp>
 
@@ -87,7 +87,7 @@ private:
     static constexpr std::size_t kRawBufferSize = 4096;
 
     runtime::TimestampNs wire_byte_period_ns_ = 0;
-    common::SpscRing<runtime::ImuAngularVelocitySample> output_queue_;
+    common::containers::SpscRing<runtime::ImuAngularVelocitySample> output_queue_;
 
     std::array<std::uint8_t, kRawBufferSize> buffer_{};
     std::size_t buffered_size_ = 0;

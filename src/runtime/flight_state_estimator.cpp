@@ -1,9 +1,11 @@
-#include <mosas/runtime/attitude_estimator.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 
 #include <cmath>
 
 namespace mosas::runtime {
 namespace {
+using common::math::Vector3;
+using common::math::RotationMatrix3;
 
 constexpr double kEpsilon = 1e-12;
 
@@ -11,13 +13,13 @@ bool finite(double value) noexcept { return std::isfinite(value); }
 
 }  // namespace
 
-AttitudeEstimator::AttitudeEstimator(const AttitudeEstimatorConfig& config)
-    : config_(valid_config(config) ? config : AttitudeEstimatorConfig{}) {
+FlightStateEstimator::FlightStateEstimator(const FlightStateEstimatorConfig& config)
+    : config_(valid_config(config) ? config : FlightStateEstimatorConfig{}) {
     reset();
 }
 
-bool AttitudeEstimator::valid_config(
-    const AttitudeEstimatorConfig& config) noexcept {
+bool FlightStateEstimator::valid_config(
+    const FlightStateEstimatorConfig& config) noexcept {
     return (config.launch_detection_mode == LaunchDetectionMode::acceleration ||
             config.launch_detection_mode == LaunchDetectionMode::two_stage) &&
            finite(config.gravity_mps2) && config.gravity_mps2 > 0.0 &&
@@ -46,15 +48,15 @@ bool AttitudeEstimator::valid_config(
            config.maximum_sample_gap_ns > 0;
 }
 
-bool AttitudeEstimator::finite_vector(const Vector3& value) noexcept {
+bool FlightStateEstimator::finite_vector(const Vector3& value) noexcept {
     return finite(value.x) && finite(value.y) && finite(value.z);
 }
 
-double AttitudeEstimator::vector_norm(const Vector3& value) noexcept {
+double FlightStateEstimator::vector_norm(const Vector3& value) noexcept {
     return std::hypot(std::hypot(value.x, value.y), value.z);
 }
 
-common::Quaternion AttitudeEstimator::delta_from_body_rate(
+common::math::Quaternion FlightStateEstimator::delta_from_body_rate(
     const Vector3& angular_velocity, double dt_seconds) noexcept {
     const double half_angle_x = 0.5 * angular_velocity.x * dt_seconds;
     const double half_angle_y = 0.5 * angular_velocity.y * dt_seconds;
@@ -66,50 +68,69 @@ common::Quaternion AttitudeEstimator::delta_from_body_rate(
         return {};
     }
     if (angle < kEpsilon) {
-        return common::Quaternion{1.0, half_angle_x, half_angle_y, half_angle_z}.normalized();
+        return common::math::Quaternion{1.0, half_angle_x, half_angle_y, half_angle_z}.normalized();
     }
     const double scale = std::sin(angle) / angle;
-    return common::Quaternion{std::cos(angle), half_angle_x * scale,
+    return common::math::Quaternion{std::cos(angle), half_angle_x * scale,
                               half_angle_y * scale, half_angle_z * scale}.normalized();
 }
 
-RotationMatrix3 AttitudeEstimator::to_matrix(
-    const common::Quaternion& value) noexcept {
+RotationMatrix3 FlightStateEstimator::to_matrix(
+    const common::math::Quaternion& value) noexcept {
     const auto matrix = value.to_matrix();
     return {matrix[0], matrix[1], matrix[2],
             matrix[3], matrix[4], matrix[5],
             matrix[6], matrix[7], matrix[8]};
 }
 
-double AttitudeEstimator::pitch_from_matrix(
+double FlightStateEstimator::pitch_from_matrix(
     const RotationMatrix3& matrix) noexcept {
     return std::atan2(matrix.m10, std::hypot(matrix.m00, matrix.m20));
 }
 
-double AttitudeEstimator::roll_from_matrix(
+double FlightStateEstimator::roll_from_matrix(
     const RotationMatrix3& matrix) noexcept {
     return std::atan2(-matrix.m12, matrix.m11);
 }
 
-AttitudeEstimate AttitudeEstimator::make_estimate(
+domain::FlightStateSnapshot FlightStateEstimator::make_snapshot(
+    const domain::ImuKinematicSample& sample,
     TimestampNs timestamp_ns, bool valid) const noexcept {
     const RotationMatrix3 matrix = to_matrix(orientation_);
-    const double pitch = pitch_from_matrix(matrix);
-    const double roll = roll_from_matrix(matrix);
-    AttitudeEstimate estimate{};
-    estimate.timestamp_ns = timestamp_ns;
-    estimate.body_to_navigation = matrix;
-    estimate.pitch_rad = pitch;
-    estimate.roll_rad = roll;
-    estimate.speed_mps = speed_mps_;
-    estimate.launched = launch_stage_ == LaunchStage::triggered;
-    estimate.valid = valid;
-    estimate.launch_timestamp_ns = launch_timestamp_ns_;
-    estimate.corrected_angular_velocity = corrected_angular_velocity_;
-    return estimate;
+    domain::FlightStateSnapshot snapshot{};
+    snapshot.time = sample.time;
+    snapshot.imu_sample = sample;
+    snapshot.imu_sample.angular_velocity = {
+        corrected_angular_velocity_.x, corrected_angular_velocity_.y,
+        corrected_angular_velocity_.z};
+    snapshot.attitude.time = sample.time;
+    snapshot.attitude.time.monotonic_ns = timestamp_ns;
+    snapshot.attitude.navigation_from_dart =
+        domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>(
+            {matrix.m00, matrix.m01, matrix.m02,
+             matrix.m10, matrix.m11, matrix.m12,
+             matrix.m20, matrix.m21, matrix.m22});
+    snapshot.attitude.pitch_rad.value = pitch_from_matrix(matrix);
+    snapshot.attitude.roll_rad.value = roll_from_matrix(matrix);
+    snapshot.attitude.corrected_angular_velocity = snapshot.imu_sample.angular_velocity;
+    snapshot.attitude.valid = valid;
+    snapshot.speed_mps.value = speed_mps_;
+    const bool launched = launch_stage_ == LaunchStage::triggered;
+    snapshot.launch.phase = launched ? domain::LaunchPhase::launched
+                                     : domain::LaunchPhase::pre_launch;
+    snapshot.launch.reason = launched ? domain::LaunchReason::threshold_confirmed
+                                      : domain::LaunchReason::not_started;
+    if (launch_timestamp_ns_ >= 0) {
+        snapshot.launch.transition_time = sample.time;
+        snapshot.launch.transition_time.monotonic_ns = launch_timestamp_ns_;
+        if (sample.time.source == domain::TimestampSource::simulation) {
+            snapshot.launch.transition_time.source_time_ns = launch_timestamp_ns_;
+        }
+    }
+    return snapshot;
 }
 
-bool AttitudeEstimator::is_stationary(
+bool FlightStateEstimator::is_stationary(
     const Vector3& acceleration,
     const Vector3& angular_velocity) const noexcept {
     const double acceleration_norm = vector_norm(acceleration);
@@ -120,7 +141,7 @@ bool AttitudeEstimator::is_stationary(
            angular_velocity_norm <= config_.gyro_stationary_threshold_rad_s;
 }
 
-void AttitudeEstimator::update_gyro_bias(
+void FlightStateEstimator::update_gyro_bias(
     const Vector3& angular_velocity) noexcept {
     if (!has_gyro_bias_) {
         gyro_bias_ = angular_velocity;
@@ -137,7 +158,7 @@ void AttitudeEstimator::update_gyro_bias(
                    (1.0 - alpha) * gyro_bias_.z;
 }
 
-bool AttitudeEstimator::update_prelaunch_attitude(
+bool FlightStateEstimator::update_prelaunch_attitude(
     const Vector3& acceleration) noexcept {
     const Vector3 up_force = config_.accelerometer_specific_force
                                  ? acceleration
@@ -156,11 +177,11 @@ bool AttitudeEstimator::update_prelaunch_attitude(
         return false;
     }
     // 重力只用于滚转和俯仰初始化，航向保持初始值。
-    orientation_ = common::Quaternion::from_euler(roll, pitch, 0.0);
+    orientation_ = common::math::Quaternion::from_euler(roll, pitch, 0.0);
     return true;
 }
 
-void AttitudeEstimator::reset_launch_detection() noexcept {
+void FlightStateEstimator::reset_launch_detection() noexcept {
     launch_stage_ = LaunchStage::awaiting_acceleration;
     launch_candidate_start_ns_ = -1;
     acceleration_confirmed_ns_ = -1;
@@ -168,7 +189,7 @@ void AttitudeEstimator::reset_launch_detection() noexcept {
     has_launch_baseline_ = false;
 }
 
-void AttitudeEstimator::update_launch_state(
+void FlightStateEstimator::update_launch_state(
     double current_ax, double acceleration_norm,
     TimestampNs timestamp_ns) noexcept {
     if (launch_stage_ == LaunchStage::awaiting_release &&
@@ -208,14 +229,14 @@ void AttitudeEstimator::update_launch_state(
     }
 }
 
-AttitudeEstimate AttitudeEstimator::update(
+domain::FlightStateSnapshot FlightStateEstimator::update(
     const domain::ImuKinematicSample& sample) noexcept {
     const auto timestamp_ns = sample.time.monotonic_ns;
     const Vector3 acceleration{sample.acceleration.x, sample.acceleration.y, sample.acceleration.z};
     const Vector3 angular_velocity{sample.angular_velocity.x, sample.angular_velocity.y, sample.angular_velocity.z};
     // 旧样本不属于当前连续段，即使载荷损坏也不能撤销当前检测证据。
     if (timestamp_ns >= 0 && timestamp_ns <= last_timestamp_ns_) {
-        return last_estimate_;
+        return make_snapshot(sample, last_timestamp_ns_, last_state_.attitude.valid);
     }
     const double acceleration_norm = vector_norm(acceleration);
     const bool was_launched = launch_stage_ == LaunchStage::triggered;
@@ -225,7 +246,7 @@ AttitudeEstimate AttitudeEstimator::update(
             reset_launch_detection();
         }
         has_timestamp_ = false;
-        return last_estimate_;
+        return make_snapshot(sample, last_timestamp_ns_, last_state_.attitude.valid);
     }
 
     const bool continuous =
@@ -235,7 +256,7 @@ AttitudeEstimate AttitudeEstimator::update(
         reset_launch_detection();
     }
 
-    bool attitude_valid = last_estimate_.valid;
+    bool attitude_valid = last_state_.attitude.valid;
     const bool stationary =
         launch_stage_ == LaunchStage::awaiting_acceleration &&
         is_stationary(acceleration, angular_velocity);
@@ -290,11 +311,11 @@ AttitudeEstimate AttitudeEstimator::update(
 
     last_timestamp_ns_ = timestamp_ns;
     has_timestamp_ = true;
-    last_estimate_ = make_estimate(timestamp_ns, attitude_valid);
-    return last_estimate_;
+    last_state_ = make_snapshot(sample, timestamp_ns, attitude_valid);
+    return last_state_;
 }
 
-void AttitudeEstimator::reset() noexcept {
+void FlightStateEstimator::reset() noexcept {
     orientation_ = {};
     gyro_bias_ = {0.0, 0.0, 0.0};
     filtered_acceleration_ = {0.0, 0.0, 0.0};
@@ -306,7 +327,7 @@ void AttitudeEstimator::reset() noexcept {
     has_gyro_bias_ = false;
     has_timestamp_ = false;
     launch_timestamp_ns_ = -1;
-    last_estimate_ = make_estimate(-1, false);
+    last_state_ = make_snapshot({}, -1, false);
 }
 
 }  // namespace mosas::runtime

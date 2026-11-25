@@ -1,17 +1,17 @@
 /**
- * @file    attitude_estimator.hpp
- * @brief   声明运行时姿态估计器及其配置。
- * @details 接收 IMU 样本，返回姿态估计与相关状态。
+ * @file    flight_state_estimator.hpp
+ * @brief   声明统一的飞行状态估计器及其配置。
+ * @details 实现飞行状态端口，单次更新姿态、速度和发射状态。
  */
 
-#ifndef MOSAS_RUNTIME_ATTITUDE_ESTIMATOR_HPP
-#define MOSAS_RUNTIME_ATTITUDE_ESTIMATOR_HPP
+#ifndef MOSAS_RUNTIME_FLIGHT_STATE_ESTIMATOR_HPP
+#define MOSAS_RUNTIME_FLIGHT_STATE_ESTIMATOR_HPP
 
-#include <mosas/common/quaternion.hpp>
-#include <mosas/domain/contracts.hpp>
+#include <mosas/common/math/quaternion.hpp>
+#include <mosas/common/math/rotation_matrix3.hpp>
+#include <mosas/common/math/vector3.hpp>
+#include <mosas/ports/flight_state_estimator.hpp>
 #include <mosas/runtime/clock.hpp>
-#include <mosas/runtime/vector3.hpp>
-#include <mosas/runtime/rotation_matrix3.hpp>
 
 #include <cstdint>
 
@@ -23,7 +23,8 @@ enum class LaunchDetectionMode {
     two_stage,    ///< 加速确认后还须连续低比力确认离架。
 };
 
-struct AttitudeEstimatorConfig {
+/** @brief 姿态校准、发射判据及纵向速度积分参数；构造后不可热切换。 */
+struct FlightStateEstimatorConfig {
     /** @brief 默认保留单阶段加速触发；两种模式共用标定、异常保护和积分流程。 */
     LaunchDetectionMode launch_detection_mode = LaunchDetectionMode::acceleration;
     double gravity_mps2 = 9.80665;
@@ -54,80 +55,70 @@ struct AttitudeEstimatorConfig {
     bool accelerometer_specific_force = true;
 };
 
-struct AttitudeEstimate {
-    TimestampNs timestamp_ns = -1;
-    RotationMatrix3 body_to_navigation{
-        1.0, 0.0, 0.0,
-        0.0, 1.0, 0.0,
-        0.0, 0.0, 1.0};
-    double pitch_rad = 0.0;
-    double roll_rad = 0.0;
-    /** @brief 与当前姿态同一 IMU 时刻的纵向速度估计，单位 m/s。 */
-    double speed_mps = 0.0;
-    /** @brief 所选发射判据已确认；acceleration 不代表已实际离架。 */
-    bool launched = false;
-    bool valid = false;
-    /** @brief 所选判据的确认帧时刻，单位 ns；不是候选起点。 */
-    TimestampNs launch_timestamp_ns = -1;
-    // 扣除静止阶段估计零偏后的角速度，供姿态和制导使用。
-    Vector3 corrected_angular_velocity{0.0, 0.0, 0.0};
-};
-
-class AttitudeEstimator final {
+/** @brief 同一次 IMU 更新产生姿态、纵向速度与发射状态；由单一线程调用。 */
+class FlightStateEstimator final : public ports::IFlightStateEstimator {
 public:
     /**
      * @brief 创建姿态、发射触发状态和纵向速度估计器；模式在构造时固定。
      * @param config 估计参数；无效配置整体回退为默认配置。
      */
-    explicit AttitudeEstimator(const AttitudeEstimatorConfig& config = {});
+    explicit FlightStateEstimator(const FlightStateEstimatorConfig& config = {});
 
-    AttitudeEstimator(const AttitudeEstimator&) = delete;
-    AttitudeEstimator& operator=(const AttitudeEstimator&) = delete;
+    FlightStateEstimator(const FlightStateEstimator&) = delete;
+    FlightStateEstimator& operator=(const FlightStateEstimator&) = delete;
 
     /**
      * @brief 校验模式及全部姿态/触发参数，包括当前模式未使用的离架参数。
      * @param config 待校验参数，时间单位 ns，加速度单位 m/s²。
      * @return 模式有效、参数有限、范围及离架阈值/确认超时关系均有效时为 true。
      */
-    static bool valid_config(const AttitudeEstimatorConfig& config) noexcept;
+    static bool valid_config(const FlightStateEstimatorConfig& config) noexcept;
 
     /**
      * @brief 连续静止确认后用 EMA 重力矢量校准姿态，触发后才积分姿态和速度。
      * @param sample 镖体系 IMU 样本；加速度为比力，单位 m/s²，角速度单位 rad/s。
-     * @return 同步状态；无效或非递增样本返回上一状态。
+     * @return 领域快照；被拒样本保留上一估计及姿态时间，外层时间和输入元数据来自本次输入。
      * @note 首次静止确认前姿态无效且禁止触发；两种模式均冻结触发前的非静止姿态。
      * 扰动清除静止计时和 EMA 候选，重新连续静止确认前保持上次锁定姿态。
      * 确认帧保持静止校准姿态和标定初速。
      * 下一连续有效帧起执行陀螺传播和 V += (ax - gravity * sin(pitch)) * dt。
      * 新的无效样本或断流取消待发射证据并中断积分；非负的重复/回退时间戳优先忽略。
      */
-    AttitudeEstimate update(const domain::ImuKinematicSample& sample) noexcept;
+    domain::FlightStateSnapshot update(const domain::ImuKinematicSample& sample) noexcept override;
 
     /** @brief 清除姿态、零偏和触发状态，速度恢复为标定初值；保留所选模式。 */
-    void reset() noexcept;
+    void reset() noexcept override;
 
 private:
     enum class LaunchStage { awaiting_acceleration, awaiting_release, triggered };
 
-    static bool finite_vector(const Vector3& value) noexcept;
-    static double vector_norm(const Vector3& value) noexcept;
-    static common::Quaternion delta_from_body_rate(const Vector3& angular_velocity,
-                                                   double dt_seconds) noexcept;
-    static RotationMatrix3 to_matrix(const common::Quaternion& value) noexcept;
-    static double pitch_from_matrix(const RotationMatrix3& matrix) noexcept;
-    static double roll_from_matrix(const RotationMatrix3& matrix) noexcept;
+    static bool finite_vector(const common::math::Vector3& value) noexcept;
+    static double vector_norm(const common::math::Vector3& value) noexcept;
+    static common::math::Quaternion delta_from_body_rate(
+        const common::math::Vector3& angular_velocity, double dt_seconds) noexcept;
+    static common::math::RotationMatrix3 to_matrix(const common::math::Quaternion& value) noexcept;
+    static double pitch_from_matrix(const common::math::RotationMatrix3& matrix) noexcept;
+    static double roll_from_matrix(const common::math::RotationMatrix3& matrix) noexcept;
 
-    AttitudeEstimate make_estimate(TimestampNs timestamp_ns,
-                                   bool valid) const noexcept;
-    bool is_stationary(const Vector3& acceleration,
-                       const Vector3& angular_velocity) const noexcept;
-    void update_gyro_bias(const Vector3& angular_velocity) noexcept;
+    /**
+     * @brief 以当前计算状态构建领域快照，并保留输入的时钟元数据。
+     * @param sample 本次输入；其时间不一定是已接受的估计时间。
+     * @param timestamp_ns 最近接受的估计时间；未接受过输入时为 -1。
+     * @param valid 当前姿态是否已完成静止确认。
+     * @return 飞行状态；IMU 角速度为零偏修正后的值。
+     */
+    domain::FlightStateSnapshot make_snapshot(
+        const domain::ImuKinematicSample& sample,
+        TimestampNs timestamp_ns, bool valid) const noexcept;
+    bool is_stationary(const common::math::Vector3& acceleration,
+                       const common::math::Vector3& angular_velocity) const noexcept;
+    void update_gyro_bias(const common::math::Vector3& angular_velocity) noexcept;
     /**
      * @brief 从已确认静止段的平滑重力矢量更新滚转和俯仰，不估计航向。
      * @param acceleration EMA 比力或重力矢量，符号由配置决定，单位 m/s²。
      * @return 矢量非退化且角度有限时为 true，并更新内部姿态。
      */
-    bool update_prelaunch_attitude(const Vector3& acceleration) noexcept;
+    bool update_prelaunch_attitude(const common::math::Vector3& acceleration) noexcept;
     /**
      * @brief 累计连续证据；按所选模式在加速确认或随后离架确认时触发。
      * @param current_ax 当前 X 轴比力，单位 m/s²。
@@ -139,26 +130,26 @@ private:
     /** @brief 清除触发证据与静止候选并要求重校准；不改变已锁姿态和零偏。 */
     void reset_launch_detection() noexcept;
 
-    AttitudeEstimatorConfig config_;
-    common::Quaternion orientation_{};
-    Vector3 gyro_bias_{0.0, 0.0, 0.0};
-    Vector3 corrected_angular_velocity_{0.0, 0.0, 0.0};
+    FlightStateEstimatorConfig config_;
+    common::math::Quaternion orientation_{};
+    common::math::Vector3 gyro_bias_{0.0, 0.0, 0.0};
+    common::math::Vector3 corrected_angular_velocity_{0.0, 0.0, 0.0};
     double speed_mps_ = 0.0;
     double launch_baseline_x_ = 0.0;
     TimestampNs launch_candidate_start_ns_ = -1;
     TimestampNs acceleration_confirmed_ns_ = -1;
     TimestampNs last_timestamp_ns_ = -1;
     TimestampNs stationary_start_ns_ = -1;
-    Vector3 filtered_acceleration_{0.0, 0.0, 0.0};
+    common::math::Vector3 filtered_acceleration_{0.0, 0.0, 0.0};
     bool has_launch_baseline_ = false;
     bool has_gyro_bias_ = false;
     // 无效样本打断积分连续性，但 last_timestamp_ns_ 仍保留用于拒绝时间回退。
     bool has_timestamp_ = false;
     LaunchStage launch_stage_ = LaunchStage::awaiting_acceleration;
     TimestampNs launch_timestamp_ns_ = -1;
-    AttitudeEstimate last_estimate_{};
+    domain::FlightStateSnapshot last_state_{};
 };
 
 }  // namespace mosas::runtime
 
-#endif  // MOSAS_RUNTIME_ATTITUDE_ESTIMATOR_HPP
+#endif  // MOSAS_RUNTIME_FLIGHT_STATE_ESTIMATOR_HPP

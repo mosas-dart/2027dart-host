@@ -4,8 +4,8 @@
  * @details 队列在构造时分配存储，入队和出队接口不等待对端。
  */
 
-#ifndef MOSAS_COMMON_SPSC_RING_HPP
-#define MOSAS_COMMON_SPSC_RING_HPP
+#ifndef MOSAS_COMMON_CONTAINERS_SPSC_RING_HPP
+#define MOSAS_COMMON_CONTAINERS_SPSC_RING_HPP
 
 #include <atomic>
 #include <cstddef>
@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mosas::common {
+namespace mosas::common::containers {
 
 // 单生产者、单消费者固定容量环形队列；构造完成后不分配内存、不加锁。
 template <typename T>
@@ -96,6 +96,6 @@ private:
     alignas(64) std::atomic<std::size_t> tail_{0};
 };
 
-}  // namespace mosas::common
+}  // namespace mosas::common::containers
 
-#endif  // MOSAS_COMMON_SPSC_RING_HPP
+#endif  // MOSAS_COMMON_CONTAINERS_SPSC_RING_HPP

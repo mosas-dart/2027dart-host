@@ -7,7 +7,7 @@
 #ifndef MOSAS_HARD_SYNC_HARD_SYNC_INTERFACE_HPP
 #define MOSAS_HARD_SYNC_HARD_SYNC_INTERFACE_HPP
 
-#include <mosas/common/quaternion.hpp>
+#include <mosas/common/math/quaternion.hpp>
 #include <mosas/domain/time.hpp>
 #include <mosas/ports/flight_state_estimator.hpp>
 
@@ -90,7 +90,7 @@ struct SyncAlignedPose {
     std::uint64_t matched_trig_seq = 0;
     std::uint32_t trig_imu_seq = 0;
     domain::SensorTime time{};          ///< 曝光中点或 IMU 采样时间；下游计算、记录和命令共用。
-    common::Quaternion q_w_from_b{}; ///< 机体系 B -> 世界系 W，+X前 +Y上 +Z右。
+    common::math::Quaternion q_w_from_b{}; ///< 机体系 B -> 世界系 W，+X前 +Y上 +Z右。
     Mat3d r_w_from_b{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     Vec3d gyro_unbiased_rad_s{};
     double speed_mps = 0.0;                     ///< 沿弹体前向插值飞行速度，单位：m/s。

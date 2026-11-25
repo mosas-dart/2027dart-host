@@ -11,7 +11,7 @@
 #include <mosas/guidance/command_output_mapper.hpp>
 #include <mosas/vision/vision_types.hpp>
 #include <mosas/guidance/inertial_angle_los_filter.hpp>
-#include <mosas/runtime/attitude_estimator.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 #include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/output/output_config.hpp>
@@ -76,7 +76,7 @@ struct GuidanceAlgorithmConfig {
     guidance::InertialAngleLosFilterConfig los_filter{};
     guidance::BallisticPngConfig ballistic_png{};
     guidance::CommandMappingConfig command_mapping{};
-    runtime::AttitudeEstimatorConfig attitude{};
+    runtime::FlightStateEstimatorConfig attitude{};
 };
 
 struct AppConfig {

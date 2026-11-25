@@ -9,7 +9,6 @@
 
 #include "../command_output_test_support.hpp"
 #include "fake_sync_engine.hpp"
-#include <mosas/ports/attitude_estimator.hpp>
 #include <mosas/ports/flight_state_estimator.hpp>
 #include <mosas/ports/guidance_law.hpp>
 #include <mosas/ports/launch_detector.hpp>
@@ -80,36 +79,6 @@ private:
     int last_image_height_ = 0;
     std::uint8_t last_first_pixel_ = 0;
     std::thread::id last_thread_id_{};
-};
-
-class FakeAttitudeEstimator final : public ports::IAttitudeEstimator {
-public:
-    domain::AttitudeState update(
-        const domain::ImuKinematicSample& sample) override {
-        ++call_count_;
-        last_timestamp_ns_ = sample.time.monotonic_ns;
-        result_.time = sample.time;
-        return result_;
-    }
-
-    void reset() noexcept override {
-        call_count_ = 0;
-        last_timestamp_ns_ = -1;
-        result_ = {};
-    }
-
-    void set_result(domain::AttitudeState result) noexcept {
-        result_ = result;
-    }
-    std::size_t call_count() const noexcept { return call_count_; }
-    std::int64_t last_timestamp_ns() const noexcept {
-        return last_timestamp_ns_;
-    }
-
-private:
-    domain::AttitudeState result_{};
-    std::size_t call_count_ = 0;
-    std::int64_t last_timestamp_ns_ = -1;
 };
 
 class FakeLaunchDetector final : public ports::ILaunchDetector {

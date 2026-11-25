@@ -277,7 +277,7 @@ private:
     }
 
     const FrameOutputKind kind_;
-    LatestFrameQueue<QueuedProcessedFrame> queue_;
+    common::containers::Queue<QueuedProcessedFrame> queue_;
     const bool primary_;
     FrameOutputHandlers handlers_;
     OutputDispatcherCallbacks callbacks_;

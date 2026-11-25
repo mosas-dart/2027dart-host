@@ -4,7 +4,7 @@
 
 #include <mosas/hard_sync/hard_sync_engine.hpp>
 #include <mosas/guidance/command_output_mapper.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 
 #include "imu_pipeline.hpp"
 #include "launch_generation_coordinator.hpp"
@@ -111,7 +111,7 @@ int main() {
         auto* input = source.get();
         hard_sync::HardSyncConfig config; config.trig_div = 8;
         std::shared_ptr<hard_sync::IHardSyncEngine> engine = hard_sync::create_hard_sync_engine(
-            config, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
+            config, std::make_unique<runtime::FlightStateEstimator>());
         std::vector<std::pair<std::uint32_t, std::uint8_t>> recorded;
         runtime::ImuPipelineCallbacks recording;
         recording.stop_requested = [&] { return stop_requested.load(); };
@@ -155,7 +155,7 @@ int main() {
         auto source = std::make_unique<test::FakeImuSource>(samples);
         auto* input = source.get();
         auto engine = hard_sync::create_hard_sync_engine(
-            {}, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
+            {}, std::make_unique<runtime::FlightStateEstimator>());
         runtime::ImuPipelineCallbacks launch_callbacks;
         launch_callbacks.stop_requested = [&] { return stop_requested.load(); };
         std::atomic<int> recorded{0};
@@ -212,7 +212,7 @@ int main() {
     };
     runtime::ImuPipeline pipeline(
         std::move(bad_source),
-        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>()),
+        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::FlightStateEstimator>()),
         generation_coordinator, callbacks);
     CHECK(pipeline.start_source().status == runtime::SourceStatus::ok);
     pipeline.reset();
@@ -268,7 +268,7 @@ int main() {
     hard_sync::HardSyncConfig recording_config;
     recording_config.trig_div = 8;
     std::shared_ptr<hard_sync::IHardSyncEngine> recording_engine =
-        hard_sync::create_hard_sync_engine(recording_config, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
+        hard_sync::create_hard_sync_engine(recording_config, std::make_unique<runtime::FlightStateEstimator>());
     runtime::ImuPipeline recording_failure_pipeline(
         std::move(recording_failure_source),
         recording_engine,
@@ -332,7 +332,7 @@ int main() {
     };
     runtime::ImuPipeline blocked_pipeline(
         std::move(blocked_source),
-        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>()),
+        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::FlightStateEstimator>()),
         generation_coordinator, std::move(blocked_callbacks));
     CHECK(blocked_pipeline.start_source().status == runtime::SourceStatus::ok);
     blocked_pipeline.reset();

@@ -7,7 +7,7 @@
 #ifndef MOSAS_RUNTIME_OUTPUT_DISPATCHER_HPP
 #define MOSAS_RUNTIME_OUTPUT_DISPATCHER_HPP
 
-#include <mosas/runtime/latest_frame_queue.hpp>
+#include <mosas/common/containers/queue.hpp>
 #include <mosas/runtime/output_ports.hpp>
 
 #include <chrono>

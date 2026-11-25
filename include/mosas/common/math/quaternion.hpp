@@ -3,13 +3,13 @@
  * @brief   提供硬同步和姿态估计共用的双精度四元数及旋转运算。
  */
 
-#ifndef MOSAS_COMMON_QUATERNION_HPP
-#define MOSAS_COMMON_QUATERNION_HPP
+#ifndef MOSAS_COMMON_MATH_QUATERNION_HPP
+#define MOSAS_COMMON_MATH_QUATERNION_HPP
 
 #include <array>
 #include <cmath>
 
-namespace mosas::common {
+namespace mosas::common::math {
 
 /**
  * @brief 四元数，分量顺序为 w、x、y、z；单位四元数表示列向量的主动旋转。
@@ -122,6 +122,6 @@ struct Quaternion {
     }
 };
 
-}  // namespace mosas::common
+}  // namespace mosas::common::math
 
-#endif  // MOSAS_COMMON_QUATERNION_HPP
+#endif  // MOSAS_COMMON_MATH_QUATERNION_HPP

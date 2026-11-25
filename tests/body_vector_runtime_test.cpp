@@ -1,6 +1,6 @@
 #include <mosas/guidance/ballistic_png_guidance.hpp>
 #include <mosas/guidance/inertial_angle_los_filter.hpp>
-#include <mosas/runtime/legacy_flight_state_adapter.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
 #include <mosas/runtime/runtime_supervisor.hpp>
 
 #include "fakes/fake_algorithm_ports.hpp"
@@ -119,11 +119,11 @@ int verify_dynamic_speed(mosas::runtime::LaunchDetectionMode mode) {
     auto rate = std::make_unique<test::FakeLosRateFilter>();
     auto* rate_control = rate.get();
     auto dependencies = test::mapped_dependencies();
-    runtime::AttitudeEstimatorConfig estimator_config;
+    runtime::FlightStateEstimatorConfig estimator_config;
     estimator_config.launch_detection_mode = mode;
     estimator_config.launch_speed_mps = 16.0;
     dependencies.hard_sync_engine = std::make_shared<test::EstimatorSyncEngine>(
-        std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>(estimator_config), 256);
+        std::make_unique<runtime::FlightStateEstimator>(estimator_config), 256);
     dependencies.vision_detector = std::move(vision);
     dependencies.los_estimator = std::move(los);
     dependencies.los_rate_filter = std::move(rate);
@@ -240,7 +240,7 @@ int verify_hard_sync_time() {
     hard_sync::HardSyncConfig sync_config;
     sync_config.trig_div = 8;
     dependencies.hard_sync_engine = hard_sync::create_hard_sync_engine(
-        sync_config, std::make_unique<runtime::LegacyFlightStateEstimatorAdapter>());
+        sync_config, std::make_unique<runtime::FlightStateEstimator>());
     dependencies.monotonic_clock = std::make_unique<test::FakeClock>(origin + 40'000'000);
     dependencies.vision_detector = std::move(vision);
     dependencies.los_estimator = std::move(los);
