@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(mosas_guidance LANGUAGES CXX)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
+
 include(GNUInstallDirs)
 
 option(MOSAS_BUILD_WIRELESS "构建 RTSP 无线图传模块" ON)

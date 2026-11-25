@@ -51,7 +51,7 @@ if [[ -f "${PROJECT_ROOT}/CMakeLists.txt" ]]; then
     # 切换工作目录前保留调用方指定的相对构建路径。
     [[ "${BUILD_DIR}" = /* ]] || BUILD_DIR="${PWD}/${BUILD_DIR}"
     if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-        cmake -S "${PROJECT_ROOT}" -B "${BUILD_DIR}"
+        cmake -S "${PROJECT_ROOT}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release
         cmake --build "${BUILD_DIR}" --target mosas_guidance_app --parallel
     fi
     APP="${BUILD_DIR}/mosas_guidance_app"
