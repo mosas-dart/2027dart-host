@@ -51,6 +51,9 @@ using ReceiveCallback = void (*)(
     void* context, const std::uint8_t* data, std::size_t size,
     std::int64_t first_byte_timestamp_ns) noexcept;
 
+/// 异步接收线程退出时的通知回调（如 I/O 错误退出或主动停止）。
+using ReceiveExitCallback = void (*)(void* context) noexcept;
+
 struct ReceiveThreadConfig {
     std::size_t read_chunk_size = 256;
     int realtime_priority = 0;
@@ -87,9 +90,17 @@ public:
     // 持续写入直到全部数据发送完成、超时或失败。
     bool write_all(const void* data, size_t size, int timeout_ms = -1);
 
-    // 启动只负责读取原始字节的异步线程；回调必须立即复制 data。
+    /**
+     * @brief 启动只负责读取原始字节的异步接收线程。
+     * @param callback 字节块回调，必须在回调内立即复制 data。
+     * @param context 透传给 callback 和 exit_callback 的用户上下文。
+     * @param config 接收线程块大小与实时调度配置。
+     * @param exit_callback 接收循环退出时（含 I/O 错误退出和 stop_receive）的可选通知回调。
+     * @return 成功启动时为 true。
+     */
     bool start_receive(ReceiveCallback callback, void* context,
-                       const ReceiveThreadConfig& config = {});
+                       const ReceiveThreadConfig& config = {},
+                       ReceiveExitCallback exit_callback = nullptr);
 
     // 非阻塞请求异步读取线程在当前轮询超时后退出。
     void request_stop_receive() noexcept;
@@ -133,6 +144,7 @@ private:
     mutable std::mutex receive_mutex_;
     std::string last_error_;
     ReceiveCallback receive_callback_ = nullptr;
+    ReceiveExitCallback receive_exit_callback_ = nullptr;
     void* receive_context_ = nullptr;
     ReceiveThreadConfig receive_config_{};
     std::thread receive_thread_;

@@ -65,5 +65,10 @@ int main() {
     decoder.reset();
     CHECK(decoder.crc_error_count() == 0 && decoder.sequence_gap_count() == 0);
     CHECK(decoder.dropped_sample_count() == 0 && !decoder.try_pop(&sample));
+    // 主机接收时间只作诊断，不能阻断 CRC 有效的设备采样。
+    feed(decoder, {frame.begin(), frame.end()}, 0, -1);
+    CHECK(decoder.try_pop(&sample));
+    CHECK(sample.imu_index == UINT32_MAX && sample.received_timestamp_ns == -1);
+    CHECK(decoder.parse_error_count() == 0);
     return 0;
 }

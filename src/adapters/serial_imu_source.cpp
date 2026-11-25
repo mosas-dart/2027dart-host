@@ -76,7 +76,8 @@ runtime::SourceResult SerialImuSource::start() {
     delivered_sample_count_.store(0, std::memory_order_relaxed);
 
     if (!port_->start_receive(RawImuReceiveBuffer::receive_callback,
-                              &raw_receive_buffer_, receive_config_)) {
+                              &raw_receive_buffer_, receive_config_,
+                              RawImuReceiveBuffer::close_callback)) {
         return fatal_result("启动串口异步接收失败");
     }
     started_.store(true, std::memory_order_release);

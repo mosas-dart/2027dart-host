@@ -300,7 +300,8 @@ bool SerialPort::write_all(const void* data, size_t size, int timeout_ms) {
 }
 
 bool SerialPort::start_receive(ReceiveCallback callback, void* context,
-                               const ReceiveThreadConfig& config) {
+                               const ReceiveThreadConfig& config,
+                               ReceiveExitCallback exit_callback) {
     if (callback == nullptr) {
         set_error("receive callback is null");
         return false;
@@ -326,6 +327,7 @@ bool SerialPort::start_receive(ReceiveCallback callback, void* context,
         }
 
         receive_callback_ = callback;
+        receive_exit_callback_ = exit_callback;
         receive_context_ = context;
         receive_config_ = config;
         receive_realtime_priority_applied_.store(
@@ -343,6 +345,7 @@ bool SerialPort::start_receive(ReceiveCallback callback, void* context,
         } catch (...) {
             receive_running_.store(false, std::memory_order_release);
             receive_callback_ = nullptr;
+            receive_exit_callback_ = nullptr;
             receive_context_ = nullptr;
             set_error("failed to start serial receive thread");
             return false;
@@ -385,6 +388,7 @@ void SerialPort::stop_receive() noexcept {
     }
     receive_running_.store(false, std::memory_order_release);
     receive_callback_ = nullptr;
+    receive_exit_callback_ = nullptr;
     receive_context_ = nullptr;
 }
 
@@ -419,6 +423,7 @@ bool SerialPort::configure_receive_thread(
 void SerialPort::receive_loop() noexcept {
     const ReceiveThreadConfig receive_config = receive_config_;
     const ReceiveCallback callback = receive_callback_;
+    const ReceiveExitCallback exit_callback = receive_exit_callback_;
     void* const context = receive_context_;
     const std::size_t chunk_size = std::min<std::size_t>(
         receive_config.read_chunk_size, std::size_t{256});
@@ -452,8 +457,8 @@ void SerialPort::receive_loop() noexcept {
 
         const std::int64_t read_start_ns = monotonic_timestamp_ns();
         if (read_start_ns < 0) {
+            // 接收时间只用于诊断；保留读时钟错误，但不阻断设备数据。
             set_error("failed to read monotonic timestamp for serial input");
-            break;
         }
         const ssize_t pending_bytes = input_bytes_available();
         if (pending_bytes < 0) {
@@ -480,6 +485,9 @@ void SerialPort::receive_loop() noexcept {
     }
 
     receive_running_.store(false, std::memory_order_release);
+    if (exit_callback != nullptr) {
+        exit_callback(context);
+    }
 }
 
 bool SerialPort::flush_input() {

@@ -28,8 +28,7 @@ void RawImuReceiveBuffer::receive(
 
         received_chunk_count_.fetch_add(1, std::memory_order_relaxed);
         if (data == nullptr || size == 0 ||
-            size > runtime::RawSerialChunk::kMaxChunkBytes ||
-            first_byte_timestamp_ns < 0) {
+            size > runtime::RawSerialChunk::kMaxChunkBytes) {
             dropped_chunk_count_.fetch_add(1, std::memory_order_relaxed);
             return;
         }

@@ -41,6 +41,9 @@ public:
         bool enable_interval_statistics,
         const serial_package::ReceiveThreadConfig& receive_config);
 
+    /** @brief 确保销毁前停止串口接收线程，避免悬空回调上下文。 */
+    ~SerialImuSource() override { stop(); }
+
     /**
      * @brief 启动串口异步接收线程并重置解析状态。
      * @return 数据源启动结果；串口未打开或配置无效时返回 fatal。

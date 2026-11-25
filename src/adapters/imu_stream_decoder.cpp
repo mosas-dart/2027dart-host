@@ -46,8 +46,7 @@ void ImuStreamDecoder::reset() noexcept {
 }
 
 void ImuStreamDecoder::consume(const runtime::RawSerialChunk& chunk) noexcept {
-    if (chunk.size == 0 || chunk.size > chunk.bytes.size() ||
-        chunk.first_byte_timestamp_ns < 0) {
+    if (chunk.size == 0 || chunk.size > chunk.bytes.size()) {
         parse_error_count_.fetch_add(1, std::memory_order_relaxed);
         return;
     }

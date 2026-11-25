@@ -47,10 +47,20 @@ public:
         std::int64_t first_byte_timestamp_ns) noexcept;
 
     /**
+     * @brief 转发串口接收退出回调，关闭缓冲区并唤醒等待线程。
+     * @param context 缓冲区实例；为空时忽略调用。
+     */
+    static void close_callback(void* context) noexcept {
+        if (context != nullptr) {
+            static_cast<RawImuReceiveBuffer*>(context)->close();
+        }
+    }
+
+    /**
      * @brief 仅在接收开放期间复制并入队原始字节块。
      * @param data 可读的输入字节；接收开放时不允许为空。
      * @param size 字节数，范围为 [1, RawSerialChunk::kMaxChunkBytes]。
-     * @param first_byte_timestamp_ns 非负的单调时间估计值，单位 ns。
+     * @param first_byte_timestamp_ns 接收单调时间估计值，单位 ns；仅作诊断，不参与入队校验。
      * @note 无效块及队列溢出均计入丢弃；close() 之后的调用忽略且不再改变统计。
      *       仅允许一个生产者，与关闭操作的边界通过内部互斥锁串行化。
      *       无效块不占用序号；有效块即使因队列满而丢弃，也占用序号以暴露缺口。

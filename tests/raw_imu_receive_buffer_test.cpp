@@ -77,17 +77,19 @@ int invalid_chunk_test() {
     buffer.receive(oversized.data(), oversized.size(), 100);
     buffer.receive(kBytes.data(), kBytes.size(), -1);
     CHECK(buffer.received_chunk_count() == 4);
-    CHECK(buffer.dropped_chunk_count() == 4);
-    CHECK(buffer.queued_chunk_count() == 0);
+    CHECK(buffer.dropped_chunk_count() == 3);
+    CHECK(buffer.queued_chunk_count() == 1);
+    RawSerialChunk chunk;
+    CHECK(buffer.try_pop(&chunk));
+    CHECK(chunk.first_byte_timestamp_ns == -1 && chunk.sequence == 0);
 
     buffer.receive(kBytes.data(), kBytes.size(), 200);
     buffer.close();
     buffer.receive(nullptr, 0, -1);
     CHECK(buffer.received_chunk_count() == 5);
-    CHECK(buffer.dropped_chunk_count() == 4);
-    RawSerialChunk chunk;
+    CHECK(buffer.dropped_chunk_count() == 3);
     CHECK(buffer.try_pop(&chunk));
-    CHECK(chunk.sequence == 0);
+    CHECK(chunk.sequence == 1);
     CHECK(!buffer.try_pop(&chunk));
     return 0;
 }

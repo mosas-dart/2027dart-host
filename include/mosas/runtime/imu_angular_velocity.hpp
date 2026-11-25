@@ -12,7 +12,7 @@ namespace mosas::runtime {
 
 /** @brief CRC 有效的 IMU 物理量、设备序号及真实接收时间。 */
 struct ImuAngularVelocitySample {
-    /** @brief 串口帧首字节接收时间，仅用于首帧校验和延迟诊断，不是测量时间。 */
+    /** @brief 串口帧首字节接收时间，仅用于延迟诊断，不是测量时间，也不门控设备序号同步。 */
     TimestampNs received_timestamp_ns = -1;
     common::math::Vector3 acceleration{0.0, 0.0, 0.0};
     common::math::Vector3 angular_velocity{0.0, 0.0, 0.0};
