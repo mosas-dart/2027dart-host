@@ -20,7 +20,7 @@ bool SimulationCommandSink::try_submit(const runtime::GuidanceCommand& command)n
             ++dropped_;return false;
         }
         if(audit_&&(!audit_->healthy()||!audit_->record_request(command))){++failed_;session_->cancel();return false;}
-        auto attempt=command_output_.prepare(command,generation_,false);
+        auto attempt=command_output_.prepare(command,generation_);
         const auto& mapped=attempt.mapping.command;
         dart_sim_transport::Overload value;
         value.valid=mapped.valid?1:0;value.reason=static_cast<std::uint32_t>(mapped.invalid_reason);

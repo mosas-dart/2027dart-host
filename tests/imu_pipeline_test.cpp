@@ -130,14 +130,13 @@ int main() {
         }
         packet.imu_seq = 8; packet.last_trig_seq = 1;
         CHECK(engine->on_imu_packet(packet));
-        CHECK(engine->align_camera_frame({0, false, 0, 0, 1'000'000'000, 0, 1'000'000'000}).status == hard_sync::AlignStatus::ok);
         sequence_pipeline.start_worker(); input->release();
         {
             std::unique_lock<std::mutex> lock(fault_mutex);
             CHECK(fault_condition.wait_for(lock, 1s, [&] { return recorded.size() >= 2; }));
             CHECK((recorded == std::vector<std::pair<std::uint32_t, std::uint8_t>>{{9, 1}, {10, 0}}));
         }
-        CHECK(sequence_pipeline.latest_state()->time.monotonic_ns == 1'002'000'000);
+        CHECK(sequence_pipeline.latest_state()->time.monotonic_ns == 210'000'000);
         stop_requested = true;
         sequence_pipeline.cancel_source(); sequence_pipeline.join_worker(); sequence_pipeline.stop_source();
         stop_requested = false;
@@ -150,6 +149,7 @@ int main() {
                 {seq <= 200 ? 0.0 : 40.0, seq <= 200 ? 9.80665 : 0.0, 0},
                 {}, 0, 0};
             sample.imu_index = seq;
+            sample.angular_velocity.z = 0.01; // 原始 CSV 保留零偏，发布姿态使用去偏角速度。
             samples.push_back(sample);
         }
         auto source = std::make_unique<test::FakeImuSource>(samples);
@@ -158,9 +158,11 @@ int main() {
             {}, std::make_unique<runtime::FlightStateEstimator>());
         runtime::ImuPipelineCallbacks launch_callbacks;
         launch_callbacks.stop_requested = [&] { return stop_requested.load(); };
-        std::atomic<int> recorded{0};
-        launch_callbacks.try_record_sample = [&](const domain::ImuKinematicSample&) {
-            ++recorded;
+        std::vector<domain::ImuKinematicSample> recorded;
+        launch_callbacks.try_record_sample = [&](const domain::ImuKinematicSample& sample) {
+            std::lock_guard<std::mutex> lock(fault_mutex);
+            recorded.push_back(sample);
+            fault_condition.notify_all();
             return true;
         };
         runtime::ImuPipeline launch_pipeline(std::move(source), std::move(engine),
@@ -169,29 +171,39 @@ int main() {
         launch_pipeline.reset();
         launch_pipeline.start_worker();
         input->release();
-        const auto deadline = std::chrono::steady_clock::now() + 1s;
-        while (!launch_pipeline.latest_output_state().has_value() ||
-               launch_pipeline.latest_output_state()->launch.phase != domain::LaunchPhase::launched) {
-            CHECK(std::chrono::steady_clock::now() < deadline);
-            std::this_thread::yield();
+        {
+            std::unique_lock<std::mutex> lock(fault_mutex);
+            CHECK(fault_condition.wait_for(lock, 1s, [&] { return recorded.size() == samples.size(); }));
+            // 没有相机，静止初始化和发射前后的每个有效样本仍完整交给 IMU 记录端。
+            for (std::size_t i = 0; i < recorded.size(); ++i) {
+                CHECK(recorded[i].time.monotonic_ns == static_cast<std::int64_t>(i) * 1'000'000);
+                CHECK(recorded[i].time.source_domain == domain::ClockDomain::device_sequence);
+                CHECK_NEAR(recorded[i].angular_velocity.z, 0.01, 1e-12);
+            }
         }
-        CHECK(!launch_pipeline.latest_state());
-        CHECK(recorded == 0);
+        CHECK(launch_pipeline.latest_state()->launch.phase == domain::LaunchPhase::launched);
+        CHECK(launch_pipeline.latest_state()->time.monotonic_ns == 222'000'000);
         domain::CommandOutputContext context;
         context.generation = context.active_generation = generation_coordinator.current();
-        context.latest_state = launch_pipeline.latest_output_state();
+        context.latest_state = launch_pipeline.latest_state();
         context.output_enabled = true;
-        CHECK(!context.latest_state->time.is_valid());
-        CHECK(!context.latest_state->attitude.valid);
+        CHECK(context.latest_state->time.is_valid());
+        CHECK(context.latest_state->attitude.valid);
         const auto command = guidance::CommandOutputMapper().map({}, context).command;
         CHECK(command.launched && !command.target_found && !command.valid);
         CHECK(command.overload_g.y == 0 && command.overload_g.z == 0);
+        guidance::CommandMappingConfig delayed;
+        delayed.debug.mode = guidance::GuidanceDebugMode::launch_delay;
+        delayed.debug.trigger_delay_ms = 1;
+        delayed.debug.yaw_overload_g = 0.2;
+        context.emit_time_ns = 0; // 与设备时间不同原点；不应参与发射延时计算。
+        CHECK(guidance::CommandOutputMapper(delayed).map({}, context).command.valid);
         stop_requested = true;
         launch_pipeline.cancel_source();
         launch_pipeline.join_worker();
         launch_pipeline.stop_source();
         launch_pipeline.reset();
-        CHECK(!launch_pipeline.latest_output_state());
+        CHECK(!launch_pipeline.latest_state());
         stop_requested = false;
     }
     auto bad_source = std::make_unique<test::FakeImuSource>(
@@ -255,7 +267,7 @@ int main() {
                 sample.last_trig_seq == 321 && sample.trigger_flag == 1 &&
                 sample.outer_loop_y_rad_s == -1.234 &&
                 sample.outer_loop_p_rad_s == 2.345 &&
-                sample.time.monotonic_ns == 17'000'000;
+                sample.time.monotonic_ns == 0;
             return false;
         };
     recording_failure_callbacks.report_fault = [&](std::string message) {
@@ -265,10 +277,8 @@ int main() {
         }
         fault_condition.notify_all();
     };
-    hard_sync::HardSyncConfig recording_config;
-    recording_config.trig_div = 8;
     std::shared_ptr<hard_sync::IHardSyncEngine> recording_engine =
-        hard_sync::create_hard_sync_engine(recording_config, std::make_unique<runtime::FlightStateEstimator>());
+        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::FlightStateEstimator>());
     runtime::ImuPipeline recording_failure_pipeline(
         std::move(recording_failure_source),
         recording_engine,
@@ -276,23 +286,6 @@ int main() {
     CHECK(recording_failure_pipeline.start_source().status ==
           runtime::SourceStatus::ok);
     recording_failure_pipeline.reset();
-    for (std::uint32_t i = 0; i <= 200; ++i) {
-        hard_sync::ImuSyncPacket packet;
-        packet.imu_seq = UINT32_MAX - 208U + i;
-        packet.acc_mps2[1] = 9.80665;
-        CHECK(recording_engine->on_imu_packet(packet));
-    }
-    for (std::uint32_t i = 0; i < 7; ++i) {
-        hard_sync::ImuSyncPacket packet;
-        packet.imu_seq = UINT32_MAX - 7 + i;
-        packet.last_trig_seq = 1;
-        packet.acc_mps2[1] = 9.80665;
-        recording_engine->on_imu_packet(packet);
-    }
-    hard_sync::CameraTriggerEvent first_frame;
-    first_frame.exposure_start_ns = 10'000'000;
-    first_frame.first_exposure_start_ns = 10'000'000;
-    CHECK(recording_engine->align_camera_frame(first_frame).status == hard_sync::AlignStatus::ok);
     recording_failure_pipeline.start_worker();
     recording_failure_source_control->release();
     {
@@ -307,8 +300,9 @@ int main() {
     CHECK(recording_metadata_preserved);
     const auto recorded_state = recording_failure_pipeline.latest_state();
     CHECK(recorded_state.has_value());
-    CHECK(recorded_state->time.monotonic_ns == 17'000'000);
-    CHECK(recorded_state->imu_sample.time.monotonic_ns == 17'000'000);
+    CHECK(recorded_state->time.monotonic_ns == 0);
+    CHECK(recorded_state->imu_sample.time.monotonic_ns == 0);
+    CHECK(!recorded_state->attitude.valid);
     CHECK(recorded_state->imu_sample.imu_index == UINT32_MAX);
     CHECK(recorded_state->imu_sample.last_trig_seq == 321);
     CHECK(recorded_state->imu_sample.trigger_flag == 1);

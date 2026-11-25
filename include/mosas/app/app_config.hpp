@@ -64,8 +64,6 @@ struct ImuAppConfig {
 struct CommandAppConfig {
     /** @brief 串口发送频率，单位 Hz，允许 1～1000；不改变图像处理频率。 */
     int send_rate_hz = 100;
-    /** @brief 新命令提交后可重复发送的最长时间，单位 ms；必须大于 0。 */
-    int command_timeout_ms = 100;
 };
 
 /** @brief 惯性视线角滤波、弹道 PNG 及发送端输出配置。 */

@@ -27,7 +27,6 @@ endfunction()
 
 add_library(mosas_contract_core STATIC
     src/runtime/clock.cpp
-    src/runtime/frame_timing.cpp
     src/serial_package/serial_protocol.cpp
 )
 configure_mosas_target(mosas_contract_core)
@@ -72,6 +71,7 @@ add_library(mosas_runtime STATIC
     src/runtime/async_info_logger.cpp
     src/runtime/command_output.cpp
     src/runtime/frame_pipeline.cpp
+    src/runtime/frame_processor.cpp
     src/runtime/runtime_supervisor.cpp
     src/runtime/imu_pipeline.cpp
     src/runtime/output_dispatcher.cpp
@@ -336,11 +336,6 @@ if(BUILD_TESTING)
     target_link_libraries(image_frame_test PRIVATE mosas_contract_core)
     add_test(NAME image_frame_test COMMAND image_frame_test)
 
-    add_executable(camera_time_test tests/camera_time_test.cpp)
-    configure_mosas_target(camera_time_test)
-    target_link_libraries(camera_time_test PRIVATE mosas_contract_core)
-    add_test(NAME camera_time_test COMMAND camera_time_test)
-
     add_executable(serial_protocol_test tests/serial_protocol_test.cpp)
     configure_mosas_target(serial_protocol_test)
     target_link_libraries(serial_protocol_test PRIVATE mosas_contract_core)
@@ -447,6 +442,15 @@ if(BUILD_TESTING)
     configure_mosas_target(runtime_supervisor_test)
     target_link_libraries(runtime_supervisor_test PRIVATE mosas_runtime)
     add_test(NAME runtime_supervisor_test COMMAND runtime_supervisor_test)
+
+    add_executable(runtime_stream_watchdog_test
+        tests/runtime_stream_watchdog_test.cpp
+        tests/fakes/fake_camera_source.cpp
+        tests/fakes/fake_imu_source.cpp)
+    configure_mosas_target(runtime_stream_watchdog_test)
+    target_link_libraries(runtime_stream_watchdog_test PRIVATE mosas_runtime mosas_guidance)
+    add_test(NAME runtime_stream_watchdog_test COMMAND runtime_stream_watchdog_test)
+    set_tests_properties(runtime_stream_watchdog_test PROPERTIES TIMEOUT 10)
 
     add_executable(runtime_supervisor_lifecycle_test
         tests/runtime_supervisor_lifecycle_test.cpp

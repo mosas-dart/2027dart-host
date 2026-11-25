@@ -17,7 +17,7 @@ int debug_mapping_lifecycle(const std::shared_ptr<mosas::adapters::SimulationSes
     auto state = test::command_test_state(1'000, 0, 0, domain::ClockDomain::simulation);
     adapters::SimulationCommandSink sink(session);
     CHECK(test::bind_test_output(sink, [&] { return std::optional<domain::FlightStateSnapshot>(state); },
-        [] { return 2'000; }, config, domain::ClockDomain::simulation));
+        [] { return 2'000; }, config));
     CHECK(sink.start());
     runtime::GuidanceCommand request;
     request.source_time = domain::make_simulation_time(1'000);
@@ -53,7 +53,7 @@ int main(){
         auto session=std::make_shared<adapters::SimulationSession>(root+"/model");CHECK(session->wait_ready(1s));
         adapters::SimulationCommandSink sink(session);
         CHECK(test::bind_test_output(sink,[]{return std::optional<domain::FlightStateSnapshot>(test::command_test_state(300,7,std::acos(-1.0)/2,domain::ClockDomain::simulation));},
-            []{return 400;},{},domain::ClockDomain::simulation));
+            []{return 400;}));
         CHECK(sink.start());sink.set_active_generation(7);
         runtime::GuidanceCommand command;command.generation=7;command.valid=command.launched=command.target_found=true;command.source_frame_id=123;
         command.source_time=domain::make_simulation_time(200);command.overload_g={0,2,3};CHECK(sink.try_submit(command));

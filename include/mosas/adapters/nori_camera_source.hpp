@@ -35,8 +35,8 @@ struct NoriCameraTiming {
     runtime::TimingDistributionSummary callback_queue_delay;
     runtime::TimingDistributionSummary decode_convert;
     std::uint64_t callback_queue_dropped = 0;
-    /** @brief 缺少单调曝光开始标志或时间无效而被拒绝的帧数。 */
-    std::uint64_t timestamp_dropped = 0;
+    /** @brief SDK 单调曝光时间不可用的帧数，仅作诊断，不丢弃这些帧。 */
+    std::uint64_t timestamp_unavailable = 0;
 };
 
 struct CameraSdkConfiguration {
@@ -69,7 +69,7 @@ public:
     NoriSdkCameraSource& operator=(const NoriSdkCameraSource&) = delete;
 
     /**
-     * @brief 绑定首帧时间戳异常使用的非阻塞日志端口。
+     * @brief 绑定可选 SDK 首帧时间诊断使用的非阻塞日志端口。
      * @param logger 借用的异步日志器，须在相机回调期间保持有效且已启动。
      * @note 仅在相机已停止、configure() 尚未调用时绑定，不转移所有权。
      */
@@ -86,8 +86,8 @@ public:
      * @brief 从回调队列取帧、解码为拥有型 BGR8 图像并返回时间戳。
      * @param frame 非空输出指针；成功时图像所有权由返回帧持有。
      * @return 捕获状态；队列等待期间可能阻塞，取消通过 SourceStatus::cancelled 返回。
-     * @note trigger_event 携带 callback 在入队前保存的首帧编号和曝光时间，首帧图像被淘汰也不丢失锚点；
-     *       SDK 时间戳的物理精度仍须实机验证，不能据标志声明已达到硬件同步精度。
+     * @note callback 在入队前保存首帧编号，首帧图像被淘汰也不丢失触发配对基准；
+     *       SDK 曝光时间仅作可选诊断，缺失或无效不丢帧，不作为设备时间原点。
      */
     runtime::SourceResult capture(runtime::CameraFrame* frame) override;
 
@@ -193,7 +193,7 @@ private:
     runtime::IAsyncLogger* logger_ = nullptr;
     // 保持并发 SDK 回调的事件与图像入队顺序一致。
     std::mutex timestamp_mutex_;
-    std::optional<hard_sync::CameraTriggerEvent> first_trigger_event_;
+    std::optional<std::uint32_t> first_hw_frame_cnt_;
     std::shared_ptr<NoriSdkApi> sdk_;
     NoriSdkSession session_;
     uint32_t device_id_ = 0;
@@ -204,7 +204,7 @@ private:
     bool video_started_ = false;
     bool configured_ = false;
     runtime::FrameRateMeter callback_capture_fps_meter_;
-    std::atomic<std::uint64_t> dropped_timestamp_count_{0};
+    std::atomic<std::uint64_t> unavailable_timestamp_count_{0};
     std::atomic<std::uint64_t> dropped_callback_queue_count_{0};
     mutable std::mutex camera_timing_mutex_;
     runtime::TimingDistribution callback_wait_timing_;

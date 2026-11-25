@@ -6,19 +6,6 @@
 
 namespace mosas::guidance {
 namespace {
-/** @return 时间元数据属于所选运行时间轴时为 true，不混淆原始硬件时钟域。 */
-bool matching_time(const domain::SensorTime& time, domain::ClockDomain domain) noexcept {
-    if (!time.is_valid()) return false;
-    const bool simulated = time.source == domain::TimestampSource::simulation ||
-                           time.source_domain == domain::ClockDomain::simulation;
-    if (domain == domain::ClockDomain::monotonic) return !simulated;
-    return domain == domain::ClockDomain::simulation && simulated &&
-           time.source == domain::TimestampSource::simulation &&
-           time.source_domain == domain::ClockDomain::simulation &&
-           time.quality == domain::TimestampQuality::simulation &&
-           time.source_time_ns == time.monotonic_ns;
-}
-
 /**
  * @brief 在离散过载网格上选择满足物理上限、最接近连续指令的向内量化结果。
  * @param y 镖体系 Y 指令，成功时写回量化值。
@@ -108,7 +95,7 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
     command.launched = c.latest_state &&
         c.latest_state->launch.phase == domain::LaunchPhase::launched &&
         c.generation == c.active_generation;
-    command.target_found = !debug && c.launched && c.target_found && !c.expired;
+    command.target_found = !debug && c.launched && c.target_found;
     trace.emit_time_ns = c.emit_time_ns;
     const auto reject = [&](Reason reason) {
         command.valid = false;
@@ -143,7 +130,6 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
     // 调试模式分支（发射后延时或识别后发送固定指令）
     // ==========================================
     if (debug) {
-        if (c.emit_time_ns < 0) return reject(Reason::stale_input);
         std::lock_guard<std::mutex> lock(debug_mutex_);
         if (last_generation_ != c.generation) {
             reset_debug_state_locked();
@@ -153,11 +139,10 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
         bool triggered = false;
         if (launch_delay) {
             const auto& launch_time = c.latest_state->launch.transition_time;
-            if (!matching_time(launch_time, c.clock_domain) || c.emit_time_ns < launch_time.monotonic_ns) {
-                return reject(Reason::stale_input);
-            }
+            if (!launch_time.is_valid() || !c.latest_state->time.is_valid())
+                return reject(Reason::launch_not_confirmed);
             const int64_t delay_ns = static_cast<int64_t>(config_.debug.trigger_delay_ms) * 1'000'000LL;
-            const int64_t elapsed_ns = c.emit_time_ns - launch_time.monotonic_ns;
+            const int64_t elapsed_ns = c.latest_state->time.monotonic_ns - launch_time.monotonic_ns;
             if (elapsed_ns >= delay_ns) {
                 if (config_.debug.duration_ms > 0) {
                     const int64_t duration_ns = static_cast<int64_t>(config_.debug.duration_ms) * 1'000'000LL;
@@ -167,12 +152,11 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
                 }
             }
         } else if (config_.debug.mode == GuidanceDebugMode::target_detected) {
-            // 识别须来自未过期的发射后图像；首帧速率无效不影响识别触发。
-            if (c.launched && c.target_found && !c.expired && !first_target_detected_time_ns_) {
+            // 识别须来自发射后图像；首帧速率无效不影响识别触发。
+            if (c.launched && c.target_found && !first_target_detected_time_ns_) {
                 first_target_detected_time_ns_ = c.emit_time_ns;
             }
             if (first_target_detected_time_ns_) {
-                if (c.emit_time_ns < *first_target_detected_time_ns_) return reject(Reason::stale_input);
                 const int64_t elapsed_ns = c.emit_time_ns - *first_target_detected_time_ns_;
                 if (config_.debug.duration_ms > 0) {
                     const int64_t duration_ns = static_cast<int64_t>(config_.debug.duration_ms) * 1'000'000LL;
@@ -226,25 +210,12 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
     // 正常 PNG 制导分支
     // ==========================================
     if (!c.launched) return reject(Reason::launch_not_confirmed);
-    if (c.expired) return reject(Reason::stale_input);
-    // 提交时间只检测生产断流，不能为曝光后排队或识别耗时重新授予有效期。
-    if (!matching_time(c.source_time, c.clock_domain) || c.emit_time_ns < c.source_time.monotonic_ns ||
-        c.maximum_source_age_ns <= 0 || c.emit_time_ns - c.source_time.monotonic_ns > c.maximum_source_age_ns) {
-        command.target_found = false;
-        return reject(Reason::stale_input);
-    }
     if (!c.request_valid) return reject(c.invalid_reason == Reason::none ? Reason::algorithm_rejected : c.invalid_reason);
     if (request.x != 0 || !std::isfinite(request.y) || !std::isfinite(request.z))
         return reject(Reason::algorithm_rejected);
     trace.raw_navigation_overload = request;
     if (!c.latest_state || !c.latest_state->attitude.valid) return reject(Reason::invalid_attitude);
     trace.attitude = c.latest_state->attitude;
-    const auto& time = trace.attitude.time;
-    if (!matching_time(time, c.clock_domain) ||
-        !matching_time(c.latest_state->time, c.clock_domain) ||
-        c.latest_state->time.monotonic_ns != time.monotonic_ns || c.emit_time_ns < time.monotonic_ns ||
-        c.maximum_attitude_age_ns <= 0 || c.emit_time_ns - time.monotonic_ns > c.maximum_attitude_age_ns)
-        return reject(Reason::stale_input);
     const auto& m = trace.attitude.navigation_from_dart.matrix();
     if (!detail::valid_rotation(m)) return reject(Reason::invalid_attitude);
     const double horizontal = std::hypot(m[4], m[5]);

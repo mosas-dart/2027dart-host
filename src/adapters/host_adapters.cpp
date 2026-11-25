@@ -26,8 +26,7 @@ bool SerialCommandSink::start() {
     if (!port_->is_open()) {
         return fail("串口未打开");
     }
-    if (config_.send_rate_hz <= 0 || config_.send_rate_hz > 1000 ||
-        config_.command_timeout_ms <= 0) {
+    if (config_.send_rate_hz <= 0 || config_.send_rate_hz > 1000) {
         return fail("串口周期发送参数无效");
     }
     std::unique_lock<std::mutex> lock(mutex_);
@@ -58,7 +57,7 @@ bool SerialCommandSink::try_submit(
             active_generation_.load(std::memory_order_acquire)) {
         return false;
     }
-    if (!mailbox_.try_publish({command, std::chrono::steady_clock::now()})) {
+    if (!mailbox_.try_publish(command)) {
         return false;
     }
     submitted_count_.fetch_add(1, std::memory_order_relaxed);
@@ -115,11 +114,9 @@ void SerialCommandSink::worker_loop() noexcept {
     using Clock = std::chrono::steady_clock;
     const auto period =
         std::chrono::nanoseconds(1'000'000'000 / config_.send_rate_hz);
-    const auto command_timeout =
-        std::chrono::milliseconds(config_.command_timeout_ms);
     constexpr double overload_step_g = 1.0 / serial_package::kControlOverloadScale;
     auto next_send_at = Clock::now();
-    PendingCommand latest{};
+    runtime::GuidanceCommand latest{};
     const auto cancelled = [this] {
         return stop_requested_.load(std::memory_order_acquire) ||
                cancel_requested_.load(std::memory_order_acquire);
@@ -140,22 +137,18 @@ void SerialCommandSink::worker_loop() noexcept {
             }
             const auto generation =
                 active_generation_.load(std::memory_order_acquire);
-            if (latest.command.generation != generation) {
+            if (latest.generation != generation) {
                 latest = {};
-                latest.command.generation = generation;
+                latest.generation = generation;
             }
-            PendingCommand pending{};
+            runtime::GuidanceCommand pending{};
             if (mailbox_.try_consume(&pending) &&
-                pending.command.generation == generation) {
+                pending.generation == generation) {
                 latest = pending;
             }
 
-            // 周期重发不刷新提交时间；从未收到命令时也按过期处理。
-            const bool expired =
-                latest.submitted_at == Clock::time_point{} ||
-                Clock::now() - latest.submitted_at >= command_timeout;
             auto attempt = command_output_.prepare(
-                latest.command, generation, expired, overload_step_g);
+                latest, generation, overload_step_g);
             if (cancelled()) {
                 return;
             }

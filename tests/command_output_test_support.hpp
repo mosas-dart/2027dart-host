@@ -37,18 +37,15 @@ inline runtime::RuntimeSupervisorDependencies mapped_dependencies() {
 }
 /** @brief 为独立输出端测试绑定完整的真实映射依赖。
  * @param sink 输出端口。 @param state 最新状态读取器。 @param clock 当前时钟读取器。
- * @param config 物理限制。 @param domain 运行时间轴。 @return 绑定成功时为 true。
+ * @param config 物理限制。 @return 绑定成功时为 true。
  */
 inline bool bind_test_output(runtime::CommandSink& sink,
     std::function<std::optional<domain::FlightStateSnapshot>()> state,
-    std::function<std::int64_t()> clock, guidance::CommandMappingConfig config = {},
-    domain::ClockDomain domain = domain::ClockDomain::monotonic) {
+    std::function<std::int64_t()> clock, guidance::CommandMappingConfig config = {}) {
     runtime::CommandOutputBinding binding;
     binding.mapper = std::make_unique<guidance::CommandOutputMapper>(config);
     binding.latest_state = std::move(state); binding.now_ns = std::move(clock);
     binding.output_enabled = [] { return true; };
-    binding.clock_domain = domain; binding.maximum_attitude_age_ns = 50'000'000;
-    binding.maximum_source_age_ns = 2'000'000'000;
     return sink.bind_output(std::move(binding));
 }
 }

@@ -4,8 +4,10 @@
 
 namespace mosas::runtime {
 namespace {
-using common::math::Vector3;
+
+using common::math::Quaternion;
 using common::math::RotationMatrix3;
+using common::math::Vector3;
 
 constexpr double kEpsilon = 1e-12;
 
@@ -13,39 +15,52 @@ bool finite(double value) noexcept { return std::isfinite(value); }
 
 }  // namespace
 
-FlightStateEstimator::FlightStateEstimator(const FlightStateEstimatorConfig& config)
+FlightStateEstimator::FlightStateEstimator(
+    const FlightStateEstimatorConfig& config)
     : config_(valid_config(config) ? config : FlightStateEstimatorConfig{}) {
     reset();
 }
 
 bool FlightStateEstimator::valid_config(
     const FlightStateEstimatorConfig& config) noexcept {
-    return (config.launch_detection_mode == LaunchDetectionMode::acceleration ||
-            config.launch_detection_mode == LaunchDetectionMode::two_stage) &&
-           finite(config.gravity_mps2) && config.gravity_mps2 > 0.0 &&
-           finite(config.launch_speed_mps) && config.launch_speed_mps > 0.0 &&
-           finite(config.stationary_acceleration_tolerance_mps2) &&
-           config.stationary_acceleration_tolerance_mps2 > 0.0 &&
-           finite(config.gyro_stationary_threshold_rad_s) &&
-           config.gyro_stationary_threshold_rad_s > 0.0 &&
-           finite(config.gyro_bias_filter_alpha) &&
-           config.gyro_bias_filter_alpha > 0.0 &&
-           config.gyro_bias_filter_alpha <= 1.0 &&
-           finite(config.accel_filter_alpha) &&
-           config.accel_filter_alpha > 0.0 &&
-           config.accel_filter_alpha <= 1.0 &&
-           config.stationary_confirm_ns >= 200'000'000 &&
-           finite(config.launch_ax_threshold_mps2) &&
-           config.launch_ax_threshold_mps2 > 0.0 &&
-           config.launch_confirm_ns > 0 &&
-           finite(config.launch_release_acceleration_max_mps2) &&
-           config.launch_release_acceleration_max_mps2 > 0.0 &&
-           config.launch_release_acceleration_max_mps2 <
-               config.gravity_mps2 -
-                   config.stationary_acceleration_tolerance_mps2 &&
-           config.launch_release_confirm_ns > 0 &&
-           config.launch_release_timeout_ns > config.launch_release_confirm_ns &&
-           config.maximum_sample_gap_ns > 0;
+    if (config.launch_detection_mode != LaunchDetectionMode::acceleration &&
+        config.launch_detection_mode != LaunchDetectionMode::two_stage) {
+        return false;
+    }
+
+    if (!finite(config.gravity_mps2) || config.gravity_mps2 <= 0.0 ||
+        !finite(config.launch_speed_mps) || config.launch_speed_mps <= 0.0) {
+        return false;
+    }
+
+    if (!finite(config.stationary_acceleration_tolerance_mps2) ||
+        config.stationary_acceleration_tolerance_mps2 <= 0.0 ||
+        !finite(config.gyro_stationary_threshold_rad_s) ||
+        config.gyro_stationary_threshold_rad_s <= 0.0 ||
+        !finite(config.gyro_bias_filter_alpha) ||
+        config.gyro_bias_filter_alpha <= 0.0 ||
+        config.gyro_bias_filter_alpha > 1.0 ||
+        !finite(config.accel_filter_alpha) ||
+        config.accel_filter_alpha <= 0.0 || config.accel_filter_alpha > 1.0 ||
+        config.stationary_confirm_ns < 200'000'000) {
+        return false;
+    }
+
+    if (!finite(config.launch_ax_threshold_mps2) ||
+        config.launch_ax_threshold_mps2 <= 0.0 || config.launch_confirm_ns <= 0) {
+        return false;
+    }
+
+    if (!finite(config.launch_release_acceleration_max_mps2) ||
+        config.launch_release_acceleration_max_mps2 <= 0.0 ||
+        config.launch_release_acceleration_max_mps2 >=
+            config.gravity_mps2 - config.stationary_acceleration_tolerance_mps2 ||
+        config.launch_release_confirm_ns <= 0 ||
+        config.launch_release_timeout_ns <= config.launch_release_confirm_ns) {
+        return false;
+    }
+
+    return config.maximum_sample_gap_ns > 0;
 }
 
 bool FlightStateEstimator::finite_vector(const Vector3& value) noexcept {
@@ -56,27 +71,28 @@ double FlightStateEstimator::vector_norm(const Vector3& value) noexcept {
     return std::hypot(std::hypot(value.x, value.y), value.z);
 }
 
-common::math::Quaternion FlightStateEstimator::delta_from_body_rate(
+Quaternion FlightStateEstimator::delta_from_body_rate(
     const Vector3& angular_velocity, double dt_seconds) noexcept {
     const double half_angle_x = 0.5 * angular_velocity.x * dt_seconds;
     const double half_angle_y = 0.5 * angular_velocity.y * dt_seconds;
     const double half_angle_z = 0.5 * angular_velocity.z * dt_seconds;
-    const double angle = std::sqrt(half_angle_x * half_angle_x +
-                                   half_angle_y * half_angle_y +
-                                   half_angle_z * half_angle_z);
-    if (!finite(angle)) {
+    const double half_angle =
+        std::sqrt(half_angle_x * half_angle_x + half_angle_y * half_angle_y +
+                  half_angle_z * half_angle_z);
+    if (!finite(half_angle)) {
         return {};
     }
-    if (angle < kEpsilon) {
-        return common::math::Quaternion{1.0, half_angle_x, half_angle_y, half_angle_z}.normalized();
+    if (half_angle < kEpsilon) {
+        return Quaternion{1.0, half_angle_x, half_angle_y, half_angle_z}.normalized();
     }
-    const double scale = std::sin(angle) / angle;
-    return common::math::Quaternion{std::cos(angle), half_angle_x * scale,
-                              half_angle_y * scale, half_angle_z * scale}.normalized();
+
+    const double scale = std::sin(half_angle) / half_angle;
+    return Quaternion{std::cos(half_angle), half_angle_x * scale,
+                      half_angle_y * scale, half_angle_z * scale}.normalized();
 }
 
 RotationMatrix3 FlightStateEstimator::to_matrix(
-    const common::math::Quaternion& value) noexcept {
+    const Quaternion& value) noexcept {
     const auto matrix = value.to_matrix();
     return {matrix[0], matrix[1], matrix[2],
             matrix[3], matrix[4], matrix[5],
@@ -103,6 +119,7 @@ domain::FlightStateSnapshot FlightStateEstimator::make_snapshot(
     snapshot.imu_sample.angular_velocity = {
         corrected_angular_velocity_.x, corrected_angular_velocity_.y,
         corrected_angular_velocity_.z};
+
     snapshot.attitude.time = sample.time;
     snapshot.attitude.time.monotonic_ns = timestamp_ns;
     snapshot.attitude.navigation_from_dart =
@@ -112,14 +129,16 @@ domain::FlightStateSnapshot FlightStateEstimator::make_snapshot(
              matrix.m20, matrix.m21, matrix.m22});
     snapshot.attitude.pitch_rad.value = pitch_from_matrix(matrix);
     snapshot.attitude.roll_rad.value = roll_from_matrix(matrix);
-    snapshot.attitude.corrected_angular_velocity = snapshot.imu_sample.angular_velocity;
+    snapshot.attitude.corrected_angular_velocity =
+        snapshot.imu_sample.angular_velocity;
     snapshot.attitude.valid = valid;
     snapshot.speed_mps.value = speed_mps_;
+
     const bool launched = launch_stage_ == LaunchStage::triggered;
     snapshot.launch.phase = launched ? domain::LaunchPhase::launched
-                                     : domain::LaunchPhase::pre_launch;
+                                    : domain::LaunchPhase::pre_launch;
     snapshot.launch.reason = launched ? domain::LaunchReason::threshold_confirmed
-                                      : domain::LaunchReason::not_started;
+                                     : domain::LaunchReason::not_started;
     if (launch_timestamp_ns_ >= 0) {
         snapshot.launch.transition_time = sample.time;
         snapshot.launch.transition_time.monotonic_ns = launch_timestamp_ns_;
@@ -150,12 +169,9 @@ void FlightStateEstimator::update_gyro_bias(
     }
 
     const double alpha = config_.gyro_bias_filter_alpha;
-    gyro_bias_.x = alpha * angular_velocity.x +
-                   (1.0 - alpha) * gyro_bias_.x;
-    gyro_bias_.y = alpha * angular_velocity.y +
-                   (1.0 - alpha) * gyro_bias_.y;
-    gyro_bias_.z = alpha * angular_velocity.z +
-                   (1.0 - alpha) * gyro_bias_.z;
+    gyro_bias_.x = alpha * angular_velocity.x + (1.0 - alpha) * gyro_bias_.x;
+    gyro_bias_.y = alpha * angular_velocity.y + (1.0 - alpha) * gyro_bias_.y;
+    gyro_bias_.z = alpha * angular_velocity.z + (1.0 - alpha) * gyro_bias_.z;
 }
 
 bool FlightStateEstimator::update_prelaunch_attitude(
@@ -164,20 +180,19 @@ bool FlightStateEstimator::update_prelaunch_attitude(
                                  ? acceleration
                                  : Vector3{-acceleration.x, -acceleration.y,
                                            -acceleration.z};
-    const double norm = std::hypot(
-        std::hypot(up_force.x, up_force.y), up_force.z);
+    const double norm = vector_norm(up_force);
     if (!finite(norm) || norm < kEpsilon) {
         return false;
     }
 
-    const double pitch = std::atan2(
-        up_force.x, std::hypot(up_force.y, up_force.z));
-    const double roll = std::atan2(-up_force.z, up_force.y);
-    if (!finite(pitch) || !finite(roll)) {
+    const double pitch_rad =
+        std::atan2(up_force.x, std::hypot(up_force.y, up_force.z));
+    const double roll_rad = std::atan2(-up_force.z, up_force.y);
+    if (!finite(pitch_rad) || !finite(roll_rad)) {
         return false;
     }
     // 重力只用于滚转和俯仰初始化，航向保持初始值。
-    orientation_ = common::math::Quaternion::from_euler(roll, pitch, 0.0);
+    orientation_ = Quaternion::from_euler(roll_rad, pitch_rad, 0.0);
     return true;
 }
 
@@ -199,10 +214,11 @@ void FlightStateEstimator::update_launch_state(
         reset_launch_detection();
         return;
     }
-    const bool accelerating =
+
+    const bool awaiting_acceleration =
         launch_stage_ == LaunchStage::awaiting_acceleration;
     const bool threshold_met =
-        accelerating
+        awaiting_acceleration
             ? current_ax - launch_baseline_x_ >= config_.launch_ax_threshold_mps2
             : acceleration_norm <= config_.launch_release_acceleration_max_mps2;
     if (!threshold_met) {
@@ -213,13 +229,14 @@ void FlightStateEstimator::update_launch_state(
         launch_candidate_start_ns_ = timestamp_ns;
     }
     const TimestampNs confirmation_ns =
-        accelerating ? config_.launch_confirm_ns
-                     : config_.launch_release_confirm_ns;
+        awaiting_acceleration ? config_.launch_confirm_ns
+                              : config_.launch_release_confirm_ns;
     if (timestamp_ns - launch_candidate_start_ns_ < confirmation_ns) {
         return;
     }
+
     launch_candidate_start_ns_ = -1;
-    if (accelerating &&
+    if (awaiting_acceleration &&
         config_.launch_detection_mode == LaunchDetectionMode::two_stage) {
         launch_stage_ = LaunchStage::awaiting_release;
         acceleration_confirmed_ns_ = timestamp_ns;
@@ -232,12 +249,18 @@ void FlightStateEstimator::update_launch_state(
 domain::FlightStateSnapshot FlightStateEstimator::update(
     const domain::ImuKinematicSample& sample) noexcept {
     const auto timestamp_ns = sample.time.monotonic_ns;
-    const Vector3 acceleration{sample.acceleration.x, sample.acceleration.y, sample.acceleration.z};
-    const Vector3 angular_velocity{sample.angular_velocity.x, sample.angular_velocity.y, sample.angular_velocity.z};
+    const Vector3 acceleration{
+        sample.acceleration.x, sample.acceleration.y, sample.acceleration.z};
+    const Vector3 angular_velocity{
+        sample.angular_velocity.x, sample.angular_velocity.y,
+        sample.angular_velocity.z};
+
     // 旧样本不属于当前连续段，即使载荷损坏也不能撤销当前检测证据。
     if (timestamp_ns >= 0 && timestamp_ns <= last_timestamp_ns_) {
-        return make_snapshot(sample, last_timestamp_ns_, last_state_.attitude.valid);
+        return make_snapshot(
+            sample, last_timestamp_ns_, last_state_.attitude.valid);
     }
+
     const double acceleration_norm = vector_norm(acceleration);
     const bool was_launched = launch_stage_ == LaunchStage::triggered;
     if (timestamp_ns < 0 || !finite_vector(acceleration) ||
@@ -246,9 +269,11 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
             reset_launch_detection();
         }
         has_timestamp_ = false;
-        return make_snapshot(sample, last_timestamp_ns_, last_state_.attitude.valid);
+        return make_snapshot(
+            sample, last_timestamp_ns_, last_state_.attitude.valid);
     }
 
+    // 断流只撤销触发前的校准证据；触发后保持发射状态，但不跨段积分。
     const bool continuous =
         has_timestamp_ && timestamp_ns - last_timestamp_ns_ <=
                               config_.maximum_sample_gap_ns;
@@ -267,12 +292,12 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
             filtered_acceleration_ = acceleration;
         } else {
             const double alpha = config_.accel_filter_alpha;
-            filtered_acceleration_.x = alpha * sample.acceleration.x +
-                                       (1.0 - alpha) * filtered_acceleration_.x;
-            filtered_acceleration_.y = alpha * sample.acceleration.y +
-                                       (1.0 - alpha) * filtered_acceleration_.y;
-            filtered_acceleration_.z = alpha * sample.acceleration.z +
-                                       (1.0 - alpha) * filtered_acceleration_.z;
+            filtered_acceleration_.x =
+                alpha * acceleration.x + (1.0 - alpha) * filtered_acceleration_.x;
+            filtered_acceleration_.y =
+                alpha * acceleration.y + (1.0 - alpha) * filtered_acceleration_.y;
+            filtered_acceleration_.z =
+                alpha * acceleration.z + (1.0 - alpha) * filtered_acceleration_.z;
         }
 
         // 姿态、零偏和发射基线共用确认窗，首帧不能绕过静止确认。
@@ -288,27 +313,30 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
         // 扰动只撤销静止候选，不篡改已经锁定的姿态和基线。
         stationary_start_ns_ = -1;
     }
+
     corrected_angular_velocity_ = {
-        sample.angular_velocity.x - gyro_bias_.x,
-        sample.angular_velocity.y - gyro_bias_.y,
-        sample.angular_velocity.z - gyro_bias_.z};
+        angular_velocity.x - gyro_bias_.x,
+        angular_velocity.y - gyro_bias_.y,
+        angular_velocity.z - gyro_bias_.z};
 
     if (!was_launched && has_launch_baseline_ && attitude_valid) {
-        update_launch_state(sample.acceleration.x, acceleration_norm,
-                            timestamp_ns);
+        update_launch_state(acceleration.x, acceleration_norm, timestamp_ns);
     }
 
     // 只从触发确认的下一连续帧开始积分；不回补所选判据的确认窗口。
     if (was_launched && continuous && attitude_valid) {
         const double dt_seconds =
             static_cast<double>(timestamp_ns - last_timestamp_ns_) * 1e-9;
-        orientation_ = orientation_.multiply(
-            delta_from_body_rate(corrected_angular_velocity_, dt_seconds)).normalized();
-        const double pitch = pitch_from_matrix(to_matrix(orientation_));
-        speed_mps_ += (sample.acceleration.x -
-                       config_.gravity_mps2 * std::sin(pitch)) * dt_seconds;
+        const Quaternion delta =
+            delta_from_body_rate(corrected_angular_velocity_, dt_seconds);
+        orientation_ = orientation_.multiply(delta).normalized();
+        const double pitch_rad = pitch_from_matrix(to_matrix(orientation_));
+        const double longitudinal_acceleration =
+            acceleration.x - config_.gravity_mps2 * std::sin(pitch_rad);
+        speed_mps_ += longitudinal_acceleration * dt_seconds;
     }
 
+    // 只有接受的新样本才推进估计时间和积分连续性。
     last_timestamp_ns_ = timestamp_ns;
     has_timestamp_ = true;
     last_state_ = make_snapshot(sample, timestamp_ns, attitude_valid);
@@ -321,12 +349,14 @@ void FlightStateEstimator::reset() noexcept {
     filtered_acceleration_ = {0.0, 0.0, 0.0};
     corrected_angular_velocity_ = {0.0, 0.0, 0.0};
     speed_mps_ = config_.launch_speed_mps;
+
     launch_baseline_x_ = 0.0;
     reset_launch_detection();
     last_timestamp_ns_ = -1;
     has_gyro_bias_ = false;
     has_timestamp_ = false;
     launch_timestamp_ns_ = -1;
+
     last_state_ = make_snapshot({}, -1, false);
 }
 

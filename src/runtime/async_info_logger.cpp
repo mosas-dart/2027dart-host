@@ -9,14 +9,14 @@
 namespace mosas::runtime {
 
 AsyncInfoLogger::AsyncInfoLogger(std::ostream& output,
-                                 std::size_t queue_capacity)
-    : output_(&output), queue_(queue_capacity) {}
+                                std::size_t queue_capacity)
+    : output_(output), queue_(queue_capacity) {}
 
 AsyncInfoLogger::~AsyncInfoLogger() { stop_and_flush(); }
 
 bool AsyncInfoLogger::start() {
     std::lock_guard<std::mutex> producer_lock(producer_mutex_);
-    if (output_ == nullptr || worker_.joinable()) {
+    if (worker_.joinable()) {
         return false;
     }
 
@@ -72,22 +72,19 @@ bool AsyncInfoLogger::try_submit(const RuntimeLogEvent& event) noexcept {
 }
 
 bool AsyncInfoLogger::try_submit_text(TimestampNs timestamp_ns,
-                                      const std::string& message) noexcept {
+                                     const std::string& message) noexcept {
     RuntimeLogEvent event{};
     event.kind = RuntimeLogEventKind::text;
     event.timestamp_ns = timestamp_ns;
-    const std::size_t copy_size =
-        std::min(message.size(), event.text.size() - std::size_t{1});
-    if (copy_size != 0) {
-        std::memcpy(event.text.data(), message.data(), copy_size);
-    }
+    const std::size_t copy_size = std::min(message.size(), event.text.size() - 1);
+    std::memcpy(event.text.data(), message.data(), copy_size);
     event.text[copy_size] = '\0';
     return try_submit(event);
 }
 
 SinkDiagnostics AsyncInfoLogger::diagnostics() const noexcept {
     SinkDiagnostics snapshot;
-    snapshot.enabled = output_ != nullptr;
+    snapshot.enabled = true;
     snapshot.healthy = healthy_.load(std::memory_order_acquire);
     snapshot.accepted_count = accepted_count_.load(std::memory_order_relaxed);
     snapshot.dropped_count = dropped_count_.load(std::memory_order_relaxed);
@@ -136,23 +133,16 @@ void AsyncInfoLogger::worker_loop() noexcept {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        if (output_ == nullptr) {
-            continue;
-        }
         try {
-            switch (event.kind) {
-                case RuntimeLogEventKind::text:
-                    *output_ << event.text.data() << '\n';
-                    break;
-                case RuntimeLogEventKind::diagnostic:
-                default:
-                    *output_ << "[异步诊断] timestamp_ns=" << event.timestamp_ns
-                             << " count=" << event.count << " values="
-                             << event.value0 << ',' << event.value1 << ','
-                             << event.value2 << '\n';
-                    break;
+            if (event.kind == RuntimeLogEventKind::text) {
+                output_ << event.text.data() << '\n';
+            } else {
+                output_ << "[异步诊断] timestamp_ns=" << event.timestamp_ns
+                        << " count=" << event.count << " values="
+                        << event.value0 << ',' << event.value1 << ','
+                        << event.value2 << '\n';
             }
-            if (!*output_) {
+            if (!output_) {
                 set_error("asynchronous logger write failed");
             }
         } catch (...) {
@@ -160,12 +150,9 @@ void AsyncInfoLogger::worker_loop() noexcept {
         }
     }
 
-    if (output_ == nullptr) {
-        return;
-    }
     try {
-        output_->flush();
-        if (!*output_) {
+        output_.flush();
+        if (!output_) {
             set_error("asynchronous logger flush failed");
         }
     } catch (...) {

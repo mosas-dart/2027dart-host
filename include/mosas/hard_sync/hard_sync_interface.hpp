@@ -45,9 +45,8 @@ struct CameraTriggerEvent {
     bool hw_frame_cnt_is_16bit = false;  ///< true 时按 65536 回绕展开；false 按 uint32 展开。
     std::uint32_t exposure_us = 0;       ///< 本帧实际曝光时长，单位：微秒。
     double host_rx_ms = -1.0;            ///< 相机回调/取帧的上位机单调时钟时刻（ms）；未提供时无效。
-    std::int64_t exposure_start_ns = -1; ///< 本帧 SDK 单调曝光开始时间。
+    std::int64_t exposure_start_ns = -1; ///< 可选的本帧 SDK 单调曝光开始时间，仅供主机诊断；不参与同步。
     std::uint32_t first_hw_frame_cnt = 0; ///< callback 保存的采集首帧号，对应 trigger=1。
-    std::int64_t first_exposure_start_ns = -1; ///< callback 保存的首帧曝光时间；不随图像队列淘汰。
 };
 
 /** @brief 硬同步参数配置。 */
@@ -89,7 +88,7 @@ struct SyncAlignedPose {
     AlignStatus status = AlignStatus::invalid_input;
     std::uint64_t matched_trig_seq = 0;
     std::uint32_t trig_imu_seq = 0;
-    domain::SensorTime time{};          ///< 曝光中点或 IMU 采样时间；下游计算、记录和命令共用。
+    domain::SensorTime time{};          ///< 设备相对轴上的曝光中点或 IMU 采样时间；仿真使用会话时间。
     common::math::Quaternion q_w_from_b{}; ///< 机体系 B -> 世界系 W，+X前 +Y上 +Z右。
     Mat3d r_w_from_b{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     Vec3d gyro_unbiased_rad_s{};
@@ -132,9 +131,11 @@ public:
     virtual bool on_imu_packet(const ImuSyncPacket& packet) noexcept = 0;
     /** @brief 对齐相机硬件触发帧并返回插值姿态与速度。 */
     virtual SyncAlignedPose align_camera_frame(const CameraTriggerEvent& event) noexcept = 0;
-    /** @brief 重置静止校准、序号时钟、触发映射和 SDK 首帧基线。 */
+    /** @brief 重置静止校准、设备序号时间和触发映射。 */
     virtual void reset_to_static_calib() noexcept = 0;
-    /** @brief 返回最新 IMU 位姿与速度；硬同步尚未获得 SDK 首帧基线时为空。 */
+    /** @brief 返回最近接受样本的时间及状态；尚无样本时为空，静止初始化期间时间有效但姿态无效。
+     * @return on_imu_packet() 接受数据后必须有状态；时间不依赖相机或 SDK 标志。
+     */
     virtual std::optional<SyncAlignedPose> latest_imu_pose() const noexcept = 0;
     /** @brief 返回配置的相机到机体旋转矩阵。 */
     virtual Mat3d r_body_from_cam() const noexcept = 0;

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 namespace {
@@ -43,9 +44,6 @@ SyncAlignedPose frame(IHardSyncEngine& engine, std::uint32_t hw_count, double ca
     const auto diag = engine.diagnostics();
     event.first_hw_frame_cnt = first_count.value_or(diag.sync_locked
         ? static_cast<std::uint32_t>(1 - diag.seq_offset) : hw_count);
-    const auto delta = hw_count - event.first_hw_frame_cnt;
-    const auto missed = count_is_16bit ? delta & 0xffffU : delta;
-    event.first_exposure_start_ns = event.exposure_start_ns - static_cast<std::int64_t>(missed) * 8'000'000;
     return engine.align_camera_frame(event);
 }
 
@@ -55,7 +53,8 @@ void calibrate(IHardSyncEngine& engine, std::uint32_t last_seq = 0) {
         CHECK(imu(engine, last_seq - 200U + i, 0, host_origin_ms - 200.0 + i));
     }
     CHECK(engine.diagnostics().attitude_initialized);
-    CHECK(!engine.latest_imu_pose());
+    CHECK(engine.latest_imu_pose()->status == AlignStatus::ok);
+    CHECK(engine.latest_imu_pose()->time.monotonic_ns == 200'000'000);
 }
 
 // Analytic R_Z(pitch) R_X(roll) R_Z(angle) for a body spinning about +Z.
@@ -138,14 +137,14 @@ void normal_alignment() {
         if (seq == 499) {
             CHECK(engine->diagnostics().attitude_initialized);
             CHECK(engine->diagnostics().mode == AttitudeMode::static_calib);
-            CHECK(!engine->latest_imu_pose());
+            CHECK(engine->latest_imu_pose()->time.monotonic_ns == 499'000'000);
         }
         if (trig != 0 && seq % 8 == 0) {
             const double latency = trig % 2 != 0 ? 1.25 : 3.25;
             const auto pose = frame(*engine, 1000U + trig, host_origin_ms + seq, host_origin_ms + seq + latency, 1500);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig);
             CHECK(pose.trig_imu_seq == seq);
-            CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>((host_origin_ms + seq) * 1e6) - 250'000);
+            CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>(seq) * 1'000'000 - 250'000);
             CHECK(pose.time.source == mosas::domain::TimestampSource::hardware_sync);
             CHECK(pose.time.quality == mosas::domain::TimestampQuality::estimated);
             CHECK(pose.mode == AttitudeMode::dynamic_integration && near(pose.gyro_unbiased_rad_s.z, 7.0));
@@ -180,8 +179,7 @@ void imu_counter_wrap() {
             const auto pose = frame(*engine, trig, host_origin_ms + t - 3, host_origin_ms + t - 3, 1500);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == trig);
             CHECK(pose.trig_imu_seq == seq);
-            CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>(host_origin_ms * 1e6) +
-                  (t - 3) * 1'000'000 - 250'000);
+            CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>(t + 222) * 1'000'000 - 250'000);
             CHECK(rotation_error(pose.q_w_from_b, expected_spin(0, 0, 12.0 * 0.001 * (t + 0.75))) < 1e-4);
         }
     }
@@ -189,7 +187,7 @@ void imu_counter_wrap() {
     CHECK(!imu(*engine, base + 48U, trig, host_origin_ms + 49));
     CHECK(!imu(*engine, base + 47U, trig, host_origin_ms + 50));
     const auto latest = engine->latest_imu_pose();
-    CHECK(latest && latest->time.monotonic_ns == static_cast<std::int64_t>(host_origin_ms * 1e6) + 48'000'000);
+    CHECK(latest && latest->time.monotonic_ns == 273'000'000);
 }
 
 void trigger_counter_wrap() {
@@ -229,14 +227,14 @@ void trigger_backfill() {
         if (tick == 19) {
             const auto pose = frame(*engine, 101, host_origin_ms + 16, host_origin_ms + 16, 1500);
             CHECK(pose.status == AlignStatus::ok && pose.matched_trig_seq == 2 && pose.trig_imu_seq == 16);
-            CHECK(pose.time.monotonic_ns == 10'016'750'000);
+            CHECK(pose.time.monotonic_ns == 216'750'000);
             CHECK(near(pose.gyro_unbiased_rad_s.x, 0.1675, 1e-7));
             CHECK(engine->diagnostics().trig_backfill_count == 0);
         }
     }
     const auto backfill = frame(*engine, 102, host_origin_ms + 24, host_origin_ms + 24, 1500);
     CHECK(backfill.status == AlignStatus::ok && backfill.matched_trig_seq == 3 && backfill.trig_imu_seq == 24);
-    CHECK(backfill.time.monotonic_ns == 10'024'750'000);
+    CHECK(backfill.time.monotonic_ns == 224'750'000);
     CHECK(near(backfill.gyro_unbiased_rad_s.x, 0.2475, 1e-7));
     const auto latest = frame(*engine, 103, host_origin_ms + 32, host_origin_ms + 32);
     CHECK(latest.status == AlignStatus::ok && latest.matched_trig_seq == 4 && latest.trig_imu_seq == 32);
@@ -321,7 +319,7 @@ void launch_speed_dynamics_and_interpolation() {
             if (seq == confirmed) {
                 const auto pose = engine->latest_imu_pose();
                 CHECK(pose && near(pose->speed_mps, 25.0));
-                CHECK(pose->launch_transition_time.monotonic_ns == static_cast<std::int64_t>((host_origin_ms + confirmed) * 1e6));
+                CHECK(pose->launch_transition_time.monotonic_ns == static_cast<std::int64_t>(200 + confirmed) * 1'000'000);
             }
         }
         const auto midpoint = frame(*engine, 5, host_origin_ms + 40, host_origin_ms + 41, 1000);
@@ -336,7 +334,7 @@ void launch_speed_dynamics_and_interpolation() {
     }
 }
 
-/** @brief 首帧可锚定时间但不能绕过原估计器的静止确认。 */
+/** @brief 设备采样时间从首包有效，但不能绕过原估计器的静止确认。 */
 void initialization_gating() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
@@ -347,10 +345,13 @@ void initialization_gating() {
             const auto pose = frame(*engine, 1, host_origin_ms + seq, host_origin_ms + seq);
             CHECK(pose.status == AlignStatus::attitude_not_initialized && pose.time.is_valid());
         }
-        if (seq < 200) CHECK(!engine->latest_imu_pose());
+        if (seq < 200) {
+            CHECK(engine->latest_imu_pose()->time.monotonic_ns == seq * 1'000'000LL);
+            CHECK(engine->latest_imu_pose()->status == AlignStatus::attitude_not_initialized);
+        }
     }
     CHECK(engine->diagnostics().attitude_initialized);
-    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 10'200'000'000);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 200'000'000);
 }
 
 /** @brief 不能跨发射确认边界插值，也不能把后来的发射状态写回旧曝光。 */
@@ -369,11 +370,11 @@ void launch_boundary() {
     CHECK(frame(*engine, 21, host_origin_ms + 21, host_origin_ms + 21).status == AlignStatus::attitude_not_initialized);
     const auto after = frame(*engine, 22, host_origin_ms + 22, host_origin_ms + 22);
     CHECK(after.status == AlignStatus::ok && after.mode == AttitudeMode::dynamic_integration);
-    CHECK(after.launch_transition_time.monotonic_ns == 10'021'000'000);
+    CHECK(after.launch_transition_time.monotonic_ns == 221'000'000);
 }
 
-/** @brief SDK 锚定只平移输出时间，不改变内部积分或发射时刻。 */
-void sdk_baseline() {
+/** @brief SDK 时间缺失或任意跳变都不改变设备采样时间、积分和发射时刻。 */
+void sdk_time_is_diagnostic_only() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
     auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
@@ -384,27 +385,28 @@ void sdk_baseline() {
             seq <= 221 ? Vec3d{40, 0, 0} : Vec3d{});
     }
     CHECK(engine->diagnostics().mode == AttitudeMode::dynamic_integration);
-    CHECK(!engine->latest_imu_pose());
-    CHECK(engine->align_camera_frame({10, false, 1000, 20'010.0}).status == AlignStatus::invalid_input);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 232'000'000);
     CHECK(!engine->diagnostics().sync_locked);
-    const auto first = frame(*engine, 10, 20'000.0, 20'010.0, 1000);
-    CHECK(first.status == AlignStatus::ok && first.time.monotonic_ns == 20'000'500'000);
-    CHECK(first.launch_transition_time.monotonic_ns == 19'997'000'000);
+    CameraTriggerEvent first_event{10, false, 1000, 20'010.0};
+    first_event.first_hw_frame_cnt = 10;
+    const auto first = engine->align_camera_frame(first_event);
+    CHECK(first.status == AlignStatus::ok && first.time.monotonic_ns == 224'500'000);
+    CHECK(first.launch_transition_time.monotonic_ns == 221'000'000);
     const auto latest = engine->latest_imu_pose();
-    CHECK(latest && latest->time.monotonic_ns == 20'008'000'000);
+    CHECK(latest && latest->time.monotonic_ns == 232'000'000);
     CHECK(latest->launch_transition_time.monotonic_ns == first.launch_transition_time.monotonic_ns);
     imu(*engine, 240, 3, 20'500.0);
     imu(*engine, 241, 3, 20'501.0);
-    const auto later = engine->align_camera_frame({12, false, 1000, 20'600.0});
-    CHECK(later.status == AlignStatus::ok && later.time.monotonic_ns == 20'016'500'000);
+    const auto later = engine->align_camera_frame({12, false, 1000, 20'600.0, 99'000'000'000});
+    CHECK(later.status == AlignStatus::ok && later.time.monotonic_ns == 240'500'000);
     CHECK(later.camera_dropped_frames == 1);
-    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 20'017'000'000);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 241'000'000);
     engine->reset_to_static_calib();
     CHECK(!engine->latest_imu_pose() && !engine->diagnostics().sync_locked);
     calibrate(*engine);
     imu(*engine, 8, 1, 25'008.0);
     const auto restarted = frame(*engine, 0, 25'008.0, 25'010.0);
-    CHECK(restarted.status == AlignStatus::ok && restarted.time.monotonic_ns == 25'008'000'000);
+    CHECK(restarted.status == AlignStatus::ok && restarted.time.monotonic_ns == 208'000'000);
     CHECK(engine->latest_imu_pose()->time.monotonic_ns == restarted.time.monotonic_ns);
 }
 
@@ -416,19 +418,63 @@ void callback_origin_survives_first_frame_drop() {
         CHECK(imu(*engine, seq, seq < 210 ? 0 : (seq - 210) / 10 + 1,
                   host_origin_ms + seq));
     }
-    CameraTriggerEvent event{1, false, 1000, 30'000.0, 20'020'000'000,
-                             UINT32_MAX, 20'000'000'000};
+    CameraTriggerEvent event{1, false, 1000, 30'000.0, -1, UINT32_MAX};
     const auto pose = engine->align_camera_frame(event);
     CHECK(pose.status == AlignStatus::ok);
     CHECK(pose.matched_trig_seq == 3 && pose.trig_imu_seq == 230);
-    CHECK(pose.time.monotonic_ns == 20'020'500'000);
+    CHECK(pose.time.monotonic_ns == 230'500'000);
     CHECK(pose.camera_dropped_frames == 2);
-    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 20'021'000'000);
+    CHECK(engine->latest_imu_pose()->time.monotonic_ns == 231'000'000);
+}
+
+/** @brief 主机接收时间缺失、回退或非有限值不影响硬件配对；仅跳过无效延迟统计。 */
+void host_receive_time_does_not_gate_alignment() {
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    cfg.enable_latency_profiling = true;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
+    calibrate(*engine, 200);
+    for (std::uint32_t seq = 201; seq <= 241; ++seq) {
+        CHECK(imu(*engine, seq, seq < 208 ? 0 : (seq - 208) / 8 + 1,
+                  std::numeric_limits<double>::quiet_NaN()));
+    }
+    std::uint32_t count = 0;
+    for (const double rx : {-1.0, 0.0, 1e12, std::numeric_limits<double>::quiet_NaN(),
+                            std::numeric_limits<double>::infinity()}) {
+        const auto pose = frame(*engine, 100 + count, 20'000.0 + count * 8, rx,
+                                0, false, 100);
+        CHECK(pose.status == AlignStatus::ok);
+        CHECK(pose.trig_imu_seq == 208 + count * 8);
+        ++count;
+    }
+    CHECK(!engine->diagnostics().latency_profile_ready);
 }
 
 }  // namespace
 
+/** @brief 首个有效 IMU 包即有设备时间，SDK 时间缺失不妨碍触发配对。 */
+void device_time_without_camera_clock() {
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
+    CHECK(!engine->latest_imu_pose());
+    CHECK(imu(*engine, 100, 0, -1));
+    const auto first = engine->latest_imu_pose();
+    CHECK(first && first->time.monotonic_ns == 0);
+    CHECK(first->time.source_domain == mosas::domain::ClockDomain::device_sequence);
+    CHECK(first->status == AlignStatus::attitude_not_initialized);
+    for (std::uint32_t seq = 101; seq <= 209; ++seq) CHECK(imu(*engine, seq, 0, -1));
+    CameraTriggerEvent event{42, false, 1500, -1};
+    event.first_hw_frame_cnt = 42;
+    CHECK(imu(*engine, 210, 1, -1));
+    const auto pose = engine->align_camera_frame(event);
+    CHECK(pose.time.monotonic_ns == 108'750'000);
+    CHECK(pose.status == AlignStatus::attitude_not_initialized);
+    CHECK(pose.matched_trig_seq == 1 && pose.trig_imu_seq == 208);
+}
+
 int main() {
+    device_time_without_camera_clock();
     matrix_conversion();
     trigger_uint16_wrap();
     normal_alignment();
@@ -440,8 +486,9 @@ int main() {
     launch_speed_dynamics_and_interpolation();
     initialization_gating();
     launch_boundary();
-    sdk_baseline();
+    sdk_time_is_diagnostic_only();
     callback_origin_survives_first_frame_drop();
-    std::puts("13 hard sync scenarios passed (shared estimator, callback origin and publication gating)");
+    host_receive_time_does_not_gate_alignment();
+    std::puts("15 hard sync scenarios passed (device time, callback origin and host-time independence)");
     return 0;
 }

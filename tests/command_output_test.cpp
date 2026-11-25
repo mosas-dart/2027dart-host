@@ -20,43 +20,40 @@ int debug_session_lifecycle() {
     binding.latest_state = [&] { return std::optional<domain::FlightStateSnapshot>(state); };
     binding.now_ns = [&] { return now; };
     binding.output_enabled = [] { return true; };
-    binding.clock_domain = domain::ClockDomain::monotonic;
-    binding.maximum_attitude_age_ns = 50'000'000;
-    binding.maximum_source_age_ns = 2'000'000'000;
     runtime::CommandOutputProcessor processor;
     CHECK(processor.bind(std::move(binding)));
     domain::GuidanceCommand request;
     request.launched = request.target_found = true;
-    auto attempt = processor.prepare(request, 0, false);
+    auto attempt = processor.prepare(request, 0);
     CHECK(attempt.mapping.command.valid);
     processor.complete(attempt, domain::CommandEmissionDisposition::serial_written);
     request.target_found = false;
     now += 20'000'000;
-    CHECK(processor.prepare(request, 0, false).mapping.command.valid);
+    CHECK(processor.prepare(request, 0).mapping.command.valid);
 
     processor.reset();
     CHECK(!processor.latest_emission());
     state.launch.phase = domain::LaunchPhase::pre_launch;
-    CHECK(!processor.prepare(request, 0, false).mapping.command.valid);
+    CHECK(!processor.prepare(request, 0).mapping.command.valid);
     state.launch.phase = domain::LaunchPhase::launched;
-    attempt = processor.prepare(request, 0, false);
+    attempt = processor.prepare(request, 0);
     CHECK(!attempt.mapping.command.valid && !attempt.mapping.command.target_found);
     CHECK(attempt.mapping.command.overload_g.z == 0);
 
     now += 200'000'000;
     request.target_found = true;
-    attempt = processor.prepare(request, 0, false);
+    attempt = processor.prepare(request, 0);
     CHECK(attempt.mapping.command.valid); // A new session starts a new duration, not the old expired one.
     processor.complete(attempt, domain::CommandEmissionDisposition::serial_written);
     request.target_found = false;
     const auto previous_id = attempt.attempt_id;
     processor.invalidate();
     CHECK(!processor.latest_emission());
-    attempt = processor.prepare(request, 0, false);
+    attempt = processor.prepare(request, 0);
     CHECK(attempt.attempt_id > previous_id);
     CHECK(!attempt.mapping.command.valid && !attempt.mapping.command.target_found);
     processor.reset();
-    CHECK(processor.prepare(request, 0, false).attempt_id == 1);
+    CHECK(processor.prepare(request, 0).attempt_id == 1);
     return 0;
 }
 }
@@ -81,16 +78,13 @@ int main() {
     binding.latest_state = [&]() { reads += 'S'; return std::optional<domain::FlightStateSnapshot>(state); };
     binding.now_ns = [&]() { reads += 'C'; return 2'000; };
     binding.output_enabled = [] { return true; };
-    binding.clock_domain = domain::ClockDomain::monotonic;
-    binding.maximum_attitude_age_ns = 50'000;
-    binding.maximum_source_age_ns = 2'000'000'000;
     CHECK(processor.bind(std::move(binding)));
     domain::GuidanceCommand command;
     command.source_frame_id = 5; command.source_time = state.time;
     command.valid = command.launched = command.target_found = true;
     command.overload_g = {0, 0.5, 0};
     const auto receipt = processor.track_emission(command, std::chrono::milliseconds(100));
-    auto first = processor.prepare(command, 0, false);
+    auto first = processor.prepare(command, 0);
     CHECK(receipt->result().wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
     CHECK(reads == "SC");
     CHECK(first.mapping.command.valid);
@@ -101,12 +95,11 @@ int main() {
     CHECK(receipt->result().get()->disposition == domain::CommandEmissionDisposition::serial_written);
     state.attitude = test::vector_test_attitude(0,std::acos(-1.0)/2);
     state.attitude.time = state.time;
-    const auto second = processor.prepare(command, 0, false);
+    const auto second = processor.prepare(command, 0);
     CHECK(second.attempt_id > first.attempt_id);
     CHECK_NEAR(second.mapping.command.overload_g.z, -0.5, 1e-12);
     CHECK_NEAR(second.mapping.command.overload_g.y, 0, 1e-12);
-    CHECK(!processor.prepare(command,0,true).mapping.command.target_found);
-    CHECK(!processor.prepare(command,1,false).mapping.command.valid);
+    CHECK(!processor.prepare(command,1).mapping.command.valid);
     processor.complete(second, domain::CommandEmissionDisposition::serial_written);
     CHECK(receipt->result().get()->attempt_id == first.attempt_id); // 重发不改写首个输出。
 
@@ -114,11 +107,11 @@ int main() {
     ++command.source_frame_id;
     ++command.source_time.monotonic_ns;
     const auto next = processor.track_emission(command, std::chrono::milliseconds(100));
-    auto wrong_time = processor.prepare(command, 0, false);
+    auto wrong_time = processor.prepare(command, 0);
     --wrong_time.mapping.command.source_time.monotonic_ns;
     processor.complete(wrong_time, domain::CommandEmissionDisposition::serial_written);
     CHECK(next->result().wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
-    processor.complete(processor.prepare(command, 0, false), domain::CommandEmissionDisposition::serial_written);
+    processor.complete(processor.prepare(command, 0), domain::CommandEmissionDisposition::serial_written);
     CHECK(!overwritten->result().get()); // 被新请求跳过的来源帧不是零输出。
     CHECK(next->result().get()->mapping.command.source_frame_id == command.source_frame_id);
 

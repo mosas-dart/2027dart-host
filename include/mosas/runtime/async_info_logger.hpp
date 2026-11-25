@@ -7,10 +7,10 @@
 #ifndef MOSAS_RUNTIME_ASYNC_INFO_LOGGER_HPP
 #define MOSAS_RUNTIME_ASYNC_INFO_LOGGER_HPP
 
+#include <mosas/common/containers/spsc_ring.hpp>
 #include <mosas/runtime/log_event.hpp>
 #include <mosas/runtime/output_ports.hpp>
 #include <mosas/runtime/runtime_types.hpp>
-#include <mosas/common/containers/spsc_ring.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -31,7 +31,7 @@ public:
      */
     explicit AsyncInfoLogger(std::ostream& output,
                              std::size_t queue_capacity = 256);
-    ~AsyncInfoLogger();
+    ~AsyncInfoLogger() override;
 
     AsyncInfoLogger(const AsyncInfoLogger&) = delete;
     AsyncInfoLogger& operator=(const AsyncInfoLogger&) = delete;
@@ -62,6 +62,7 @@ public:
     /** @brief 获取队列、丢弃计数和 worker 健康状态。 @return 日志 sink 诊断快照。 */
     SinkDiagnostics diagnostics() const noexcept override;
 
+    /** @brief 查询日志器是否处于运行状态。 @return 运行时为 true。 */
     bool running() const noexcept {
         return running_.load(std::memory_order_acquire);
     }
@@ -76,8 +77,8 @@ private:
     void worker_loop() noexcept;
     void set_error(const char* message) noexcept;
 
-    std::ostream* output_ = nullptr;
-    // 多个 worker 只尝试取得生产者锁，保持底层环形队列单生产者语义且不阻塞控制链。
+    std::ostream& output_;
+    // 多个生产者只尝试取得锁，保持底层队列的单生产者语义且不阻塞控制链。
     std::mutex producer_mutex_;
     common::containers::SpscRing<RuntimeLogEvent> queue_;
     std::atomic<bool> stop_requested_{false};

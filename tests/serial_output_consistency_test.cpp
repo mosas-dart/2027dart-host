@@ -46,7 +46,7 @@ std::vector<std::string> csv_columns(const std::string& row) {
     return columns;
 }
 
-/** @return 新提交的陈旧曝光请求也必须清零，且不清除 IMU 发射位时返回 0。 */
+/** @return 陈旧曝光不再因主机时间被清零，发射位和识别位保持真实状态时返回 0。 */
 int stale_exposure() {
     SerialFixture serial;
     CHECK(serial.open());
@@ -54,7 +54,6 @@ int stale_exposure() {
     std::ostringstream errors;
     app::CommandAppConfig config;
     config.send_rate_hz = 1000;
-    config.command_timeout_ms = 100;
     app::SerialCommandSink sink(serial.port, config, errors);
     CHECK(bind_live_output(sink, state));
     CHECK(sink.start());
@@ -65,16 +64,15 @@ int stale_exposure() {
     CHECK(receipt->result().wait_for(500ms) == std::future_status::ready);
     const auto emitted = receipt->result().get();
     CHECK(emitted);
-    CHECK(!emitted->mapping.command.valid);
-    CHECK(emitted->mapping.command.invalid_reason == domain::GuidanceInvalidReason::stale_input);
-    CHECK(emitted->mapping.command.launched && !emitted->mapping.command.target_found);
-    CHECK(serial.wait_for(encoded(true, false)));
+    CHECK(emitted->mapping.command.valid);
+    CHECK(emitted->mapping.command.launched && emitted->mapping.command.target_found);
+    CHECK(serial.wait_for(encoded(true, true, -0.11, 0.23)));
     sink.stop();
     CHECK(errors.str().empty());
     return 0;
 }
 
-/** @return 原识别/滤波/PNG/串口链路使用 max_camera_age_ns 拦截曝光后的处理延迟时返回 0。 */
+/** @return 识别/滤波/PNG/串口链路不因曝光后的主机处理延迟拒绝有效制导时返回 0。 */
 int runtime_exposure_age() {
     SerialFixture serial;
     CHECK(serial.open());
@@ -97,7 +95,7 @@ int runtime_exposure_age() {
     auto flight = std::make_unique<FakeFlightStateEstimator>();
     auto* set_flight = flight.get();
     dependencies.hard_sync_engine = std::make_shared<EstimatorSyncEngine>(std::move(flight), 256);
-    auto clock = std::make_unique<FakeClock>(120'000'000);
+    auto clock = std::make_unique<FakeClock>(0);
     class DelayedVision final : public ports::IVisionDetector {
     public:
         DelayedVision(std::unique_ptr<ports::IVisionDetector> detector, FakeClock& clock)
@@ -105,8 +103,8 @@ int runtime_exposure_age() {
         domain::VisionDetection detect(const domain::ImageView& image, std::uint64_t id,
                                       const domain::SensorTime& time) override {
             auto result = detector_->detect(image, id, time);
-            // 第二帧通过采集时有效性检查后，模拟识别处理消耗的时间。
-            if (++count_ == 2) clock_.set(230'000'000);
+            // 第二帧识别时模拟主机处理延迟，跨越旧的帧龄门限。
+            if (++count_ == 2) clock_.set(10'000'000'000);
             return result;
         }
         void reset() noexcept override { detector_->reset(); count_ = 0; }
@@ -124,7 +122,6 @@ int runtime_exposure_age() {
     auto* output = sink.get();
     runtime::RuntimeSupervisorConfig config;
     config.capture_queue_capacity = 8;
-    config.max_camera_age_ns = 5'000'000;
     config.camera_intrinsics = {100, 100, 20, 20};
     runtime::RuntimeSupervisor supervisor(std::move(imu), std::move(camera), std::move(sink),
         config, std::move(dependencies), {});
@@ -142,10 +139,8 @@ int runtime_exposure_age() {
     const auto emitted = wait_for_emission(*output, [](const auto& value) {
         return value.mapping.command.source_time.monotonic_ns == 130'000'000;
     });
-    CHECK(emitted && !emitted->mapping.command.valid);
-    CHECK(emitted->mapping.command.invalid_reason == domain::GuidanceInvalidReason::stale_input);
-    CHECK(emitted->mapping.command.launched && !emitted->mapping.command.target_found);
-    CHECK(emitted->mapping.command.overload_g.y == 0 && emitted->mapping.command.overload_g.z == 0);
+    CHECK(emitted && emitted->mapping.command.valid);
+    CHECK(emitted->mapping.command.launched && emitted->mapping.command.target_found);
     CHECK(emitted->disposition == domain::CommandEmissionDisposition::serial_written);
     CHECK(supervisor.timing().guidance.samples == 1);
     supervisor.stop();

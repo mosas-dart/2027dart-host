@@ -347,8 +347,6 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
     if (section == "command") {
         if (key == "send_rate_hz") {
             return parse_int(value, &config->command.send_rate_hz) || invalid();
-        } else if (key == "command_timeout_ms") {
-            return parse_int(value, &config->command.command_timeout_ms) || invalid();
         } else {
             return invalid();
         }
@@ -397,9 +395,8 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
             return true;
         };
         if (key == "launch_speed_mps") return set_double(&config->algorithms.attitude.launch_speed_mps) || invalid();
-        if (key == "max_imu_age_ms") return parse_timestamp_ms(value, &config->guidance.max_imu_age_ns) || invalid();
-        if (key == "max_camera_future_ms") return parse_timestamp_ms(value, &config->guidance.max_camera_future_ns) || invalid();
-        if (key == "max_camera_age_ms") return parse_timestamp_ms(value, &config->guidance.max_camera_age_ns) || invalid();
+        if (key == "imu_stream_timeout_ms") return set_int(&config->guidance.imu_stream_timeout_ms) || invalid();
+        if (key == "camera_stream_timeout_ms") return set_int(&config->guidance.camera_stream_timeout_ms) || invalid();
         if (key == "capture_queue_capacity") return set_size(&config->guidance.capture_queue_capacity) || invalid();
         if (key == "output_queue_capacity") return set_size(&config->guidance.output_queue_capacity) || invalid();
         auto& algorithms = config->algorithms;
@@ -644,8 +641,7 @@ bool validate(const std::filesystem::path& path, const AppConfig& config,
         config.imu.receive_thread.realtime_priority > 99) {
         return fail_global(path, "IMU 参数无效", error);
     }
-    if (config.command.send_rate_hz <= 0 || config.command.send_rate_hz > 1000 ||
-        config.command.command_timeout_ms <= 0) {
+    if (config.command.send_rate_hz <= 0 || config.command.send_rate_hz > 1000) {
         return fail_global(path, "串口周期发送参数无效", error);
     }
     if (config.serial.device.empty() || config.serial.baud_rate == 0 ||
@@ -704,11 +700,11 @@ bool validate_guidance(const std::filesystem::path& path, const AppConfig& confi
     if (!runtime::FlightStateEstimator::valid_config(attitude)) {
         return fail_global(path, "姿态/发射触发参数无效", error);
     }
+    if (config.guidance.imu_stream_timeout_ms <= 0 || config.guidance.camera_stream_timeout_ms <= 0) {
+        return fail_global(path, "断流看门狗阈值必须大于 0（guidance.imu_stream_timeout_ms/camera_stream_timeout_ms）", error);
+    }
     const auto& intrinsics = config.guidance.camera_intrinsics;
-    if (config.guidance.max_imu_age_ns <= 0 ||
-        config.guidance.max_camera_future_ns < 0 ||
-        config.guidance.max_camera_age_ns <= 0 ||
-        config.guidance.capture_queue_capacity == 0 ||
+    if (config.guidance.capture_queue_capacity == 0 ||
         config.guidance.output_queue_capacity == 0 ||
         config.guidance.info_log_queue_capacity == 0 ||
         vision.initial_roi.width <= 0 || vision.initial_roi.height <= 0 ||

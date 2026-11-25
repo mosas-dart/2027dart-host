@@ -46,7 +46,6 @@ struct PoseSample {
     Vec3d gyro;
     double speed_mps = 0.0;
     AttitudeMode mode = AttitudeMode::static_calib;
-    domain::SensorTime time{};
     std::int64_t launch_transition_time_ns = -1;
 };
 
@@ -227,34 +226,13 @@ public:
         latency_count_ = 0;
     }
 
-    /** @brief 重启采集时清除 SDK 锚点；单纯停触发不改变已发布的时间轴。 */
-    void reset(HardSyncDiagnostics& diag) noexcept {
-        reset_round(diag);
-        baseline_offset_ns_.reset();
-    }
-
-    /** @param sequence_time_ns 内部序号时钟时间。 @return SDK 基线上的时间；未锚定或越界时无效。 */
-    domain::SensorTime time_at(std::int64_t sequence_time_ns) const noexcept {
-        if (!baseline_offset_ns_) return {};
-        const auto timestamp_ns = *baseline_offset_ns_ + sequence_time_ns;
-        if (timestamp_ns < 0 || timestamp_ns > std::numeric_limits<std::int64_t>::max()) return {};
-        return {static_cast<std::int64_t>(timestamp_ns), -1, -1,
-                domain::ClockDomain::monotonic, domain::TimestampSource::hardware_sync,
-                domain::TimestampQuality::estimated};
-    }
-
     CameraUpdate align(const CameraTriggerEvent& event, TrigSeqMap& trigs, ImuSyncBuffer& imu,
                        HardSyncDiagnostics& diag, std::unique_lock<std::mutex>& lock) noexcept {
         CameraUpdate update;
         auto& pose = update.pose;
-        if ((!baseline_offset_ns_ || !diag.sync_locked) && event.first_exposure_start_ns < 0) return update;
         const double offset = (event.exposure_us * 500.0 + cfg_.dt_cal_ms * 1e6) / kImuPeriodNs;
         const double whole = std::floor(offset);
-        const bool host_time_used = cfg_.enable_latency_profiling;
-        if ((host_time_used && (!std::isfinite(event.host_rx_ms) || event.host_rx_ms < 0.0 ||
-                                (trigs.active() && (!std::isfinite(trigs.first_host_ms()) ||
-                                                    trigs.first_host_ms() < 0.0)))) ||
-            whole < std::numeric_limits<std::int32_t>::min() ||
+        if (whole < std::numeric_limits<std::int32_t>::min() ||
             whole > std::numeric_limits<std::int32_t>::max()) {
             return update;
         }
@@ -286,7 +264,10 @@ public:
         }
 
         pose.matched_trig_seq = hw_count_ + static_cast<std::uint64_t>(diag.seq_offset);
-        if (cfg_.enable_latency_profiling) {
+        // 接收时钟只影响诊断，缺失或非法值不得阻断硬件序号配对。
+        if (cfg_.enable_latency_profiling && std::isfinite(event.host_rx_ms) &&
+            event.host_rx_ms >= 0.0 && std::isfinite(trigs.first_host_ms()) &&
+            trigs.first_host_ms() >= 0.0) {
             const double ref = trigs.first_host_ms() + static_cast<double>(pose.matched_trig_seq - 1) *
                 cfg_.trig_div * kImuPeriodNs / 1e6;
             profile(event.host_rx_ms - ref, diag, update);
@@ -307,19 +288,12 @@ public:
             return update;
         }
         pose.trig_imu_seq = edge->imu;
-        // 首帧图像即使被队列淘汰，其 callback 锚点仍对应第一个触发沿。
-        const auto baseline_offset_ns = baseline_offset_ns_ ? *baseline_offset_ns_
-            : static_cast<long double>(event.first_exposure_start_ns) +
-                static_cast<long double>(pose.matched_trig_seq - 1) * cfg_.trig_div * kImuPeriodNs -
-                edge->timestamp_ns;
-        const auto target_ns = baseline_offset_ns + edge->timestamp_ns + offset * kImuPeriodNs;
+        // 触发沿已携带设备相对时间；SDK 曝光时间不参与配对、插值或时间有效性。
+        const auto target_ns = static_cast<long double>(edge->timestamp_ns) + offset * kImuPeriodNs;
         if (target_ns < 0 || target_ns > std::numeric_limits<std::int64_t>::max()) {
             return update;
         }
-        baseline_offset_ns_ = baseline_offset_ns;
-        pose.time = {static_cast<std::int64_t>(std::round(target_ns)), -1, -1,
-                     domain::ClockDomain::monotonic, domain::TimestampSource::hardware_sync,
-                     domain::TimestampQuality::estimated};
+        pose.time = domain::make_device_sequence_time(static_cast<std::int64_t>(std::round(target_ns)));
         const std::uint32_t lo = edge->imu + static_cast<std::uint32_t>(whole_samples);
         const std::uint32_t hi = fraction > 1e-9 ? lo + 1U : lo;
         if (!diag.attitude_initialized) {
@@ -357,7 +331,7 @@ public:
                        a.speed_mps + (b.speed_mps - a.speed_mps) * alpha,
                        a.mode);
         pose.launch_transition_time = b.launch_transition_time_ns >= 0
-            ? time_at(b.launch_transition_time_ns) : domain::SensorTime{};
+            ? domain::make_device_sequence_time(b.launch_transition_time_ns) : domain::SensorTime{};
         pose.mode = pose.launch_transition_time.is_valid() &&
                     pose.time.monotonic_ns >= pose.launch_transition_time.monotonic_ns
                         ? AttitudeMode::dynamic_integration : AttitudeMode::static_calib;
@@ -387,7 +361,6 @@ private:
     }
 
     const HardSyncConfig& cfg_;
-    std::optional<long double> baseline_offset_ns_;
     std::uint64_t hw_count_ = 0;
     std::array<double, 50> latency_{};
     std::size_t latency_count_ = 0;
@@ -428,9 +401,8 @@ public:
             diag_.imu_gap_warnings += gap;
             diag_.gyro_saturation_warnings += saturation;
 
-            // SDK 锚定只平移对外时间，不改变估计器内部连续的 dt。
             domain::ImuKinematicSample sample;
-            sample.time.monotonic_ns = static_cast<std::int64_t>(*sequence) * kImuPeriodNs;
+            sample.time = domain::make_device_sequence_time(static_cast<std::int64_t>(*sequence) * kImuPeriodNs);
             sample.acceleration = {acc.x, acc.y, acc.z};
             sample.angular_velocity = {gyro.x, gyro.y, gyro.z};
             sample.imu_index = packet.imu_seq;
@@ -439,13 +411,22 @@ public:
             diag_.attitude_initialized = state.attitude.valid;
             diag_.mode = state.launch.phase == domain::LaunchPhase::launched
                 ? AttitudeMode::dynamic_integration : AttitudeMode::static_calib;
+            SyncAlignedPose pose;
+            pose.time = sample.time;
+            pose.launch_transition_time = state.launch.transition_time;
+            pose.mode = diag_.mode;
+            pose.status = AlignStatus::attitude_not_initialized;
             if (state.attitude.valid) {
                 const auto& corrected = state.attitude.corrected_angular_velocity;
-                imu_.push({packet.imu_seq, common::math::Quaternion::from_matrix(state.attitude.navigation_from_dart.matrix()),
-                           {corrected.x, corrected.y, corrected.z}, state.speed_mps.value,
-                           diag_.mode, sample.time, state.launch.transition_time.monotonic_ns});
+                const auto q = common::math::Quaternion::from_matrix(state.attitude.navigation_from_dart.matrix());
+                const Vec3d gyro_unbiased{corrected.x, corrected.y, corrected.z};
+                imu_.push({packet.imu_seq, q, gyro_unbiased, state.speed_mps.value,
+                           diag_.mode, state.launch.transition_time.monotonic_ns});
+                store_attitude(pose, q, gyro_unbiased, state.speed_mps.value, diag_.mode);
                 wrote_pose = true;
             }
+            // 时间和原始样本从首包即可发布，姿态有效性独立于采样时间。
+            latest_pose_ = pose;
             trigger = trigs_.observe(packet, sample.time.monotonic_ns, cfg_, diag_);
             if (trigger == TrigSeqMap::Update::standby) {
                 aligner_.reset_round(diag_);
@@ -502,8 +483,9 @@ public:
             imu_.clear();
             imu_sequence_.reset();
             last_sequence_.reset();
+            latest_pose_.reset();
             trigs_.reset();
-            aligner_.reset(diag_);
+            aligner_.reset_round(diag_);
         }
         imu_.updated.notify_all();
         trigs_.updated.notify_all();
@@ -511,20 +493,8 @@ public:
 
     std::optional<SyncAlignedPose> latest_imu_pose() const noexcept override {
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (imu_.empty()) {
-            return std::nullopt;
-        }
-        const auto& sample = imu_.newest();
-        SyncAlignedPose pose;
-        pose.time = aligner_.time_at(sample.time.monotonic_ns);
-        if (!pose.time.is_valid()) return std::nullopt;
-        pose.launch_transition_time = sample.launch_transition_time_ns >= 0
-            ? aligner_.time_at(sample.launch_transition_time_ns) : domain::SensorTime{};
-        pose.camera_dropped_frames = diag_.camera_dropped_frames;
-        store_attitude(pose, sample.q, sample.gyro, sample.speed_mps, sample.mode);
-        if (!diag_.attitude_initialized) {
-            pose.status = AlignStatus::attitude_not_initialized;
-        }
+        auto pose = latest_pose_;
+        if (pose) pose->camera_dropped_frames = diag_.camera_dropped_frames;
         return pose;
     }
 
@@ -553,6 +523,7 @@ private:
     TrigSeqMap trigs_;
     domain::AcquisitionSequence imu_sequence_;
     std::optional<std::uint64_t> last_sequence_;
+    std::optional<SyncAlignedPose> latest_pose_;
     ImuSyncBuffer imu_;
     std::unique_ptr<ports::IFlightStateEstimator> estimator_;
     SyncAligner aligner_;

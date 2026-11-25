@@ -195,10 +195,11 @@ int verify_dynamic_speed(mosas::runtime::LaunchDetectionMode mode) {
     return 0;
 }
 
-/** @brief SDK 首帧锚定后的统一时间必须贯穿 IMU、识别、姿态、滤波、命令及录像。 */
+/** @brief 设备相对时间贯穿 IMU、识别、姿态、滤波、命令及录像，不依赖 SDK 时间。 */
 int verify_hard_sync_time() {
     using namespace mosas;
-    constexpr std::int64_t origin = 1'000'000'000;
+    constexpr std::int64_t origin = 1'000'000'000; // 任意主机接收时间原点。
+    constexpr std::int64_t sequence_origin = 224'000'000; // 首包 raw=-224 时设备时间从 0 开始。
     std::vector<runtime::ImuAngularVelocitySample> samples;
     // 先完成 200 ms 静止确认；-23..-3 ms 连续加速，原估计器在 -3 ms 确认且不回溯。
     for (int seq = -224; seq <= 40; ++seq) {
@@ -212,16 +213,15 @@ int verify_hard_sync_time() {
     }
     std::vector<runtime::CameraFrame> frames;
     const std::array<std::uint32_t, 3> exposures{1000, 3000, 1000};
-    const std::array<std::int64_t, 3> targets{origin + 8'500'000,
-                                           origin + 17'500'000,
-                                           origin + 24'500'000};
+    const std::array<std::int64_t, 3> targets{sequence_origin + 8'500'000,
+                                           sequence_origin + 17'500'000,
+                                           sequence_origin + 24'500'000};
     for (unsigned i = 0; i < exposures.size(); ++i) {
         auto frame = make_frame(i == 0 ? -1 : 9'000'000'000);
         const auto received_ns = origin + (i + 1) * 8'000'000 + 13'000'000 + i * 1'000'000;
         frame.trigger_event = hard_sync::CameraTriggerEvent{
             65535 + i, false, exposures[i], received_ns / 1e6,
-            i == 0 ? origin + 8'000'000 : 9'000'000'000,
-            65535, origin + 8'000'000};
+            i == 0 ? -1 : 9'000'000'000, 65535};
         frames.push_back(frame);
     }
     auto imu = std::make_unique<test::FakeImuSource>(samples);
@@ -271,7 +271,7 @@ int verify_hard_sync_time() {
     while (imu_control->wait_count() < 2 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     CHECK(imu_control->wait_count() == 2);
-    CHECK(!runtime.latest_state());
+    CHECK(runtime.latest_state()->time.monotonic_ns == sequence_origin + 40'000'000);
     camera_control->release();
     while (std::chrono::steady_clock::now() < deadline && video_control->frames().size() < targets.size()) {
         CHECK(!runtime.faulted());
@@ -281,13 +281,14 @@ int verify_hard_sync_time() {
     next_sample.imu_index = 41;
     next_sample.received_timestamp_ns += 1'000'000;
     imu_control->push(next_sample);
-    while (!runtime.latest_state() && std::chrono::steady_clock::now() < deadline)
+    while (runtime.latest_state()->time.monotonic_ns != sequence_origin + 41'000'000 &&
+           std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     CHECK(runtime.latest_state().has_value());
-    CHECK(runtime.latest_state()->time.monotonic_ns == origin + 41'000'000);
-    CHECK(runtime.latest_state()->imu_sample.time.monotonic_ns == origin + 41'000'000);
-    CHECK(runtime.latest_state()->attitude.time.monotonic_ns == origin + 41'000'000);
-    CHECK(runtime.latest_state()->launch.transition_time.monotonic_ns == origin - 3'000'000);
+    CHECK(runtime.latest_state()->time.monotonic_ns == sequence_origin + 41'000'000);
+    CHECK(runtime.latest_state()->imu_sample.time.monotonic_ns == sequence_origin + 41'000'000);
+    CHECK(runtime.latest_state()->attitude.time.monotonic_ns == sequence_origin + 41'000'000);
+    CHECK(runtime.latest_state()->launch.transition_time.monotonic_ns == sequence_origin - 3'000'000);
     runtime.stop();
     CHECK(!runtime.faulted());
     const auto recorded = video_control->frames();
@@ -298,6 +299,7 @@ int verify_hard_sync_time() {
     for (unsigned i = 0; i < targets.size(); ++i) {
         CHECK(recorded[i].frame.time.monotonic_ns == targets[i]);
         CHECK(recorded[i].frame.time.source == domain::TimestampSource::hardware_sync);
+        CHECK(recorded[i].frame.time.source_domain == domain::ClockDomain::device_sequence);
         CHECK(recorded[i].vision_detection.observation.time.monotonic_ns == targets[i]);
         CHECK(recorded[i].flight_state.time.monotonic_ns == targets[i]);
         CHECK(recorded[i].flight_state.attitude.time.monotonic_ns == targets[i]);
@@ -352,7 +354,6 @@ int main() {
     dependencies.monotonic_clock = std::make_unique<test::FakeClock>(1'800'000'000);
     runtime::RuntimeSupervisorConfig config;
     config.capture_queue_capacity = 16;
-    config.max_camera_future_ns = 200'000'000;
     config.output_queue_capacity = 16;
     auto video = std::make_unique<CapturingVideoRecorder>();
     auto* video_control = video.get();

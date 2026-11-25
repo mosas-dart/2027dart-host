@@ -98,7 +98,7 @@ void print_camera_timing(const NoriCameraTiming& timing) {
     print_timing_stage_ns("camera_callback_queue_delay", timing.callback_queue_delay);
     print_timing_stage_ns("camera_decode_convert", timing.decode_convert);
     std::cout << "[QUEUE] sdk_callback_dropped=" << timing.callback_queue_dropped
-              << " sdk_timestamp_dropped=" << timing.timestamp_dropped << '\n';
+              << " sdk_timestamp_unavailable=" << timing.timestamp_unavailable << '\n';
 }
 
 void print_serial_imu_interval_statistics(const SerialImuIntervalStatistics& statistics) {

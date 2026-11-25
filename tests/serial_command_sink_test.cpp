@@ -12,10 +12,11 @@ int lifecycle(){
     CHECK(!sink.start()); // 未绑定不能启用旧 body 命令路径。
     CHECK(bind_live_output(sink,state));CHECK(sink.start());
     ControlFrame frame{};CHECK(serial.read_frame(frame));CHECK(frame==encoded(true,false));
-    auto command=fresh_command();const auto submitted=SerialClock::now();
+    auto command=fresh_command();
     CHECK(sink.try_submit(command));CHECK(serial.wait_for(encoded(true,true,-0.11,0.23)));
     for(int i=0;i<2;++i){CHECK(serial.read_frame(frame));CHECK(frame==encoded(true,true,-0.11,0.23));}
-    CHECK(serial.wait_for(encoded(true,false),250ms));CHECK(SerialClock::now()-submitted>=80ms);
+    std::this_thread::sleep_for(120ms);
+    serial.drain();CHECK(serial.read_frame(frame));CHECK(frame==encoded(true,true,-0.11,0.23));
     command.valid=false;command.invalid_reason=domain::GuidanceInvalidReason::invalid_rate;
     CHECK(sink.try_submit(command));CHECK(serial.wait_for(encoded(true,true)));
     command.valid=true;CHECK(sink.try_submit(command));CHECK(serial.wait_for(encoded(true,true,-0.11,0.23)));
@@ -50,7 +51,7 @@ int sampling(){
     }
     CHECK(skipped&&previous>=33);CHECK(errors.str().empty());return 0;
 }
-/** @return 正常模式无需视觉命令即可发布发射位，识别后按制导有效性输出并保持原超时时返回 0。 */
+/** @return 正常模式无需视觉命令即可发布发射位，识别后持续按最近请求输出时返回 0。 */
 int normal_ascent_without_visual_commands() {
     SerialFixture serial;
     CHECK(serial.open());
@@ -78,7 +79,9 @@ int normal_ascent_without_visual_commands() {
     command = fresh_command();
     CHECK(sink.try_submit(command));
     CHECK(serial.wait_for(encoded(true, true, -0.11, 0.23)));
-    CHECK(serial.wait_for(encoded(true, false), 250ms));
+    std::this_thread::sleep_for(120ms);
+    serial.drain();
+    CHECK(serial.wait_for(encoded(true, true, -0.11, 0.23)));
     state.launched = false;
     CHECK(serial.wait_for(encoded(false, false)));
     sink.stop();
@@ -109,11 +112,8 @@ int launch_delay_without_visual_commands() {
         state.launch.transition_time = command_test_time(6'000'000'000);
         return std::optional<domain::FlightStateSnapshot>(state);
     };
-    binding.now_ns = [&] { return now.load(); };
+    binding.now_ns = [] { return 99'000'000'000; }; // 主机发送时钟不随设备时间推进。
     binding.output_enabled = [&] { return enabled.load(); };
-    binding.clock_domain = domain::ClockDomain::monotonic;
-    binding.maximum_attitude_age_ns = 50'000'000;
-    binding.maximum_source_age_ns = 2'000'000'000;
     CHECK(sink.bind_output(std::move(binding)));
     CHECK(sink.start());
     CHECK(serial.wait_for(encoded(false, false)));
@@ -182,11 +182,11 @@ int target_trigger_restart() {
 
 int cadence(){
     SerialFixture serial;CHECK(serial.open());LiveOutputState state;std::ostringstream errors;
-    app::CommandAppConfig config;config.send_rate_hz=10;config.command_timeout_ms=1;
+    app::CommandAppConfig config;config.send_rate_hz=10;
     app::SerialCommandSink sink(serial.port,config,errors);CHECK(bind_live_output(sink,state));CHECK(sink.start());
     ControlFrame frame{};CHECK(serial.read_frame(frame));CHECK(frame==encoded(true,false));
     const auto submitted=SerialClock::now();CHECK(sink.try_submit(fresh_command()));
-    CHECK(serial.read_frame(frame));CHECK(frame==encoded(true,false));CHECK(SerialClock::now()-submitted>=60ms);
+    CHECK(serial.read_frame(frame));CHECK(frame==encoded(true,true,-0.11,0.23));CHECK(SerialClock::now()-submitted>=60ms);
     sink.stop();serial.drain();
     config.send_rate_hz=1;
     app::SerialCommandSink slow(serial.port,config,errors);CHECK(bind_live_output(slow,state));CHECK(slow.start());CHECK(serial.read_frame(frame));

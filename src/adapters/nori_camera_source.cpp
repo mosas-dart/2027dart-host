@@ -98,10 +98,10 @@ runtime::SourceResult NoriSdkCameraSource::configure() {
     sdk_configuration_ = {};
     {
         std::lock_guard<std::mutex> timestamp_lock(timestamp_mutex_);
-        first_trigger_event_.reset();
+        first_hw_frame_cnt_.reset();
     }
     callback_capture_fps_meter_.reset();
-    dropped_timestamp_count_.store(0, std::memory_order_relaxed);
+    unavailable_timestamp_count_.store(0, std::memory_order_relaxed);
     dropped_callback_queue_count_.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> timing_lock(camera_timing_mutex_);
@@ -381,7 +381,7 @@ NoriCameraTiming NoriSdkCameraSource::camera_timing() const {
             callback_queue_delay_timing_.summary(),
             decode_convert_timing_.summary(),
             dropped_callback_queue_count_.load(std::memory_order_relaxed),
-            dropped_timestamp_count_.load(std::memory_order_relaxed)};
+            unavailable_timestamp_count_.load(std::memory_order_relaxed)};
 }
 
 void NoriSdkCameraSource::record_camera_timing(
@@ -554,8 +554,6 @@ runtime::SourceResult NoriSdkCameraSource::prepare(runtime::CameraFrame* frame) 
             cv::resize(image, image,
                        cv::Size(config_.width, config_.height));
         }
-        // 相机倒装时在图像链路统一旋转 180 度，避免再通过外参重复补偿。
-        cv::flip(image, image, -1);
     } catch (const std::exception& error) {
         set_error("相机帧预处理失败：" + std::string(error.what()) +
                   "，设备 " + config_.device);
@@ -740,28 +738,28 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
     const auto exposure_start_ns = runtime::timeval_to_nanoseconds(
         frame->buffer.timestamp.tv_sec, frame->buffer.timestamp.tv_usec);
     if (!exposure_start_monotonic || !exposure_start_ns) {
-        dropped_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
-        if (!first_trigger_event_ && logger_ != nullptr) {
+        unavailable_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
+        if (!first_hw_frame_cnt_ && logger_ != nullptr) {
             runtime::RuntimeLogEvent event{};
             event.kind = runtime::RuntimeLogEventKind::text;
             event.timestamp_ns = received_ns;
             std::snprintf(event.text.data(), event.text.size(),
-                          "错误: SDK首帧时间无效，后续触发配对可能错位 "
+                          "诊断: SDK首帧时间不可用，仅影响主机时间对照，设备序号同步继续 "
                           "device=%s seq=%u flags=0x%08x ts=%lld/%lld",
                           config_.device.c_str(), frame->buffer.sequence, frame->buffer.flags,
                           static_cast<long long>(frame->buffer.timestamp.tv_sec),
                           static_cast<long long>(frame->buffer.timestamp.tv_usec));
             logger_->try_submit(event);
         }
-        return NORI_OK;
     }
+    // 无论 SDK 时间是否可用，都保留真正的首帧号与图像，避免跳帧造成触发配对错位。
     pending.trigger_event = {frame->buffer.sequence, false, sdk_configuration_.exposure_us,
-                            static_cast<double>(received_ns) / 1e6, *exposure_start_ns};
-    if (!first_trigger_event_) {
-        first_trigger_event_ = pending.trigger_event;
+                            static_cast<double>(received_ns) / 1e6,
+                            exposure_start_monotonic && exposure_start_ns ? *exposure_start_ns : -1};
+    if (!first_hw_frame_cnt_) {
+        first_hw_frame_cnt_ = pending.trigger_event.hw_frame_cnt;
     }
-    pending.trigger_event.first_hw_frame_cnt = first_trigger_event_->hw_frame_cnt;
-    pending.trigger_event.first_exposure_start_ns = first_trigger_event_->exposure_start_ns;
+    pending.trigger_event.first_hw_frame_cnt = *first_hw_frame_cnt_;
     pending.enqueued_at = std::chrono::steady_clock::now();
 
     {

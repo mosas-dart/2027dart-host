@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -62,6 +64,8 @@ private:
     void cancel_sources() noexcept;
     void record_timing(OutputDispatchTimingStage stage,
                        std::chrono::steady_clock::duration duration) noexcept;
+    void watchdog_loop() noexcept;
+    void report_stream_error(const std::string& message);
     void log(const std::string& message);
     void set_error(const std::string& message);
     void set_fault(const std::string& message);
@@ -80,12 +84,16 @@ private:
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> fault_initiated_{false};
     std::atomic<bool> faulted_{false};
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> command_cancel_requested_{false};
     std::atomic<LifecycleState> lifecycle_state_{LifecycleState::idle};
     std::atomic<std::uint32_t> active_cancel_calls_{0};
     mutable std::mutex lifecycle_mutex_;
+    std::thread watchdog_thread_;
+    std::mutex watchdog_mutex_;
+    std::condition_variable watchdog_condition_;
 
     FrameRateMeter output_fps_meter_;
     mutable std::mutex timing_mutex_;
@@ -103,7 +111,7 @@ private:
  * @param imu_source 由 IMU 流水线接管的样本源。
  * @param camera_source 由帧流水线接管的相机源。
  * @param command_sink 由监督器接管的命令输出端口。
- * @param config 队列容量、时间有效性和相机配置。
+ * @param config 队列容量、断流报警阈值和相机配置。
  * @param dependencies 移交给各组件的算法及单调时钟实现。
  * @param output_ports 由输出分发器和监督器接管的可选输出端口。
  * @note 命令映射在此绑定；数据源和工作线程由 start() 启动。
@@ -165,17 +173,13 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     if (command_sink_ && monotonic_clock_ && dependencies.command_mapper) {
         CommandOutputBinding binding;
         binding.mapper = std::move(dependencies.command_mapper);
-        binding.latest_state = [this] { return imu_pipeline_->latest_output_state(); };
+        binding.latest_state = [this] { return imu_pipeline_->latest_state(); };
         binding.now_ns = [this] { return monotonic_clock_->now_ns(); };
         binding.output_enabled = [this] { return !stop_requested_.load() && !faulted_.load(); };
-        binding.clock_domain = monotonic_clock_->clock_domain();
-        binding.maximum_attitude_age_ns = config_.max_imu_age_ns;
-        binding.maximum_source_age_ns = config_.max_camera_age_ns;
         output_bound_ = command_sink_->bind_output(std::move(binding));
     }
 
-    FramePipelineCallbacks frame_callbacks;
-    frame_callbacks.now_ns = [this] { return monotonic_clock_->now_ns(); };
+    FrameProcessingCallbacks frame_callbacks;
     frame_callbacks.stop_requested = [this] { return stop_requested_.load(); };
     frame_callbacks.faulted = [this] { return faulted_.load(); };
     frame_callbacks.report_fault = [this](std::string message) {
@@ -215,6 +219,10 @@ bool RuntimeSupervisor::Impl::start() {
         set_error("runtime supervisor is already active");
         return false;
     }
+    if (config_.imu_stream_timeout_ms <= 0 || config_.camera_stream_timeout_ms <= 0) {
+        set_error("stream watchdog timeouts must be positive");
+        return false;
+    }
     if (!validate_dependencies()) {
         set_error("runtime dependencies are incomplete");
         return false;
@@ -224,6 +232,7 @@ bool RuntimeSupervisor::Impl::start() {
     command_cancel_requested_.store(false);
     stop_requested_.store(false);
     running_.store(false);
+    fault_initiated_.store(false);
     faulted_.store(false);
     {
         std::lock_guard<std::mutex> lock(error_mutex_);
@@ -290,6 +299,7 @@ bool RuntimeSupervisor::Impl::start() {
         output_dispatcher_->start();
         imu_pipeline_->start_worker();
         frame_pipeline_->start_workers();
+        watchdog_thread_ = std::thread(&RuntimeSupervisor::Impl::watchdog_loop, this);
     } catch (const std::exception& exception) {
         set_fault(exception.what());
         stop_locked();
@@ -348,6 +358,9 @@ void RuntimeSupervisor::Impl::stop_locked() noexcept {
         std::this_thread::yield();
     }
 
+    if (watchdog_thread_.joinable()) {
+        watchdog_thread_.join();
+    }
     frame_pipeline_->join_capture_worker();
     frame_pipeline_->close_queue();
     frame_pipeline_->join_processing_worker();
@@ -419,6 +432,10 @@ void RuntimeSupervisor::Impl::request_cancellation(
 }
 
 void RuntimeSupervisor::Impl::cancel_components() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(watchdog_mutex_);
+        watchdog_condition_.notify_all();
+    }
     output_dispatcher_->cancel();
     cancel_sources();
 }
@@ -432,6 +449,89 @@ void RuntimeSupervisor::Impl::cancel_sources() noexcept {
     }
 }
 
+/**
+ * @brief 独立监测有效输入的累计进度，源阻塞时仍能报告断流。
+ * @note 使用主机 steady_clock，仅作诊断，不检查传感器时间或改变控制状态。
+ *       相机只在当前代际已发射时布防；每段断流只报警一次，供数恢复后允许再次报警。
+ *       轮询间隔不超过 50 ms 或较小阈值的四分之一（至少 1 ms），不是硬实时保证。
+ */
+void RuntimeSupervisor::Impl::watchdog_loop() noexcept {
+    try {
+        using Clock = std::chrono::steady_clock;
+        using Milliseconds = std::chrono::milliseconds;
+        struct StreamProgress {
+            std::uint64_t count;
+            Clock::time_point last_progress;
+            bool reported = false;
+        };
+        const auto interval = Milliseconds(std::clamp(
+            std::min(config_.imu_stream_timeout_ms, config_.camera_stream_timeout_ms) / 4,
+            1, 50));
+        StreamProgress imu{imu_pipeline_->received_sample_count(), Clock::now()};
+        StreamProgress camera{frame_pipeline_->received_frame_count(), Clock::now()};
+        std::optional<std::uint64_t> camera_generation;
+        const auto check = [this](StreamProgress& stream, std::uint64_t count,
+                                  Clock::time_point now, int timeout_ms, const char* name) {
+            if (count != stream.count) {
+                stream.count = count;
+                stream.last_progress = now;
+                if (stream.reported) {
+                    stream.reported = false;
+                    log(std::string(name) + " 数据流已恢复");
+                }
+            } else if (!stream.reported && now - stream.last_progress >= Milliseconds(timeout_ms)) {
+                stream.reported = true;
+                const auto elapsed = std::chrono::duration_cast<Milliseconds>(now - stream.last_progress).count();
+                report_stream_error(std::string(name) + " 数据断流: 已连续 " +
+                    std::to_string(elapsed) + " ms 未收到有效数据（仅报错，继续运行）");
+            }
+        };
+        while (!stop_requested_.load()) {
+            const auto now = Clock::now();
+            check(imu, imu_pipeline_->received_sample_count(), now,
+                  config_.imu_stream_timeout_ms, "IMU");
+            const auto state = imu_pipeline_->latest_state();
+            const auto generation = generation_coordinator_->current();
+            if (state && state->launch.generation == generation &&
+                state->launch.phase == domain::LaunchPhase::launched) {
+                if (camera_generation != generation) {
+                    camera_generation = generation;
+                    camera = {frame_pipeline_->received_frame_count(), now};
+                }
+                check(camera, frame_pipeline_->received_frame_count(), now,
+                      config_.camera_stream_timeout_ms, "相机");
+            } else {
+                camera_generation.reset();
+            }
+            std::unique_lock<std::mutex> lock(watchdog_mutex_);
+            watchdog_condition_.wait_for(lock, interval, [this] {
+                return stop_requested_.load();
+            });
+        }
+    } catch (const std::exception& exception) {
+        report_stream_error(std::string("stream watchdog failed: ") + exception.what());
+    } catch (...) {
+        report_stream_error("unknown exception in stream watchdog");
+    }
+}
+
+/**
+ * @brief 保存非致命断流错误并提交异步日志，不触发取消、归零或 faulted。
+ * @param message 错误正文；恢复后仍保留最近错误，新一轮 start() 清空。
+ * @note 与真正故障串行更新错误记录，不能覆盖已锁存的致命故障原因。
+ */
+void RuntimeSupervisor::Impl::report_stream_error(const std::string& message) {
+    {
+        std::lock_guard<std::mutex> lock(error_mutex_);
+        if (stop_requested_.load() || fault_initiated_.load() ||
+            faulted_.load(std::memory_order_acquire)) {
+            return;
+        }
+        last_error_ = message;
+    }
+    log("错误: " + message);
+}
+
 // 状态与诊断
 
 bool RuntimeSupervisor::Impl::running() const noexcept {
@@ -439,7 +539,7 @@ bool RuntimeSupervisor::Impl::running() const noexcept {
 }
 
 bool RuntimeSupervisor::Impl::faulted() const noexcept {
-    return faulted_.load();
+    return faulted_.load(std::memory_order_acquire);
 }
 
 std::string RuntimeSupervisor::Impl::last_error() const {
@@ -564,7 +664,7 @@ void RuntimeSupervisor::Impl::set_error(const std::string& message) {
  *       可由工作线程调用，此处不等待线程退出，最终清理由 stop() 完成。
  */
 void RuntimeSupervisor::Impl::set_fault(const std::string& message) {
-    if (!faulted_.exchange(true)) {
+    if (!fault_initiated_.exchange(true)) {
         set_error(message);
         const auto state = latest_state();
         if (command_sink_ != nullptr && state.has_value() &&
@@ -578,6 +678,7 @@ void RuntimeSupervisor::Impl::set_fault(const std::string& message) {
                     }
                 });
         }
+        faulted_.store(true, std::memory_order_release);
     }
     request_cancellation(false);
     frame_pipeline_->close_queue();

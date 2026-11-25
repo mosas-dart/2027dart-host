@@ -10,6 +10,8 @@
 #include <mosas/hard_sync/hard_sync_interface.hpp>
 #include <mosas/runtime/runtime_interfaces.hpp>
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -63,14 +65,16 @@ public:
 
     /**
      * @brief 获取最近一次 IMU 更新形成的完整飞行状态。
-     * @return 引擎已有有效时间和状态时返回快照；硬触发首帧锚定前为空。
+     * @return 收到首个有效样本后即返回快照；时间始终有效，姿态有效性须单独检查。
      */
     std::optional<ImuStateSnapshot> latest_state() const;
 
-    /** @brief 获取发送端状态；首帧锚定前仅发射状态有效，时间和姿态无效。
-     * @return 最近有效 IMU 输入形成的状态；尚未收到输入时为空。
+    /** @brief 获取本次运行被同步引擎接受的样本数，供断流监测使用。
+     * @return 不依赖设备时间戳的累计进度；reset() 时清零。
      */
-    std::optional<ImuStateSnapshot> latest_output_state() const;
+    std::uint64_t received_sample_count() const noexcept {
+        return received_sample_count_.load(std::memory_order_acquire);
+    }
 
     /** @brief 返回底层 IMU 源的诊断快照。 @return 接收和解码诊断。 */
     ImuSourceDiagnostics diagnostics() const noexcept;
@@ -85,6 +89,10 @@ private:
      * @note 仅运行在 IMU worker；无效样本和 IMU 记录失败会触发运行时故障。
      */
     void worker_loop() noexcept;
+    bool stop_requested() const noexcept;
+    bool try_acquire_sample(ImuAngularVelocitySample& sample) noexcept;
+    bool process_sample(const ImuAngularVelocitySample& sample,
+                        std::uint64_t& estimator_generation);
     void report_fault(std::string message) noexcept;
 
     std::unique_ptr<ImuSource> source_;
@@ -93,6 +101,7 @@ private:
     ImuPipelineCallbacks callbacks_;
     mutable std::mutex state_mutex_;
     std::optional<ImuStateSnapshot> latest_state_;
+    std::atomic<std::uint64_t> received_sample_count_{0};
     std::thread worker_;
 };
 

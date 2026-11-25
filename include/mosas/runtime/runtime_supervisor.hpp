@@ -60,9 +60,10 @@ struct RuntimeTiming {
 };
 
 struct RuntimeSupervisorConfig {
-    TimestampNs max_imu_age_ns = 50000000;
-    TimestampNs max_camera_future_ns = 50000000;
-    TimestampNs max_camera_age_ns = 2000000000; ///< 相机接收年龄及正常 PNG 曝光到发送总年龄上限。
+    /** @brief IMU 无有效样本的报警阈值，单位 ms，必须大于 0；仅报错，不停止运行。 */
+    int imu_stream_timeout_ms = 500;
+    /** @brief 发射后相机无有效帧的报警阈值，单位 ms，必须大于 0；仅报错。 */
+    int camera_stream_timeout_ms = 1000;
     domain::CameraIntrinsics camera_intrinsics{1.0, 1.0, 0.0, 0.0};
     domain::Rotation3<domain::DartFrameTag, domain::CameraFrameTag>
         dart_from_camera{};
@@ -90,7 +91,7 @@ public:
      * @param imu_source IMU 数据源。
      * @param camera_source 相机数据源。
      * @param command_sink 控制命令输出端口。
-     * @param config 队列、时间有效性和相机参数配置。
+     * @param config 队列、断流报警阈值和相机参数配置。
      * @param dependencies 视觉、姿态/起飞、LOS、滤波、制导算法及单调时钟实现。
      * @param output_ports 各独立录像、遥测、可视化、IMU 记录和日志 sink。
      */
@@ -131,7 +132,9 @@ public:
     bool running() const noexcept;
     /** @brief 查询是否发生运行时故障。 @return 已记录故障时为 true。 */
     bool faulted() const noexcept;
-    /** @brief 获取最近一次运行错误。 @return 错误文本；尚无错误时为空。 */
+    /** @brief 获取最近一次运行错误，包含不置 faulted 的断流报警；恢复后保留错误记录。
+     * @return 错误文本；新运行开始时清空，尚无错误时为空。
+     */
     std::string last_error() const;
     /** @brief 获取最近的 IMU 姿态/起飞状态快照。 @return 有样本时返回快照，否则为空。 */
     std::optional<ImuStateSnapshot> latest_state() const;

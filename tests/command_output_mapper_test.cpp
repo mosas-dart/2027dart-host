@@ -17,62 +17,43 @@ mosas::domain::CommandOutputContext context(double roll = 0) {
     c.request_valid = c.launched = c.target_found = c.output_enabled = true;
     c.invalid_reason = domain::GuidanceInvalidReason::none;
     c.emit_time_ns = 1'000'200'000;
-    c.clock_domain = domain::ClockDomain::monotonic;
-    c.maximum_attitude_age_ns = 50'000'000;
-    c.maximum_source_age_ns = 2'000'000'000;
     domain::FlightStateSnapshot state;
     state.time = c.source_time;
     state.time.monotonic_ns = state.time.source_time_ns = 999'900'000;
     state.attitude = test::vector_test_attitude(0, roll);
     state.attitude.time = state.time;
     state.launch.phase = domain::LaunchPhase::launched;
-    state.launch.transition_time = c.source_time;
+    state.launch.transition_time = state.time;
     state.launch.generation = 3;
     c.latest_state = state;
     return c;
 }
 
-/** @return 正常 PNG 在两种时间轴上检查曝光总年龄，包含边界和无效零请求时返回 0。 */
-int exposure_age_boundaries() {
+/** @return 主机时钟偏移、曝光与姿态年龄不再影响映射，物理有效性仍受检查时返回 0。 */
+int host_time_does_not_gate_output() {
     using namespace mosas;
     guidance::CommandOutputMapper mapper;
     for (const auto clock : {domain::ClockDomain::monotonic, domain::ClockDomain::simulation}) {
         auto c = context();
-        c.clock_domain = clock;
-        c.maximum_source_age_ns = 5'000'000;
         c.source_time = test::command_test_time(1'000'000'000, clock);
-        c.latest_state->launch.transition_time = c.source_time;
-        c.emit_time_ns = c.source_time.monotonic_ns + c.maximum_source_age_ns;
-        c.latest_state->time = test::command_test_time(c.emit_time_ns - 1, clock);
+        c.latest_state->time = test::command_test_time(2'000'000'000, clock);
         c.latest_state->attitude.time = c.latest_state->time;
-        CHECK(mapper.map({0, 0.2, 0}, c).command.valid);
-        ++c.emit_time_ns;
-        const auto stale = mapper.map({0, 0.2, 0}, c).command;
-        CHECK(!stale.valid && stale.launched && !stale.target_found);
-        CHECK(stale.invalid_reason == domain::GuidanceInvalidReason::stale_input);
-        CHECK(stale.overload_g.y == 0 && stale.overload_g.z == 0);
+        for (const auto now : {-1LL, 0LL, 10'000'000'000LL}) {
+            c.emit_time_ns = now;
+            const auto command = mapper.map({0, 0.2, 0}, c).command;
+            CHECK(command.valid && command.launched && command.target_found);
+            CHECK_NEAR(command.overload_g.y, 0.2, 1e-12);
+        }
         c.request_valid = false;
         c.invalid_reason = domain::GuidanceInvalidReason::invalid_rate;
-        CHECK(!mapper.map({}, c).command.target_found); // 首帧无效速率不能保留陈旧识别位。
+        const auto invalid = mapper.map({}, c).command;
+        CHECK(!invalid.valid && invalid.target_found);
+        CHECK(invalid.invalid_reason == domain::GuidanceInvalidReason::invalid_rate);
         c.request_valid = true;
-        c.source_time = test::command_test_time(c.emit_time_ns + 1, clock);
-        CHECK(!mapper.map({0, 0.2, 0}, c).command.valid);
         c.source_time = {};
-        CHECK(!mapper.map({0, 0.2, 0}, c).command.target_found);
-    }
-    // 固定模式只按原有触发契约工作，不引入视觉年龄或姿态有效性要求。
-    for (const auto mode : {guidance::GuidanceDebugMode::launch_delay,
-                            guidance::GuidanceDebugMode::target_detected}) {
-        guidance::CommandMappingConfig config;
-        config.debug.mode = mode;
-        config.debug.pitch_overload_g = 0.2;
-        auto c = context();
-        c.maximum_source_age_ns = 1;
-        c.emit_time_ns += 1'000'000'000;
-        c.latest_state->attitude.valid = false;
-        const auto command = guidance::CommandOutputMapper(config).map({}, c).command;
-        CHECK(command.valid && command.target_found);
-        CHECK_NEAR(command.overload_g.y, 0.2, 1e-12);
+        c.latest_state->time = {};
+        c.latest_state->attitude.time = {};
+        CHECK(mapper.map({0, 0.2, 0}, c).command.valid);
     }
     return 0;
 }
@@ -181,7 +162,6 @@ int normal_ascent_without_visual_request() {
     guidance::CommandOutputMapper mapper;
     auto c = context();
     c.launched = c.request_valid = c.target_found = false;
-    c.expired = true;
     c.source_time = {};
     c.latest_state->launch.phase = domain::LaunchPhase::pre_launch;
     auto result = mapper.map({}, c);
@@ -204,7 +184,6 @@ int normal_ascent_without_visual_request() {
 
     // 发射前的历史识别不能借最新 IMU 状态启用识别位或非零控制。
     c.request_valid = c.target_found = true;
-    c.expired = false;
     c.source_time = c.latest_state->time;
     result = mapper.map({0, 0.25, -0.5}, c);
     CHECK(result.command.launched && !result.command.target_found && !result.command.valid);
@@ -222,10 +201,6 @@ int normal_ascent_without_visual_request() {
     CHECK_NEAR(result.command.overload_g.y, 0.25, 1e-12);
     CHECK_NEAR(result.command.overload_g.z, -0.5, 1e-12);
 
-    c.expired = true;
-    result = mapper.map({0, 0.25, -0.5}, c);
-    CHECK(result.command.launched && !result.command.target_found && !result.command.valid);
-    CHECK(result.command.overload_g.y == 0 && result.command.overload_g.z == 0);
     c.latest_state->launch.phase = domain::LaunchPhase::pre_launch;
     result = mapper.map({0, 0.25, -0.5}, c);
     CHECK(!result.command.launched && !result.command.target_found && !result.command.valid);
@@ -243,7 +218,6 @@ int launch_delay_without_visual_request() {
     guidance::CommandOutputMapper mapper(config);
     auto c = context();
     c.launched = c.request_valid = c.target_found = false;
-    c.expired = true;
     c.source_time = {};
     c.latest_state->launch.phase = domain::LaunchPhase::pre_launch;
     c.emit_time_ns = 1'000'000'000;
@@ -251,47 +225,48 @@ int launch_delay_without_visual_request() {
     c.emit_time_ns = 6'000'000'000; // 程序启动后等待 5 秒才发射。
     CHECK(!mapper.map({}, c).command.launched);
     c.latest_state->launch.phase = domain::LaunchPhase::launched;
-    c.latest_state->launch.transition_time.monotonic_ns = c.emit_time_ns;
-    c.latest_state->launch.transition_time.source_time_ns = c.emit_time_ns;
+    c.latest_state->time = domain::make_device_sequence_time(0);
+    c.latest_state->launch.transition_time = domain::make_device_sequence_time(0);
     auto result = mapper.map({}, c);
     CHECK(!result.command.valid && result.command.launched && !result.command.target_found);
     c.emit_time_ns = 6'199'999'999;
+    c.latest_state->time = domain::make_device_sequence_time(199'999'999);
     c.launched = c.target_found = true;
-    c.expired = false;
     result = mapper.map({}, c);
     CHECK(!result.command.valid && result.command.launched && !result.command.target_found);
     CHECK(result.command.overload_g.y == 0 && result.command.overload_g.z == 0);
     c.launched = c.target_found = false;
-    c.expired = true;
     c.emit_time_ns = 6'200'000'000;
+    c.latest_state->time = domain::make_device_sequence_time(200'000'000);
     result = mapper.map({}, c);
     CHECK(result.command.valid && result.command.launched && result.command.target_found);
     CHECK_NEAR(result.command.overload_g.z, 0.5, 1e-12);
     CHECK(result.command.source_time.monotonic_ns == c.latest_state->time.monotonic_ns);
-    for (int invalid = 0; invalid < 8; ++invalid) {
+    for (int invalid = 0; invalid < 7; ++invalid) {
         auto rejected = c;
         if (invalid == 0) rejected.latest_state.reset();
         if (invalid == 1) rejected.latest_state->launch.phase = domain::LaunchPhase::pre_launch;
         if (invalid == 2) ++rejected.latest_state->launch.generation;
         if (invalid == 3) ++rejected.generation;
-        if (invalid == 4) rejected.latest_state->launch.transition_time = {};
-        if (invalid == 5) rejected.latest_state->launch.transition_time.monotonic_ns = rejected.emit_time_ns + 1;
-        if (invalid == 6) rejected.clock_domain = domain::ClockDomain::simulation;
-        if (invalid == 7) rejected.output_enabled = false;
+        if (invalid == 4) rejected.latest_state->launch.transition_time.monotonic_ns = rejected.latest_state->time.monotonic_ns + 1;
+        if (invalid == 5) rejected.output_enabled = false;
+        if (invalid == 6) rejected.latest_state->launch.transition_time = {};
         const auto command = mapper.map({}, rejected).command;
         CHECK(!command.valid);
         CHECK(command.overload_g.y == 0 && command.overload_g.z == 0);
     }
     c.emit_time_ns = 6'300'000'000;
+    c.latest_state->time = domain::make_device_sequence_time(300'000'000);
     result = mapper.map({}, c);
     CHECK(!result.command.valid && result.command.launched && !result.command.target_found);
     c.latest_state->launch.transition_time.monotonic_ns = 0;
-    c.emit_time_ns = 200'000'000;
+    c.latest_state->time = domain::make_device_sequence_time(200'000'000);
+    c.emit_time_ns = 0;
     CHECK(mapper.map({}, c).command.valid); // Time zero is a valid launch timestamp.
     return 0;
 }
 
-/** @return 无视觉命令时仍发送上升状态，且仅未过期的发射后识别能首次触发时返回 0。 */
+/** @return 无视觉命令时仍发送上升状态，且仅发射后识别能首次触发时返回 0。 */
 int target_ascent_without_visual_request() {
     using namespace mosas;
     guidance::CommandMappingConfig config;
@@ -300,7 +275,6 @@ int target_ascent_without_visual_request() {
     guidance::CommandOutputMapper mapper(config);
     auto c = context();
     c.launched = c.request_valid = c.target_found = false;
-    c.expired = true;
     c.source_time = {};
     c.latest_state->launch.phase = domain::LaunchPhase::pre_launch;
     CHECK(!mapper.map({}, c).command.launched);
@@ -311,7 +285,6 @@ int target_ascent_without_visual_request() {
     for (int invalid = 0; invalid < 5; ++invalid) {
         auto rejected = c;
         rejected.launched = rejected.target_found = true;
-        rejected.expired = false;
         if (invalid == 0) rejected.latest_state.reset();
         if (invalid == 1) rejected.latest_state->launch.phase = domain::LaunchPhase::pre_launch;
         if (invalid == 2) ++rejected.latest_state->launch.generation;
@@ -323,8 +296,6 @@ int target_ascent_without_visual_request() {
     }
     c.launched = c.target_found = true;
     c.source_time = c.latest_state->time;
-    CHECK(!mapper.map({}, c).command.target_found); // 已过期的识别结果不能首次触发。
-    c.expired = false;
     c.launched = false;
     CHECK(!mapper.map({}, c).command.target_found); // 发射前图像不能借最新 IMU 状态触发。
     c.launched = true;
@@ -333,9 +304,8 @@ int target_ascent_without_visual_request() {
     CHECK(result.command.valid && result.command.launched && result.command.target_found);
     CHECK_NEAR(result.command.overload_g.z, 0.5, 1e-12);
     c.target_found = false;
-    c.expired = true;
     c.emit_time_ns += 200'000'000;
-    CHECK(mapper.map({}, c).command.valid); // 触发后不因目标丢失或邮箱超时撤销锁存。
+    CHECK(mapper.map({}, c).command.valid); // 触发后不因目标丢失撤销锁存。
     return 0;
 }
 
@@ -361,7 +331,7 @@ int target_trigger_state_boundaries() {
     CHECK(mapper.map({}, c).command.valid);
     c.target_found = false;
     c.emit_time_ns = 49'000'000;
-    CHECK(!mapper.map({}, c).command.valid);
+    CHECK(mapper.map({}, c).command.valid); // 不再单独拒绝主机时钟回退。
     c.emit_time_ns = 149'000'000;
     CHECK(mapper.map({}, c).command.valid);
     c.emit_time_ns = 150'000'000;
@@ -370,9 +340,35 @@ int target_trigger_state_boundaries() {
 }
 }
 
+/** @return 发射延迟和持续时间只随最新 IMU 时间推进，不随主机发送时钟跳变时返回 0。 */
+int launch_delay_uses_device_time() {
+    using namespace mosas;
+    guidance::CommandMappingConfig config;
+    config.debug.mode = guidance::GuidanceDebugMode::launch_delay;
+    config.debug.trigger_delay_ms = 200;
+    config.debug.duration_ms = 100;
+    config.debug.yaw_overload_g = 0.5;
+    guidance::CommandOutputMapper mapper(config);
+    auto c = context();
+    c.latest_state->launch.transition_time = test::command_test_time(0);
+    c.latest_state->time = test::command_test_time(199'000'000);
+    c.emit_time_ns = 99'000'000'000;
+    CHECK(!mapper.map({}, c).command.valid);
+    c.emit_time_ns += 10'000'000'000;
+    CHECK(!mapper.map({}, c).command.valid); // IMU 不推进时，主机等待不能消耗延迟。
+    c.latest_state->time = test::command_test_time(200'000'000);
+    CHECK(mapper.map({}, c).command.valid);
+    c.emit_time_ns = 0;
+    CHECK(mapper.map({}, c).command.valid); // 主机回退也不改变设备计时。
+    c.latest_state->time = test::command_test_time(300'000'000);
+    CHECK(!mapper.map({}, c).command.valid);
+    return 0;
+}
+
 int main() {
     using namespace mosas;
-    CHECK(exposure_age_boundaries() == 0);
+    CHECK(launch_delay_uses_device_time() == 0);
+    CHECK(host_time_does_not_gate_output() == 0);
     CHECK(unlimited_body_diagnostics() == 0);
     CHECK(quantization_boundaries() == 0);
     CHECK(normal_ascent_without_visual_request() == 0);
@@ -384,13 +380,7 @@ int main() {
     auto mapped = mapper.map({0, 1, 0}, c);
     CHECK(mapped.command.valid); // 姿态早于曝光 100us，不应误拒绝。
     CHECK_NEAR(mapped.command.overload_g.y, 1, 1e-12);
-    c.latest_state->attitude.time.monotonic_ns = c.emit_time_ns - c.maximum_attitude_age_ns;
-    c.latest_state->time = c.latest_state->attitude.time;
-    CHECK(mapper.map({0, 1, 0}, c).command.valid);
-    --c.latest_state->attitude.time.monotonic_ns;
-    c.latest_state->time = c.latest_state->attitude.time;
-    CHECK(!mapper.map({0, 1, 0}, c).command.valid);
-    for (int bad = 0; bad < 9; ++bad) {
+    for (int bad = 0; bad < 7; ++bad) {
         c = context();
         if (bad == 0) c.latest_state.reset();
         if (bad == 1) c.latest_state->attitude.valid = false;
@@ -398,9 +388,7 @@ int main() {
         if (bad == 3) ++c.latest_state->launch.generation;
         if (bad == 4) c.launched = false;
         if (bad == 5) c.output_enabled = false;
-        if (bad == 6) c.clock_domain = domain::ClockDomain::simulation;
-        if (bad == 7) { c.latest_state->attitude.time.monotonic_ns = c.emit_time_ns + 1; c.latest_state->time = c.latest_state->attitude.time; }
-        if (bad == 8) c.latest_state->attitude.navigation_from_dart = domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>({-1,0,0,0,1,0,0,0,1});
+        if (bad == 6) c.latest_state->attitude.navigation_from_dart = domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>({-1,0,0,0,1,0,0,0,1});
         const auto result = mapper.map({0, 4, 2}, c);
         CHECK(!result.command.valid);
         CHECK(result.command.overload_g.y == 0 && result.command.overload_g.z == 0);
@@ -412,8 +400,6 @@ int main() {
     CHECK(!mapped.command.valid && mapped.command.target_found);
     CHECK(mapped.command.invalid_reason == domain::GuidanceInvalidReason::invalid_rate);
     CHECK(mapped.command.overload_g.y == 0 && mapped.command.overload_g.z == 0);
-    c.expired = true;
-    CHECK(!mapper.map({0, 9, 8}, c).command.target_found);
 
     const double pi = std::acos(-1.0);
     config.control_channel = guidance::ControlChannel::pitch;
@@ -487,7 +473,7 @@ int main() {
         // 2. 发射后但未到延迟时间 (100ms < 200ms)：保持中立舵
         dc.launched = true;
         dc.latest_state->launch.phase = domain::LaunchPhase::launched;
-        dc.emit_time_ns = 1'100'000'000; // +100ms
+        dc.latest_state->time.monotonic_ns = 1'100'000'000; // 设备轴 +100ms
         res = debug_mapper.map({0, 0, 0}, dc);
         CHECK(!res.command.valid);
         CHECK(res.command.launched);
@@ -495,7 +481,7 @@ int main() {
         CHECK(res.command.overload_g.y == 0 && res.command.overload_g.z == 0);
 
         // 3. 延迟到达 (200ms)：触发固定指令，且 target_found 置 1（通知下位机执行）
-        dc.emit_time_ns = 1'200'000'000; // +200ms
+        dc.latest_state->time.monotonic_ns = 1'200'000'000; // 设备轴 +200ms
         res = debug_mapper.map({0, 0, 0}, dc);
         CHECK(res.command.valid);
         CHECK(res.command.launched);
@@ -504,7 +490,7 @@ int main() {
         CHECK_NEAR(res.command.overload_g.z, 0.5, 1e-12);
 
         // 4. 持续时间内 (+250ms)：保持固定指令
-        dc.emit_time_ns = 1'250'000'000;
+        dc.latest_state->time.monotonic_ns = 1'250'000'000;
         res = debug_mapper.map({0, 0, 0}, dc);
         CHECK(res.command.valid);
         CHECK(res.command.target_found);
@@ -512,7 +498,7 @@ int main() {
         CHECK_NEAR(res.command.overload_g.z, 0.5, 1e-12);
 
         // 5. 持续时间结束 (+350ms >= 200ms + 100ms)：恢复回零
-        dc.emit_time_ns = 1'350'000'000;
+        dc.latest_state->time.monotonic_ns = 1'350'000'000;
         res = debug_mapper.map({0, 0, 0}, dc);
         CHECK(!res.command.valid);
         CHECK(res.command.launched);

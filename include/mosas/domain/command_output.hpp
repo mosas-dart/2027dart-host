@@ -10,17 +10,15 @@
 #include <optional>
 
 namespace mosas::domain {
-/** @brief 一次输出的请求来源和最新状态；首帧锚定前仅发射状态有效，不持有历史 body 控制量。 */
+/** @brief 一次输出的请求来源和最新设备/仿真状态；不持有历史 body 控制量。 */
 struct CommandOutputContext {
     std::uint64_t source_frame_id = 0, generation = 0, active_generation = 0;
     SensorTime source_time{};
     bool request_valid = false, launched = false, target_found = false;
     GuidanceInvalidReason invalid_reason = GuidanceInvalidReason::algorithm_rejected;
-    std::int64_t emit_time_ns = -1, maximum_attitude_age_ns = 0;
-    std::int64_t maximum_source_age_ns = 0; ///< 正常 PNG 的曝光到发送总年龄上限。
+    std::int64_t emit_time_ns = -1;
     double overload_step_g = 0.0; ///< 0 保留连续值，正有限值表示量化步长；串口为 0.01 g。
-    ClockDomain clock_domain = ClockDomain::unknown;
-    bool expired = false, output_enabled = false;
+    bool output_enabled = false;
     std::optional<FlightStateSnapshot> latest_state;
 };
 /** @brief 已映射的镖体系执行命令；只有此类型允许进入设备编码器。 */

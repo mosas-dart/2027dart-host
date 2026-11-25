@@ -34,8 +34,7 @@ mosas::domain::CommandOutputContext output_context() {
     c.source_frame_id=91;c.source_time=test::command_test_time(1'000'000);
     c.request_valid=c.launched=c.target_found=c.output_enabled=true;
     c.latest_state=test::command_test_state(2'000'000);
-    c.emit_time_ns=2'000'001;c.maximum_attitude_age_ns=50'000'000;c.clock_domain=domain::ClockDomain::monotonic;
-    c.maximum_source_age_ns=2'000'000'000;
+    c.emit_time_ns=2'000'001;
     return c;
 }
 }
@@ -60,9 +59,28 @@ int main() {
     CHECK_NEAR(config.algorithms.los_filter.estimated_target_distance,15.0,1e-12);
     CHECK_NEAR(config.algorithms.command_mapping.maximum_command_overload,0.3,1e-12);
     CHECK_NEAR(config.algorithms.command_mapping.maximum_command_acceleration,9.80665,1e-12);
-    CHECK(config.camera.fps==120 && config.command.send_rate_hz==300 && config.command.command_timeout_ms==50);
+    CHECK(config.camera.fps==120 && config.command.send_rate_hz==300);
+    CHECK(config.guidance.imu_stream_timeout_ms==500 && config.guidance.camera_stream_timeout_ms==1000);
+    CHECK(file.load("imu_stream_timeout_ms=250\ncamera_stream_timeout_ms=750\n",config,error));
+    CHECK(config.guidance.imu_stream_timeout_ms==250 && config.guidance.camera_stream_timeout_ms==750);
     CHECK(config.algorithms.vision_config.initial_roi.width==640);
     CHECK_NEAR(config.guidance.camera_intrinsics.fx,486.244430986463,1e-9);
+    CHECK_NEAR(config.guidance.camera_intrinsics.fy,486.544705399672,1e-9);
+    CHECK_NEAR(config.guidance.camera_intrinsics.cx,307.810501121211,1e-9);
+    CHECK_NEAR(config.guidance.camera_intrinsics.cy,243.693205492819,1e-9);
+    CHECK(config.guidance.camera_intrinsics.distortion ==
+          (std::array<double,5>{0.1770,-0.1950,0,0,0}));
+    CHECK(config.guidance.dart_from_camera.matrix() ==
+          (std::array<double,9>{1,0,0,0,-1,0,0,0,-1}));
+    CHECK(file.load("distortion_k1=-0.24\ndistortion_k2=0.08\ndistortion_p1=0.003\n"
+                    "distortion_p2=-0.004\ndistortion_k3=-0.01\n",config,error));
+    CHECK(config.guidance.camera_intrinsics.distortion ==
+          (std::array<double,5>{-0.24,0.08,0.003,-0.004,-0.01}));
+    for (const auto* key : {"distortion_k1", "distortion_k2", "distortion_p1",
+                            "distortion_p2", "distortion_k3"}) {
+        CHECK(!file.load(std::string(key)+"=nan\n",config,error));
+        CHECK(!file.load(std::string(key)+"=inf\n",config,error));
+    }
 
     CHECK(file.load("png_navigation_constant_y=7\npng_navigation_constant_z=11\npng_maximum_command_overload=10\npng_maximum_command_acceleration=inf\n",config,error));
     bool observed=false;
@@ -128,7 +146,11 @@ int main() {
             "launch_release_confirm_ms=0\n","launch_release_timeout_ms=10\n","attitude_maximum_gap_ms=0\n",
             "attitude_accel_filter_alpha=0\n","attitude_accel_filter_alpha=nan\n","attitude_accel_filter_alpha=1.1\n",
             "attitude_stationary_confirm_ms=0\n","attitude_stationary_confirm_ms=199\n",
-            "launch_release_acceleration_max_mps2=9.6\n","send_rate_hz=0\n","send_rate_hz=1001\n","command_timeout_ms=0\n"})
+            "launch_release_acceleration_max_mps2=9.6\n","send_rate_hz=0\n","send_rate_hz=1001\n",
+            "imu_stream_timeout_ms=0\n","imu_stream_timeout_ms=-1\n","imu_stream_timeout_ms=nan\n",
+            "camera_stream_timeout_ms=0\n","camera_stream_timeout_ms=-1\n",
+            "[command]\ncommand_timeout_ms=100\n","max_imu_age_ms=50\n",
+            "max_camera_future_ms=50\n","max_camera_age_ms=2000\n"})
         CHECK(!file.load(invalid,config,error));
     CHECK(file.load("attitude_accel_filter_alpha=0.1\nattitude_stationary_confirm_ms=300\n",config,error));
     CHECK_NEAR(config.algorithms.attitude.accel_filter_alpha,0.1,1e-12);

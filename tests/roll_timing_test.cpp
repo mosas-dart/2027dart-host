@@ -11,7 +11,7 @@ using namespace std::chrono_literals;
 /** @brief 只提交一次请求，验证在线重发随最新 Roll 改变，不缓存旧 body 结果。 */
 int dynamic_roll(){
     SerialFixture serial;CHECK(serial.open());LiveOutputState state;std::ostringstream errors;
-    app::CommandAppConfig config;config.command_timeout_ms=1000;
+    app::CommandAppConfig config;
     app::SerialCommandSink sink(serial.port,config,errors);CHECK(bind_live_output(sink,state));CHECK(sink.start());
     CHECK(serial.wait_for(encoded(true,false)));
     const auto request=fresh_command(0.5,0);
@@ -39,12 +39,12 @@ int dynamic_roll(){
     state.available=false;
     CHECK(serial.wait_for(encoded(false,false),200ms));
     state.available=true;state.offset_ns=1'000'000'000;
-    serial.drain();CHECK(serial.wait_for(encoded(true,true),100ms));
+    serial.drain();CHECK(serial.wait_for(encoded(true,true,-0.5,0),100ms));
     state.offset_ns=-100'000'000;
-    serial.drain();CHECK(serial.wait_for(encoded(true,true),100ms));
+    serial.drain();CHECK(serial.wait_for(encoded(true,true,-0.5,0),100ms));
     state.offset_ns=-1'000'000;
     CHECK(serial.wait_for(encoded(true,true,-0.5,0),200ms));
-    // 控制失效是新请求，必须覆盖旧非零请求而不是等其原 timeout。
+    // 控制失效是新请求，必须及时覆盖旧非零请求。
     auto invalid=request;invalid.valid=false;invalid.invalid_reason=domain::GuidanceInvalidReason::invalid_rate;
     invalid.overload_g={};invalid.source_frame_id=2;
     CHECK(sink.try_submit(invalid));CHECK(serial.wait_for(encoded(true,true),200ms));
@@ -54,17 +54,17 @@ int dynamic_roll(){
     for(int i=0;i<2;++i){ControlFrame frame;CHECK(serial.read_frame(frame));CHECK(frame==encoded(true,true));}
     sink.stop();CHECK(errors.str().empty());return 0;
 }
-/** @brief 重发与状态刷新均不得延长原始提交的有效期。 */
-int unchanged_lease(){
+/** @brief 不按主机时间使请求过期，持续使用最新姿态重发最近请求。 */
+int persistent_request(){
     SerialFixture serial;CHECK(serial.open());LiveOutputState state;std::ostringstream errors;
-    app::CommandAppConfig config;config.command_timeout_ms=80;
+    app::CommandAppConfig config;
     app::SerialCommandSink sink(serial.port,config,errors);CHECK(bind_live_output(sink,state));CHECK(sink.start());
-    const auto submitted=SerialClock::now();CHECK(sink.try_submit(fresh_command(0.4,0)));
+    CHECK(sink.try_submit(fresh_command(0.4,0)));
     CHECK(serial.wait_for(encoded(true,true,0,0.4)));
     state.roll=std::acos(-1.0)/2;
     CHECK(serial.wait_for(encoded(true,true,-0.4,0)));
-    CHECK(serial.wait_for(encoded(true,false),200ms));
-    CHECK(SerialClock::now()-submitted>=60ms);
+    std::this_thread::sleep_for(120ms);
+    serial.drain();CHECK(serial.wait_for(encoded(true,true,-0.4,0)));
     CHECK(sink.diagnostics().submitted_count==1);
     sink.stop();return 0;
 }
@@ -95,4 +95,4 @@ int generation_barrier(){
     return 0;
 }
 }
-int main(){CHECK(dynamic_roll()==0);CHECK(unchanged_lease()==0);CHECK(generation_barrier()==0);return 0;}
+int main(){CHECK(dynamic_roll()==0);CHECK(persistent_request()==0);CHECK(generation_barrier()==0);return 0;}

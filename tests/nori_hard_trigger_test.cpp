@@ -44,7 +44,7 @@ public:
         *current=1; return NORI_OK;
     }
     void yuyv_to_bgr24(uint8_t*, uint8_t* out, int width, int height) override {
-        std::memset(out,0,width*height*3);
+        for (int i = 0; i < width*height*3; ++i) out[i] = static_cast<uint8_t>(i);
     }
     /**
      * @brief 通过已注册回调交付一张测试帧。
@@ -80,56 +80,59 @@ int main() {
     camera.set_logger(logger);
     CHECK(camera.configure().status==runtime::SourceStatus::ok);
     CHECK(sdk->trigger_mode==HARDWARE_TRIGGER_MODE);
-    sdk->emit(0,V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC);
-    sdk->emit(0,V4L2_BUF_FLAG_TSTAMP_SRC_SOE);
     constexpr auto flags=V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC|V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
-    sdk->emit(7,flags,10,1'000'000);
-    CHECK(camera.camera_timing().timestamp_dropped==3);
-    CHECK(logger.diagnostics().accepted_count==3);
-    sdk->emit(UINT32_MAX - 1,flags);
-    sdk->emit(UINT32_MAX,flags);
+    sdk->emit(UINT32_MAX - 1,V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC);
+    CHECK(camera.camera_timing().timestamp_unavailable==1);
+    CHECK(logger.diagnostics().accepted_count==1);
     runtime::CameraFrame first;
     CHECK(camera.capture(&first).status==runtime::SourceStatus::ok);
     CHECK(!first.time.is_valid());
-    CHECK(first.trigger_event.hw_frame_cnt==UINT32_MAX);
-    CHECK(first.trigger_event.exposure_start_ns==10'000'123'000);
+    CHECK(first.trigger_event.hw_frame_cnt==UINT32_MAX - 1); // SDK 时间无效的首帧仍交付。
+    CHECK(first.trigger_event.exposure_start_ns==-1);
     CHECK(first.trigger_event.first_hw_frame_cnt==UINT32_MAX - 1);
-    CHECK(first.trigger_event.first_exposure_start_ns==10'000'123'000);
     CHECK(first.trigger_event.exposure_us==1000 && !first.trigger_event.hw_frame_cnt_is_16bit);
     CHECK(first.trigger_event.host_rx_ms>0);
-    sdk->emit(0,0);
-    CHECK(camera.camera_timing().timestamp_dropped==4);
-    CHECK(logger.diagnostics().accepted_count==3);
-    sdk->emit(0,flags); sdk->emit(65536,flags);
+    CHECK(camera.prepare(&first).status==runtime::SourceStatus::ok);
+    CHECK(first.image.data[0]==0);
+    CHECK(first.image.data[first.image.stride_bytes + 3]==9);
+    sdk->emit(UINT32_MAX,V4L2_BUF_FLAG_TSTAMP_SRC_SOE);
+    sdk->emit(0,flags,10,1'000'000);
+    CHECK(camera.camera_timing().timestamp_unavailable==3);
+    CHECK(logger.diagnostics().accepted_count==1);
+    runtime::CameraFrame no_sdk_time;
+    CHECK(camera.capture(&no_sdk_time).status==runtime::SourceStatus::ok);
+    CHECK(no_sdk_time.trigger_event.hw_frame_cnt==0);
+    CHECK(no_sdk_time.trigger_event.exposure_start_ns==-1);
+    CHECK(no_sdk_time.trigger_event.first_hw_frame_cnt==UINT32_MAX - 1);
+    sdk->emit(1,flags); sdk->emit(65536,flags);
     runtime::CameraFrame later;
     CHECK(camera.capture(&later).status==runtime::SourceStatus::ok);
     CHECK(later.trigger_event.hw_frame_cnt==65536);
     CHECK(camera.camera_timing().callback_queue_dropped==2);
     CHECK(later.trigger_event.first_hw_frame_cnt==UINT32_MAX - 1);
-    CHECK(later.trigger_event.first_exposure_start_ns==10'000'123'000);
+    CHECK(later.trigger_event.exposure_start_ns==10'000'123'000);
     camera.stop();
     CHECK(camera.configure().status==runtime::SourceStatus::ok);
     sdk->emit(42,0,-1,456);
-    CHECK(camera.camera_timing().timestamp_dropped==1);
-    CHECK(logger.diagnostics().accepted_count==4);
+    CHECK(camera.camera_timing().timestamp_unavailable==1);
+    CHECK(logger.diagnostics().accepted_count==2);
     sdk->emit(0,flags);
     CHECK(camera.capture(&later).status==runtime::SourceStatus::ok);
     CHECK(later.trigger_event.hw_frame_cnt==0 && !later.time.is_valid());
-    CHECK(later.trigger_event.first_hw_frame_cnt==0);
-    CHECK(later.trigger_event.first_exposure_start_ns==10'000'123'000);
+    CHECK(later.trigger_event.first_hw_frame_cnt==42); // 重启也不能因 SDK 时间缺失跳过真正首帧。
+    CHECK(later.trigger_event.exposure_start_ns==10'000'123'000);
     camera.stop();
     logger.stop_and_flush();
     const auto logs = log_output.str();
-    CHECK(std::count(logs.begin(), logs.end(), '\n')==4);
-    CHECK(logs.find("错误: SDK首帧时间无效，后续触发配对可能错位")!=std::string::npos);
+    CHECK(std::count(logs.begin(), logs.end(), '\n')==2);
+    CHECK(logs.find("诊断: SDK首帧时间不可用，仅影响主机时间对照，设备序号同步继续")!=std::string::npos);
     CHECK(logs.find("device=" + config.device)!=std::string::npos);
-    CHECK(logs.find("seq=0 flags=0x00002000 ts=10/123")!=std::string::npos);
-    CHECK(logs.find("seq=0 flags=0x00010000 ts=10/123")!=std::string::npos);
-    CHECK(logs.find("seq=7 flags=0x00012000 ts=10/1000000")!=std::string::npos);
+    CHECK(logs.find("seq=4294967294 flags=0x00002000 ts=10/123")!=std::string::npos);
     CHECK(logs.find("seq=42 flags=0x00000000 ts=-1/456")!=std::string::npos);
     CHECK(logger.diagnostics().dropped_count==0);
     config.auto_exposure=true;
     app::NoriSdkCameraSource automatic(config,sdk);
     CHECK(automatic.configure().status==runtime::SourceStatus::fatal);
+
     return 0;
 }

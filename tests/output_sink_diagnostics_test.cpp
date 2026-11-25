@@ -249,6 +249,39 @@ int main() {
     }
 
     {
+        std::ostringstream output_stream;
+        runtime::AsyncInfoLogger logger(output_stream, 4);
+        CHECK(logger.diagnostics().enabled);
+        CHECK(!logger.try_submit_text(0, "before start"));
+        CHECK(logger.start());
+        CHECK(!logger.start());
+        CHECK(logger.try_submit_text(1, "message"));
+        CHECK(logger.try_submit_text(2, ""));
+
+        runtime::RuntimeLogEvent event{};
+        const std::string long_message(event.text.size() + 16, 'x');
+        CHECK(logger.try_submit_text(3, long_message));
+        event.timestamp_ns = 42;
+        event.count = 3;
+        event.value0 = 1.25;
+        event.value1 = -2.5;
+        CHECK(logger.try_submit(event));
+        logger.stop_and_flush();
+
+        CHECK(!logger.running());
+        CHECK(!logger.try_submit_text(4, "after stop"));
+        const auto diagnostics = logger.diagnostics();
+        CHECK(diagnostics.enabled);
+        CHECK(diagnostics.healthy);
+        CHECK(diagnostics.accepted_count == 4);
+        CHECK(diagnostics.dropped_count == 0);
+        CHECK(diagnostics.queue_depth == 0);
+        CHECK(output_stream.str() ==
+              "message\n\n" + long_message.substr(0, event.text.size() - 1) +
+                  "\n[异步诊断] timestamp_ns=42 count=3 values=1.25,-2.5,0\n");
+    }
+
+    {
         BlockingStreamBuffer stream_buffer;
         std::ostream output_stream(&stream_buffer);
         runtime::AsyncInfoLogger logger(output_stream, 1);
