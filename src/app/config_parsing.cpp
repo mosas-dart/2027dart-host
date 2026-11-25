@@ -289,6 +289,16 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
         } else if (key == "callback_queue_capacity" &&
                    parse_size(value, &config->camera.callback_queue_capacity)) {
 
+        } else if (key == "distortion_k1" || key == "distortion_k2" ||
+                   key == "distortion_p1" || key == "distortion_p2" ||
+                   key == "distortion_k3") {
+            if (!parse_double(value, &decimal) || !std::isfinite(decimal)) {
+                return invalid();
+            }
+            const std::size_t index = key == "distortion_k1" ? 0 :
+                key == "distortion_k2" ? 1 : key == "distortion_p1" ? 2 :
+                key == "distortion_p2" ? 3 : 4;
+            config->guidance.camera_intrinsics.distortion[index] = decimal;
         } else if (key.rfind("matrix_m", 0) == 0 && key.size() == 10) {
             const int row = key[8] - '0';
             const int column = key[9] - '0';

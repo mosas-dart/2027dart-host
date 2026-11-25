@@ -39,6 +39,44 @@ int main() {
     CHECK_NEAR(los.direction.y, -0.15625 / norm, 1e-12);
     CHECK_NEAR(los.direction.z, -0.3125 / norm, 1e-12);
 
+    // 从已知理想点正向畸变，再反解；覆盖径向、切向、非中心主点及倒装顺序。
+    auto calibrated = intrinsics;
+    calibrated.cx = 308.8;
+    calibrated.cy = 244.7;
+    calibrated.distortion = {-0.24, 0.08, 0.003, -0.004, -0.01};
+    for (double x : {-0.6, 0.0, 0.6}) {
+        for (double y : {-0.45, 0.0, 0.45}) {
+            const auto& d = calibrated.distortion;
+            const double r2 = x*x + y*y;
+            const double radial = 1 + d[0]*r2 + d[1]*r2*r2 + d[4]*r2*r2*r2;
+            const double xd = x*radial + 2*d[2]*x*y + d[3]*(r2 + 2*x*x);
+            const double yd = y*radial + d[2]*(r2 + 2*y*y) + 2*d[3]*x*y;
+            detection.observation.center = {calibrated.cx + calibrated.fx*xd,
+                                            calibrated.cy + calibrated.fy*yd};
+            const double length = std::sqrt(1 + x*x + y*y);
+            for (const auto& rotation : {Installation{}, flipped}) {
+                const auto expected = rotation.apply(
+                    domain::Vector3<domain::CameraFrameTag, domain::Dimensionless>{
+                        1/length, -y/length, x/length});
+                los = estimator.estimate(detection, calibrated, rotation);
+                CHECK(los.valid);
+                CHECK_NEAR(los.direction.x, expected.x, 1e-10);
+                CHECK_NEAR(los.direction.y, expected.y, 1e-10);
+                CHECK_NEAR(los.direction.z, expected.z, 1e-10);
+            }
+        }
+    }
+    for (std::size_t i = 0; i < calibrated.distortion.size(); ++i) {
+        auto invalid = intrinsics;
+        invalid.distortion[i] = std::numeric_limits<double>::quiet_NaN();
+        CHECK(!estimator.estimate(detection, invalid, {}).valid);
+    }
+    auto divergent = intrinsics;
+    divergent.distortion[0] = -1;
+    detection.observation.center = {640, 240};
+    CHECK(!estimator.estimate(detection, divergent, {}).valid);
+    detection.observation.center = {420, 190};
+
     const Installation compound({0.8, -0.6, 0.0, 0.48, 0.64, -0.6, 0.36, 0.48, 0.8});
     los = estimator.estimate(detection, intrinsics, compound);
     CHECK(los.valid);

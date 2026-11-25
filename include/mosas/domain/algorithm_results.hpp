@@ -9,6 +9,7 @@
 
 #include <mosas/domain/contracts.hpp>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -19,6 +20,8 @@ struct CameraIntrinsics {
     double fy = 0.0;
     double cx = 0.0;
     double cy = 0.0;
+    /** @brief 原始图像的 Brown–Conrady 畸变系数，顺序 k1、k2、p1、p2、k3；零表示无畸变。 */
+    std::array<double, 5> distortion{};
 };
 
 struct PixelRect {
