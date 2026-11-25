@@ -4,18 +4,340 @@
 #include <mosas/vision/opencv_image_frame.hpp>
 #include <mosas/vision/vision_visualizer.hpp>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <limits>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
 #include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace mosas::output {
+namespace {
+
+constexpr int kJpegQuality = 90;
+constexpr std::uint32_t kAviMaxBytes = 0x7FFF0000U;
+constexpr std::uint32_t kAviHasIndexFlag = 0x00000010U;
+constexpr std::uint32_t kAviKeyframeFlag = 0x00000010U;
+constexpr std::size_t kOffsetRiffSize = 4;
+constexpr std::size_t kOffsetAvihTotalFrames = 48;
+constexpr std::size_t kOffsetAvihSuggestedBuffer = 60;
+constexpr std::size_t kOffsetStrhLength = 140;
+constexpr std::size_t kOffsetStrhSuggestedBuffer = 144;
+constexpr std::size_t kOffsetMoviSize = 216;
+constexpr std::size_t kOffsetMoviFourcc = 220;
+constexpr std::size_t kAviHeaderBytes = 224;
+
+void write_u16_le(std::uint8_t* dst, std::uint16_t value) noexcept {
+    dst[0] = static_cast<std::uint8_t>(value & 0xFFU);
+    dst[1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+}
+
+void write_u32_le(std::uint8_t* dst, std::uint32_t value) noexcept {
+    dst[0] = static_cast<std::uint8_t>(value & 0xFFU);
+    dst[1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+    dst[2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+    dst[3] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
+}
+
+void write_fourcc(std::uint8_t* dst, const char (&tag)[5]) noexcept {
+    std::memcpy(dst, tag, 4);
+}
+
+bool encode_jpeg_frame(const cv::Mat& image, std::vector<std::uint8_t>* output,
+                       std::string* error) {
+    if (output == nullptr || image.empty() || image.type() != CV_8UC3) {
+        if (error != nullptr) {
+            *error = "invalid frame for MJPEG encoding";
+        }
+        return false;
+    }
+    // MJPEG 后端会截断奇数尺寸；仅对编码副本补边，保留传感器原始像素、
+    // 算法几何关系及起飞窗口缓冲区的容量统计。
+    cv::Mat padded;
+    const cv::Mat* encoded = &image;
+    if (image.cols % 2 || image.rows % 2) {
+        cv::copyMakeBorder(image, padded, 0, image.rows % 2, 0, image.cols % 2,
+                           cv::BORDER_REPLICATE);
+        encoded = &padded;
+    }
+    output->clear();
+    const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, kJpegQuality};
+    if (!cv::imencode(".jpg", *encoded, *output, params) || output->empty()) {
+        if (error != nullptr) {
+            *error = "cv::imencode MJPEG frame failed";
+        }
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+namespace detail {
+
+/**
+ * @brief 直接复用 libjpeg-turbo 编码后的 JPEG 字节流封装标准 RIFF AVI（MJPG + idx1）。
+ * @note 避免 OpenCV VideoWriter/libavcodec 纯软件编码路径，同时保留完整索引以兼容 VideoCapture。
+ */
+class AviMjpegWriter final {
+public:
+    AviMjpegWriter() = default;
+    ~AviMjpegWriter() { close(); }
+
+    AviMjpegWriter(const AviMjpegWriter&) = delete;
+    AviMjpegWriter& operator=(const AviMjpegWriter&) = delete;
+
+    bool is_open() const noexcept { return file_.is_open(); }
+
+    bool open(const std::string& path, int width, int height, double fps,
+              std::string* error) {
+        close();
+        if (width <= 0 || height <= 0 || !std::isfinite(fps) || fps <= 0.0) {
+            if (error != nullptr) {
+                *error = "invalid AVI dimensions or FPS";
+            }
+            return false;
+        }
+        file_.open(path, std::ios::binary | std::ios::out | std::ios::trunc);
+        if (!file_.is_open()) {
+            if (error != nullptr) {
+                *error = "open recording writer failed: " + path;
+            }
+            return false;
+        }
+
+        const auto microsec_per_frame = static_cast<std::uint32_t>(
+            std::max<long long>(1LL, std::llround(1'000'000.0 / fps)));
+        constexpr std::uint32_t kRateScale = 1000U;
+        const long long raw_rate =
+            std::llround(fps * static_cast<double>(kRateScale));
+        const auto clamped_rate = static_cast<std::uint32_t>(
+            std::clamp<long long>(raw_rate, 1LL,
+                                  std::numeric_limits<std::uint32_t>::max()));
+        const std::uint64_t raw_image_bytes =
+            static_cast<std::uint64_t>(width) *
+            static_cast<std::uint64_t>(height) * 3ULL;
+        const auto suggested_bytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            raw_image_bytes, std::numeric_limits<std::uint32_t>::max()));
+        const std::uint64_t est_bytes_per_sec =
+            raw_image_bytes *
+            static_cast<std::uint64_t>(std::max<long long>(1LL, std::llround(fps)));
+        const auto max_bytes_per_sec = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            est_bytes_per_sec, std::numeric_limits<std::uint32_t>::max()));
+
+        std::array<std::uint8_t, kAviHeaderBytes> hdr{};
+        // RIFF header (0..11)
+        write_fourcc(hdr.data() + 0, "RIFF");
+        write_u32_le(hdr.data() + 4, 0);
+        write_fourcc(hdr.data() + 8, "AVI ");
+        // hdrl LIST (12..23)
+        write_fourcc(hdr.data() + 12, "LIST");
+        write_u32_le(hdr.data() + 16, 192);
+        write_fourcc(hdr.data() + 20, "hdrl");
+        // avih chunk (24..87)
+        write_fourcc(hdr.data() + 24, "avih");
+        write_u32_le(hdr.data() + 28, 56);
+        write_u32_le(hdr.data() + 32, microsec_per_frame);
+        write_u32_le(hdr.data() + 36, max_bytes_per_sec);
+        write_u32_le(hdr.data() + 44, kAviHasIndexFlag);
+        write_u32_le(hdr.data() + 56, 1);
+        write_u32_le(hdr.data() + 60, suggested_bytes);
+        write_u32_le(hdr.data() + 64, static_cast<std::uint32_t>(width));
+        write_u32_le(hdr.data() + 68, static_cast<std::uint32_t>(height));
+        // strl LIST (88..99)
+        write_fourcc(hdr.data() + 88, "LIST");
+        write_u32_le(hdr.data() + 92, 116);
+        write_fourcc(hdr.data() + 96, "strl");
+        // strh chunk (100..163)
+        write_fourcc(hdr.data() + 100, "strh");
+        write_u32_le(hdr.data() + 104, 56);
+        write_fourcc(hdr.data() + 108, "vids");
+        write_fourcc(hdr.data() + 112, "MJPG");
+        write_u32_le(hdr.data() + 128, kRateScale);
+        write_u32_le(hdr.data() + 132, clamped_rate);
+        write_u32_le(hdr.data() + 144, suggested_bytes);
+        write_u32_le(hdr.data() + 148, 9000);
+        write_u16_le(hdr.data() + 160, static_cast<std::uint16_t>(width));
+        write_u16_le(hdr.data() + 162, static_cast<std::uint16_t>(height));
+        // strf BITMAPINFOHEADER chunk (164..211)
+        write_fourcc(hdr.data() + 164, "strf");
+        write_u32_le(hdr.data() + 168, 40);
+        write_u32_le(hdr.data() + 172, 40);
+        write_u32_le(hdr.data() + 176, static_cast<std::uint32_t>(width));
+        write_u32_le(hdr.data() + 180, static_cast<std::uint32_t>(height));
+        write_u16_le(hdr.data() + 184, 1);
+        write_u16_le(hdr.data() + 186, 24);
+        write_fourcc(hdr.data() + 188, "MJPG");
+        write_u32_le(hdr.data() + 192, suggested_bytes);
+        // movi LIST (212..223)
+        write_fourcc(hdr.data() + 212, "LIST");
+        write_u32_le(hdr.data() + 216, 4);
+        write_fourcc(hdr.data() + 220, "movi");
+
+        file_.write(reinterpret_cast<const char*>(hdr.data()),
+                    static_cast<std::streamsize>(hdr.size()));
+        if (!file_.good()) {
+            if (error != nullptr) {
+                *error = "write AVI header failed: " + path;
+            }
+            close();
+            return false;
+        }
+        current_pos_ = kAviHeaderBytes;
+        max_chunk_size_ = 0;
+        entries_.clear();
+        return true;
+    }
+
+    bool write_jpeg(const std::uint8_t* data, std::size_t size,
+                    std::string* error) {
+        if (!file_.is_open() || data == nullptr || size == 0 ||
+            size > std::numeric_limits<std::uint32_t>::max()) {
+            if (error != nullptr) {
+                *error = "recording output is not open or JPEG payload invalid";
+            }
+            return false;
+        }
+        const std::uint64_t pad = size & 1ULL;
+        const std::uint64_t chunk_total = 8ULL + size + pad;
+        const std::uint64_t next_idx_size =
+            8ULL + (static_cast<std::uint64_t>(entries_.size()) + 1ULL) * 16ULL;
+        if (current_pos_ + chunk_total + next_idx_size > kAviMaxBytes) {
+            if (error != nullptr) {
+                *error = "recording AVI exceeds RIFF 2GB limit";
+            }
+            return false;
+        }
+
+        const auto chunk_size = static_cast<std::uint32_t>(size);
+        const auto rel_offset =
+            static_cast<std::uint32_t>(current_pos_ - kOffsetMoviFourcc);
+        std::array<std::uint8_t, 8> chunk_header{};
+        write_fourcc(chunk_header.data(), "00dc");
+        write_u32_le(chunk_header.data() + 4, chunk_size);
+        file_.write(reinterpret_cast<const char*>(chunk_header.data()), 8);
+        file_.write(reinterpret_cast<const char*>(data),
+                    static_cast<std::streamsize>(size));
+        if (pad != 0) {
+            const char zero = 0;
+            file_.write(&zero, 1);
+        }
+        if (!file_.good()) {
+            if (error != nullptr) {
+                *error = "write recording frame failed";
+            }
+            return false;
+        }
+        entries_.push_back({rel_offset, chunk_size});
+        max_chunk_size_ = std::max(max_chunk_size_, chunk_size);
+        current_pos_ += chunk_total;
+        return true;
+    }
+
+    bool finalize(std::string* error) {
+        if (!file_.is_open()) {
+            return true;
+        }
+        const std::uint64_t movi_end = current_pos_;
+        const std::uint64_t idx_bytes =
+            static_cast<std::uint64_t>(entries_.size()) * 16ULL;
+        if (movi_end - kOffsetMoviFourcc >
+                std::numeric_limits<std::uint32_t>::max() ||
+            idx_bytes > std::numeric_limits<std::uint32_t>::max() ||
+            entries_.size() > std::numeric_limits<std::uint32_t>::max()) {
+            if (error != nullptr) {
+                *error = "recording AVI index exceeds RIFF limit";
+            }
+            close();
+            return false;
+        }
+
+        std::array<std::uint8_t, 8> idx_hdr{};
+        write_fourcc(idx_hdr.data(), "idx1");
+        write_u32_le(idx_hdr.data() + 4, static_cast<std::uint32_t>(idx_bytes));
+        file_.write(reinterpret_cast<const char*>(idx_hdr.data()), 8);
+        if (!entries_.empty()) {
+            std::vector<std::uint8_t> idx_buf(entries_.size() * 16);
+            for (std::size_t i = 0; i < entries_.size(); ++i) {
+                std::uint8_t* p = idx_buf.data() + i * 16;
+                write_fourcc(p + 0, "00dc");
+                write_u32_le(p + 4, kAviKeyframeFlag);
+                write_u32_le(p + 8, entries_[i].offset);
+                write_u32_le(p + 12, entries_[i].size);
+            }
+            file_.write(reinterpret_cast<const char*>(idx_buf.data()),
+                        static_cast<std::streamsize>(idx_buf.size()));
+        }
+
+        const std::uint64_t file_end = movi_end + 8ULL + idx_bytes;
+        const auto riff_size = static_cast<std::uint32_t>(file_end - 8ULL);
+        const auto total_frames = static_cast<std::uint32_t>(entries_.size());
+        const auto movi_size =
+            static_cast<std::uint32_t>(movi_end - kOffsetMoviFourcc);
+        const std::uint32_t suggested =
+            max_chunk_size_ > 0 ? max_chunk_size_ : 1U;
+
+        auto patch_u32 = [&](std::size_t offset, std::uint32_t value) {
+            std::array<std::uint8_t, 4> buf{};
+            write_u32_le(buf.data(), value);
+            file_.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
+            file_.write(reinterpret_cast<const char*>(buf.data()), 4);
+        };
+        patch_u32(kOffsetRiffSize, riff_size);
+        patch_u32(kOffsetAvihTotalFrames, total_frames);
+        patch_u32(kOffsetAvihSuggestedBuffer, suggested);
+        patch_u32(kOffsetStrhLength, total_frames);
+        patch_u32(kOffsetStrhSuggestedBuffer, suggested);
+        patch_u32(kOffsetMoviSize, movi_size);
+        file_.flush();
+        const bool ok = file_.good();
+        file_.close();
+        if (!ok && error != nullptr) {
+            *error = "finalize recording AVI failed";
+        }
+        return ok;
+    }
+
+    void close() noexcept {
+        if (file_.is_open()) {
+            file_.close();
+        }
+        entries_.clear();
+        current_pos_ = 0;
+        max_chunk_size_ = 0;
+    }
+
+private:
+    struct IndexEntry {
+        std::uint32_t offset = 0;
+        std::uint32_t size = 0;
+    };
+
+    std::ofstream file_;
+    std::uint64_t current_pos_ = 0;
+    std::uint32_t max_chunk_size_ = 0;
+    std::vector<IndexEntry> entries_;
+};
+
+}  // namespace detail
 
 LocalVideoRecorder::LocalVideoRecorder(
     std::shared_ptr<LocalRecordingSession> session,
     LocalVideoRecorderOptions options)
-    : session_(std::move(session)), options_(std::move(options)) {
+    : session_(std::move(session)),
+      options_(std::move(options)),
+      recording_writer_(std::make_unique<detail::AviMjpegWriter>()) {
     if (session_ == nullptr) {
         set_error("local recording session is null");
     } else if (!session_->valid()) {
@@ -93,7 +415,8 @@ bool LocalVideoRecorder::record(const runtime::ProcessedFrame& frame) {
 
 bool LocalVideoRecorder::record_continuous(
     const runtime::ProcessedFrame& frame) {
-    if (!recording_writer_.isOpened() && !open_recording(0)) {
+    if ((recording_writer_ == nullptr || !recording_writer_->is_open()) &&
+        !open_recording(0)) {
         return false;
     }
     if (!prepare_recording_frame(frame, &recording_bgr_frame_)) {
@@ -166,23 +489,34 @@ bool LocalVideoRecorder::prepare_recording_frame(
         return false;
     }
 
+    // 翻转仅发生在内录私有副本上；控制与其他输出继续使用原始图像。
     cv::Mat rendered;
+    cv::flip(source, rendered, -1);
     if (options_.draw_visualization) {
-        source.copyTo(rendered);
+        auto detection = frame.vision_detection;
+        detection.observation.center.u =
+            source.cols - 1 - detection.observation.center.u;
+        detection.observation.center.v =
+            source.rows - 1 - detection.observation.center.v;
+        const auto rotate_rect = [&](domain::PixelRect& rect) {
+            rect.x = source.cols - rect.x - rect.width;
+            rect.y = source.rows - rect.y - rect.height;
+        };
+        rotate_rect(detection.diagnostics.bounding_box);
+        rotate_rect(detection.diagnostics.next_search_region);
         VisionVisualizer::draw_result(
-            rendered, detail::make_legacy_vision_result(frame.vision_detection));
+            rendered, detail::make_legacy_vision_result(detection));
         VisionVisualizer::draw_guidance_overlay(
             rendered,
             detail::make_legacy_overlay(frame.overlay, frame.flight_state));
-        source = rendered;
     }
 
     const auto& config = session_->config();
-    if (source.cols != config.width || source.rows != config.height) {
-        cv::resize(source, *output, cv::Size(config.width, config.height), 0.0,
-                   0.0, cv::INTER_LINEAR);
+    if (rendered.cols != config.width || rendered.rows != config.height) {
+        cv::resize(rendered, *output, cv::Size(config.width, config.height),
+                   0.0, 0.0, cv::INTER_LINEAR);
     } else {
-        source.copyTo(*output);
+        *output = std::move(rendered);
     }
     if (output->empty() || output->type() != CV_8UC3 ||
         output->size() != cv::Size(config.width, config.height)) {
@@ -207,12 +541,15 @@ bool LocalVideoRecorder::open_recording(std::uint64_t generation) {
         }
     }
     const auto& config = session_->config();
-    if (!recording_writer_.open(
-            paths.video.string(), cv::VideoWriter::fourcc('M', 'J', 'P', 'G'),
-            config.fps,
-            cv::Size(config.width + config.width % 2,
-                     config.height + config.height % 2), true)) {
-        set_error("open recording writer failed: " + paths.video.string());
+    std::string writer_error;
+    if (recording_writer_ == nullptr) {
+        recording_writer_ = std::make_unique<detail::AviMjpegWriter>();
+    }
+    if (!recording_writer_->open(paths.video.string(),
+                                 config.width + config.width % 2,
+                                 config.height + config.height % 2, config.fps,
+                                 &writer_error)) {
+        set_error(std::move(writer_error));
         return false;
     }
     recording_generation_ = generation;
@@ -221,22 +558,15 @@ bool LocalVideoRecorder::open_recording(std::uint64_t generation) {
 }
 
 bool LocalVideoRecorder::write_recording_frame(const cv::Mat& image) {
-    if (!recording_writer_.isOpened()) {
+    if (recording_writer_ == nullptr || !recording_writer_->is_open()) {
         set_error("recording output is not open");
         return false;
     }
-    // MJPEG 后端会截断奇数尺寸；仅对编码副本补边，保留传感器原始像素、
-    // 算法几何关系及起飞窗口缓冲区的容量统计。
-    cv::Mat padded;
-    const cv::Mat* encoded = &image;
-    if (image.cols % 2 || image.rows % 2) {
-        cv::copyMakeBorder(image, padded, 0, image.rows % 2, 0, image.cols % 2,
-                           cv::BORDER_REPLICATE);
-        encoded = &padded;
-    }
-    recording_writer_.write(*encoded);
-    if (!recording_writer_.isOpened()) {
-        set_error("write recording frame failed");
+    std::vector<std::uint8_t> jpeg;
+    std::string error;
+    if (!encode_jpeg_frame(image, &jpeg, &error) ||
+        !recording_writer_->write_jpeg(jpeg.data(), jpeg.size(), &error)) {
+        set_error(std::move(error));
         return false;
     }
     return true;
@@ -246,8 +576,11 @@ bool LocalVideoRecorder::finalize_recording(
     std::uint64_t expected_frame_count) {
     const LocalRecordingPaths paths =
         session_->paths_for_generation(recording_generation_);
-    if (recording_writer_.isOpened()) {
-        recording_writer_.release();
+    std::string finalize_error;
+    if (recording_writer_ != nullptr && recording_writer_->is_open() &&
+        !recording_writer_->finalize(&finalize_error)) {
+        set_error(std::move(finalize_error));
+        return false;
     }
 
     std::error_code file_error;
@@ -305,25 +638,85 @@ bool LocalVideoRecorder::persist_buffered_window(bool complete) {
         return false;
     }
 
-    const std::uint64_t expected_frame_count = buffered_frames_.size();
-    for (const cv::Mat& frame : buffered_frames_) {
-        if (!write_recording_frame(frame)) {
-            release_recording();
-            buffered_frames_.clear();
-            buffered_pixel_bytes_ = 0;
-            launch_window_active_ = false;
-            return false;
+    const std::size_t frame_count = buffered_frames_.size();
+    std::vector<std::vector<std::uint8_t>> encoded_frames(frame_count);
+    std::atomic<std::size_t> next_index{0};
+    std::atomic<bool> encode_failed{false};
+    std::mutex encode_error_mutex;
+    std::string encode_error;
+
+    const auto encode_worker = [&]() {
+        while (true) {
+            const std::size_t index =
+                next_index.fetch_add(1, std::memory_order_relaxed);
+            if (index >= frame_count ||
+                encode_failed.load(std::memory_order_relaxed)) {
+                return;
+            }
+            std::string local_error;
+            if (!encode_jpeg_frame(buffered_frames_[index],
+                                   &encoded_frames[index], &local_error)) {
+                encode_failed.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(encode_error_mutex);
+                if (encode_error.empty()) {
+                    encode_error = std::move(local_error);
+                }
+                return;
+            }
         }
+    };
+
+    const std::size_t worker_count =
+        frame_count >= 8
+            ? std::min<std::size_t>(
+                  frame_count,
+                  std::clamp<std::size_t>(std::thread::hardware_concurrency(),
+                                          1, 4))
+            : 1;
+    if (worker_count > 1) {
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count - 1);
+        for (std::size_t i = 1; i < worker_count; ++i) {
+            workers.emplace_back(encode_worker);
+        }
+        encode_worker();
+        for (auto& worker : workers) {
+            worker.join();
+        }
+    } else {
+        encode_worker();
     }
-    if (!finalize_recording(expected_frame_count)) {
+
+    buffered_frames_.clear();
+    buffered_pixel_bytes_ = 0;
+
+    if (encode_failed.load(std::memory_order_relaxed)) {
+        set_error(encode_error.empty() ? "encode match video failed"
+                                       : encode_error);
         release_recording();
-        buffered_frames_.clear();
-        buffered_pixel_bytes_ = 0;
         launch_window_active_ = false;
         return false;
     }
-    buffered_frames_.clear();
-    buffered_pixel_bytes_ = 0;
+
+    for (std::size_t i = 0; i < frame_count; ++i) {
+        std::string write_error;
+        if (!recording_writer_->write_jpeg(encoded_frames[i].data(),
+                                           encoded_frames[i].size(),
+                                           &write_error)) {
+            set_error(std::move(write_error));
+            release_recording();
+            launch_window_active_ = false;
+            return false;
+        }
+        std::vector<std::uint8_t>().swap(encoded_frames[i]);
+    }
+    encoded_frames.clear();
+
+    if (!finalize_recording(static_cast<std::uint64_t>(frame_count))) {
+        release_recording();
+        launch_window_active_ = false;
+        return false;
+    }
     launch_window_active_ = false;
     if (complete) {
         session_->mark_completed(LocalRecordingSinkKind::video, generation);
@@ -332,8 +725,8 @@ bool LocalVideoRecorder::persist_buffered_window(bool complete) {
 }
 
 void LocalVideoRecorder::release_recording() noexcept {
-    if (recording_writer_.isOpened()) {
-        recording_writer_.release();
+    if (recording_writer_ != nullptr) {
+        recording_writer_->close();
     }
 }
 
@@ -372,7 +765,7 @@ void LocalVideoRecorder::stop() noexcept {
         }
     } else if (session_ != nullptr &&
                session_->config().mode == LocalRecordingMode::continuous &&
-               recording_writer_.isOpened()) {
+               recording_writer_ != nullptr && recording_writer_->is_open()) {
         try {
             if (!finalize_recording(recording_frame_index_)) {
                 failed_ = true;

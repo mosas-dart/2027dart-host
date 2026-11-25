@@ -5,6 +5,7 @@
 #include <array>
 #include <cstring>
 #include <linux/v4l2-controls.h>
+#include <opencv2/imgcodecs.hpp>
 #include <sstream>
 #include <string>
 
@@ -15,12 +16,14 @@ public:
     PCall_Back_Frame callback = nullptr;
     void* user = nullptr;
     E_TRIGGER_MODE trigger_mode = NON_TRIIGER_MODE;
+    uint32_t media_type = VIDEO_MEDIA_TYPE_YUYV;
+    std::vector<std::uint8_t> encoded_pixels;
     uint32_t init(uint32_t, uint32_t* count) override { *count = 1; return NORI_OK; }
     uint32_t uninit() override { return NORI_OK; }
     uint32_t get_device_info(uint32_t, DEVICE_INFO*) override { return NORI_OK; }
     uint32_t get_device_video_info_size(uint32_t, uint32_t* size) override { *size=1; return NORI_OK; }
     uint32_t get_device_video_info(uint32_t, uint32_t, VIDEO_INFO* info) override {
-        info->u_Format=VIDEO_MEDIA_TYPE_YUYV; info->u_Width=info->u_Height=2; info->f_Fps=100;
+        info->u_Format=media_type; info->u_Width=info->u_Height=2; info->f_Fps=100;
         return NORI_OK;
     }
     uint32_t device_video_init(uint32_t, VIDEO_INFO) override { return NORI_OK; }
@@ -58,7 +61,8 @@ public:
         FRAME_BUFFER_DATA frame{};
         std::array<std::uint8_t,8> pixels{};
         get_device_video_info(0,0,&frame.PixFormat);
-        frame.pBufAddr=pixels.data(); frame.buff_Length=frame.buffer.length=pixels.size();
+        frame.pBufAddr=encoded_pixels.empty() ? pixels.data() : encoded_pixels.data();
+        frame.buff_Length=frame.buffer.length=encoded_pixels.empty() ? pixels.size() : encoded_pixels.size();
         frame.buffer.sequence=sequence;
         frame.buffer.timestamp.tv_sec=seconds; frame.buffer.timestamp.tv_usec=microseconds;
         frame.Frame_Time.tv_sec=999; // 不得使用这个不同域的旧字段。
@@ -134,5 +138,62 @@ int main() {
     app::NoriSdkCameraSource automatic(config,sdk);
     CHECK(automatic.configure().status==runtime::SourceStatus::fatal);
 
+    config.auto_exposure=false;
+    config.pixel_format="MJPEG";
+    auto jpeg_sdk=std::make_shared<CameraSdk>();
+    jpeg_sdk->media_type=VIDEO_MEDIA_TYPE_MJPG;
+    app::NoriSdkCameraSource jpeg_camera(config,jpeg_sdk);
+    CHECK(jpeg_camera.configure().status==runtime::SourceStatus::ok);
+    const cv::Mat blue(2,2,CV_8UC3,cv::Scalar(240,20,10));
+    CHECK(cv::imencode(".jpg",blue,jpeg_sdk->encoded_pixels));
+    jpeg_sdk->emit(10,flags);
+    runtime::CameraFrame blue_frame;
+    CHECK(jpeg_camera.capture(&blue_frame).status==runtime::SourceStatus::ok);
+    CHECK(blue_frame.image.is_valid());
+    CHECK(blue_frame.image.width==2 && blue_frame.image.height==2);
+    CHECK_NEAR(blue_frame.image.data[0],240,3);
+    CHECK_NEAR(blue_frame.image.data[1],20,3);
+    CHECK_NEAR(blue_frame.image.data[2],10,3);
+    CHECK(blue_frame.trigger_event.hw_frame_cnt==10);
+    CHECK(blue_frame.trigger_event.first_hw_frame_cnt==10);
+    CHECK(blue_frame.trigger_event.exposure_start_ns==10'000'123'000);
+    const std::vector<std::uint8_t> saved_blue(
+        blue_frame.image.data,blue_frame.image.data+blue_frame.image.data_size_bytes);
+
+    const cv::Mat red(2,2,CV_8UC3,cv::Scalar(10,20,240));
+    CHECK(cv::imencode(".jpg",red,jpeg_sdk->encoded_pixels));
+    jpeg_sdk->emit(11,flags);
+    runtime::CameraFrame red_frame;
+    CHECK(jpeg_camera.capture(&red_frame).status==runtime::SourceStatus::ok);
+    CHECK_NEAR(red_frame.image.data[0],10,3);
+    CHECK_NEAR(red_frame.image.data[2],240,3);
+    CHECK(blue_frame.image.data!=red_frame.image.data);
+    CHECK(std::equal(saved_blue.begin(),saved_blue.end(),blue_frame.image.data));
+
+    jpeg_sdk->encoded_pixels={1,2,3,4};
+    jpeg_sdk->emit(12,flags);
+    runtime::CameraFrame failed_frame;
+    const auto corrupt=jpeg_camera.capture(&failed_frame);
+    CHECK(corrupt.status==runtime::SourceStatus::fatal);
+    CHECK(corrupt.message.find("解码 MJPG 帧失败")!=std::string::npos);
+    CHECK(!failed_frame.image.is_valid());
+
+    const cv::Mat wrong_size(3,2,CV_8UC3,cv::Scalar(0,0,0));
+    CHECK(cv::imencode(".jpg",wrong_size,jpeg_sdk->encoded_pixels));
+    jpeg_sdk->emit(13,flags);
+    const auto mismatch=jpeg_camera.capture(&failed_frame);
+    CHECK(mismatch.status==runtime::SourceStatus::fatal);
+    CHECK(mismatch.message.find("JPEG 尺寸与 SDK 帧描述不匹配")!=std::string::npos);
+    CHECK(!failed_frame.image.is_valid());
+
+    // 错误帧中止后仍能复用解码状态，且不覆盖此前交付的图像。
+    CHECK(cv::imencode(".jpg",blue,jpeg_sdk->encoded_pixels));
+    jpeg_sdk->emit(14,flags);
+    runtime::CameraFrame recovered_frame;
+    CHECK(jpeg_camera.capture(&recovered_frame).status==runtime::SourceStatus::ok);
+    CHECK_NEAR(recovered_frame.image.data[0],240,3);
+    CHECK(std::equal(saved_blue.begin(),saved_blue.end(),blue_frame.image.data));
+    jpeg_camera.stop();
+    CHECK(std::equal(saved_blue.begin(),saved_blue.end(),blue_frame.image.data));
     return 0;
 }

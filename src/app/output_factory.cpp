@@ -11,6 +11,7 @@
 #include <mosas/output/rtsp_visualization_sink.hpp>
 #endif
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -21,7 +22,8 @@ namespace mosas::app {
 
 runtime::RuntimeOutputPorts make_runtime_output_ports(
     const AppConfig& config, std::ostream& log_output,
-    std::unique_ptr<runtime::IVisualizationSink> visualization_override) {
+    std::unique_ptr<runtime::IVisualizationSink> visualization_override,
+    double recording_fps_override) {
     runtime::RuntimeOutputPorts outputs;
     const std::filesystem::path recording_path =
         output::recording_path_for_run(config.output.recording_path);
@@ -39,7 +41,11 @@ runtime::RuntimeOutputPorts make_runtime_output_ports(
             }
             output::LocalRecordingConfig recorder_config;
             recorder_config.recording_path = recording_path.string();
-            recorder_config.fps = config.camera.fps;
+            recorder_config.fps =
+                (std::isfinite(recording_fps_override) &&
+                 recording_fps_override > 0.0)
+                    ? recording_fps_override
+                    : config.camera.fps;
             recorder_config.width = config.camera.width;
             recorder_config.height = config.camera.height;
             recorder_config.mode = config.output.mode == output::OutputMode::debug

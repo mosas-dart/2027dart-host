@@ -88,6 +88,7 @@ public:
      * @return 捕获状态；队列等待期间可能阻塞，取消通过 SourceStatus::cancelled 返回。
      * @note callback 在入队前保存首帧编号，首帧图像被淘汰也不丢失触发配对基准；
      *       SDK 曝光时间仅作可选诊断，缺失或无效不丢帧，不作为设备时间原点。
+     *       单一采集线程复用 MJPEG 解码器，关闭平滑色度上采样；每帧像素独立持有，彩色边缘可能有轻微差异。
      */
     runtime::SourceResult capture(runtime::CameraFrame* frame) override;
 
@@ -122,6 +123,8 @@ public:
     NoriCameraTiming camera_timing() const;
 
 private:
+    struct JpegDecoder;
+
     struct CallbackContext {
         mutable std::mutex mutex;
         std::condition_variable condition;
@@ -196,6 +199,7 @@ private:
     std::optional<std::uint32_t> first_hw_frame_cnt_;
     std::shared_ptr<NoriSdkApi> sdk_;
     NoriSdkSession session_;
+    std::unique_ptr<JpegDecoder> jpeg_decoder_;
     uint32_t device_id_ = 0;
     VIDEO_INFO selected_video_{};
     CameraSdkConfiguration sdk_configuration_{};

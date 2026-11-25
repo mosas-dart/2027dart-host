@@ -1,4 +1,11 @@
+#include <mosas/output/imu_csv_recorder.hpp>
 #include <mosas/output/local_recording_session.hpp>
+#include <mosas/hard_sync/hard_sync_engine.hpp>
+#include <mosas/runtime/flight_state_estimator.hpp>
+#include "fakes/fake_command_sink.hpp"
+#include "fakes/fake_imu_source.hpp"
+#include "imu_pipeline.hpp"
+#include "launch_generation_coordinator.hpp"
 #include <mosas/output/local_video_recorder.hpp>
 #include <mosas/output/telemetry_csv_recorder.hpp>
 
@@ -10,6 +17,7 @@
 
 #include <mosas/runtime/command_output.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -18,6 +26,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <opencv2/videoio.hpp>
@@ -137,10 +146,71 @@ std::size_t count_video_frames(const std::filesystem::path& path) {
     return count;
 }
 
+/** @return 没有任何相机输入时，静止初始化、发射前后所有有效 IMU 样本均以设备时间写入真实 CSV。 */
+int device_time_imu_csv_without_camera() {
+    using namespace mosas;
+    TemporaryDirectory directory;
+    output::ImuCsvRecorder recorder((directory.path() / "imu_only.avi").string());
+    CHECK(recorder.start());
+    std::vector<runtime::ImuAngularVelocitySample> samples;
+    for (std::uint32_t i = 0; i <= 222; ++i) {
+        runtime::ImuAngularVelocitySample sample{-1,
+            {i <= 200 ? 0.0 : 40.0, i <= 200 ? 9.80665 : 0.0, 0}, {0, 0, 0.01}};
+        sample.imu_index = 5000 + i;
+        samples.push_back(sample);
+    }
+    auto source = std::make_unique<test::FakeImuSource>(samples);
+    auto* input = source.get();
+    test::FakeCommandSink commands;
+    runtime::LaunchGenerationCoordinator generations;
+    generations.reset(commands);
+    std::atomic<bool> stop{false}, fault{false};
+    std::atomic<std::size_t> recorded{0};
+    runtime::ImuPipelineCallbacks callbacks;
+    callbacks.stop_requested = [&] { return stop.load(); };
+    callbacks.report_fault = [&](std::string) { fault = true; };
+    callbacks.try_record_sample = [&](const domain::ImuKinematicSample& sample) {
+        const bool accepted = recorder.try_record(sample);
+        if (accepted) ++recorded;
+        return accepted;
+    };
+    runtime::ImuPipeline pipeline(std::move(source),
+        hard_sync::create_hard_sync_engine({}, std::make_unique<runtime::FlightStateEstimator>()),
+        generations, std::move(callbacks));
+    CHECK(pipeline.start_source().status == runtime::SourceStatus::ok);
+    pipeline.reset();
+    pipeline.start_worker();
+    input->release();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (recorded < samples.size() && !fault && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    stop = true;
+    pipeline.cancel_source();
+    pipeline.join_worker();
+    pipeline.stop_source();
+    recorder.stop();
+    CHECK(!fault && recorded == samples.size());
+    CHECK(recorder.diagnostics().healthy);
+    CHECK(pipeline.latest_state()->launch.phase == domain::LaunchPhase::launched);
+    const auto files = find_extension(directory.path(), ".csv");
+    CHECK(files.size() == 1);
+    const auto lines = read_lines(files.front());
+    CHECK(lines.size() == samples.size() + 1);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const auto columns = split_csv(lines[i + 1]);
+        CHECK(columns.size() == 15);
+        CHECK(std::stoll(columns[1]) == static_cast<std::int64_t>(i) * 1'000'000);
+        CHECK(std::stoul(columns[12]) == 5000 + i);
+        CHECK_NEAR(std::stod(columns[7]), 0.01, 1e-12); // 原始角速度含零偏，不被去偏姿态替换。
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
     using namespace mosas;
+    CHECK(device_time_imu_csv_without_camera() == 0);
 
     {
         TemporaryDirectory temporary_directory;
@@ -264,6 +334,50 @@ int main() {
         CHECK(csv_files.size() == 1);
         CHECK(count_video_frames(videos[0]) == 2);
         CHECK(read_lines(csv_files[0]).size() == 3);
+    }
+
+    // 内录旋转私有副本，检测框跟随旋转；主链路图像及检测坐标不能被修改。
+    for (bool visualization : {false, true}) {
+        TemporaryDirectory temporary_directory;
+        auto config = make_config(temporary_directory.path() / "rotated.avi",
+                                  output::LocalRecordingMode::continuous);
+        config.width = 640;
+        config.height = 480;
+        auto session = std::make_shared<output::LocalRecordingSession>(config);
+        output::LocalVideoRecorderOptions options;
+        options.draw_visualization = visualization;
+        output::LocalVideoRecorder video(session, options);
+        auto frame = make_frame(1, 100);
+        auto pixels = std::make_shared<std::vector<std::uint8_t>>(640*480*3, 0);
+        std::fill(pixels->begin(), pixels->begin() + 640*240*3, 240);
+        frame.frame.image = {pixels, pixels->data(), pixels->size(), 640, 480,
+                             640*3, domain::PixelFormat::bgr8};
+        frame.vision_detection.observation.valid = true;
+        frame.vision_detection.observation.center = {40, 40};
+        frame.vision_detection.diagnostics.bounding_box = {30, 30, 20, 20};
+        frame.vision_detection.diagnostics.next_search_region = {20, 20, 40, 40};
+        const auto original = *pixels;
+        CHECK(video.start());
+        CHECK(video.record(frame));
+        video.stop();
+        CHECK(video.last_error().empty());
+        CHECK(*pixels == original);
+        CHECK(frame.vision_detection.observation.center.u == 40);
+        CHECK(frame.vision_detection.diagnostics.bounding_box.x == 30);
+        const auto videos = find_extension(temporary_directory.path(), ".avi");
+        CHECK(videos.size() == 1);
+        cv::VideoCapture capture(videos.front().string());
+        cv::Mat decoded;
+        CHECK(capture.read(decoded));
+        CHECK(decoded.at<cv::Vec3b>(220, 600)[0] < 20);
+        CHECK(decoded.at<cv::Vec3b>(400, 600)[0] > 220);
+        if (visualization) {
+            // 原框 [30,50) 翻转为 [590,610)，应位于右下角，蓝色占优。
+            const auto box = decoded.at<cv::Vec3b>(439, 590);
+            CHECK(box[0] > box[1] + 30 && box[0] > box[2] + 30);
+            const auto roi = decoded.at<cv::Vec3b>(439, 580);
+            CHECK(roi[2] > roi[0] + 30 && roi[2] > roi[1] + 30);
+        }
     }
 
     // Odd native sensor sizes must retain the last row/column in both modes.

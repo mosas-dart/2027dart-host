@@ -19,9 +19,13 @@
 #include <string>
 #include <vector>
 
-#include <opencv2/videoio.hpp>
+#include <opencv2/core/mat.hpp>
 
 namespace mosas::output {
+
+namespace detail {
+class AviMjpegWriter;
+}  // namespace detail
 
 struct LocalVideoRecorderOptions {
     bool draw_visualization = false;
@@ -81,7 +85,7 @@ private:
     std::shared_ptr<LocalRecordingSession> session_;
     LocalVideoRecorderOptions options_;
     cv::Mat recording_bgr_frame_;
-    cv::VideoWriter recording_writer_;
+    std::unique_ptr<detail::AviMjpegWriter> recording_writer_;
     std::vector<cv::Mat> buffered_frames_;
     std::size_t buffered_pixel_bytes_ = 0;
     std::uint64_t recording_frame_index_ = 0;
