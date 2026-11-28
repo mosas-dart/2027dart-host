@@ -53,11 +53,11 @@ int launch_before_first_camera_frame() {
     SerialFixture serial;
     CHECK(serial.open());
     std::vector<runtime::ImuAngularVelocitySample> samples;
-    for (std::uint32_t i = 0; i <= 244; ++i) {
+    for (std::uint32_t i = 0; i <= 1044; ++i) {
         runtime::ImuAngularVelocitySample sample;
         sample.imu_index = 5000 + i;
-        sample.acceleration = i <= 200 ? common::math::Vector3{0, 9.80665, 0}
-            : i <= 221 ? common::math::Vector3{40, 9.80665, 0}
+        sample.acceleration = i <= 1000 ? common::math::Vector3{0, 9.80665, 0}
+            : i <= 1021 ? common::math::Vector3{40, 9.80665, 0}
                        : common::math::Vector3{};
         samples.push_back(sample);
     }

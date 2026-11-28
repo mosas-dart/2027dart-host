@@ -145,10 +145,10 @@ int main() {
     }
     {
         std::vector<runtime::ImuAngularVelocitySample> samples;
-        for (std::uint32_t seq = 0; seq <= 222; ++seq) {
+        for (std::uint32_t seq = 0; seq <= 1022; ++seq) {
             runtime::ImuAngularVelocitySample sample{
                 static_cast<std::int64_t>(seq) * 1'000'000,
-                {seq <= 200 ? 0.0 : 40.0, seq <= 200 ? 9.80665 : 0.0, 0},
+                {seq <= 1000 ? 0.0 : 40.0, seq <= 1000 ? 9.80665 : 0.0, 0},
                 {}, 0, 0};
             sample.imu_index = seq;
             sample.angular_velocity.z = 0.01; // 原始 CSV 保留零偏，发布姿态使用去偏角速度。
@@ -196,7 +196,7 @@ int main() {
             }
         }
         CHECK(launch_pipeline.latest_state()->launch.phase == domain::LaunchPhase::launched);
-        CHECK(launch_pipeline.latest_state()->time.monotonic_ns == 222'000'000);
+        CHECK(launch_pipeline.latest_state()->time.monotonic_ns == 1022'000'000);
         domain::CommandOutputContext context;
         context.generation = context.active_generation = generation_coordinator.current();
         context.latest_state = launch_pipeline.latest_state();

@@ -45,9 +45,9 @@ FlightStateSnapshot update_at(FlightStateEstimator& estimator, std::int64_t ms,
  */
 std::int64_t calibrate(FlightStateEstimator& estimator, std::int64_t start_ms = 0,
                        Vector3 acceleration = {0.0, kGravity, 0.0}, Vector3 gyro = {}) {
-    for (auto ms = start_ms; ms <= start_ms + 200; ms += 5)
+    for (auto ms = start_ms; ms <= start_ms + 1000; ms += 5)
         update_at(estimator, ms, acceleration, gyro);
-    return start_ms + 200;
+    return start_ms + 1000;
 }
 
 /**
@@ -68,7 +68,7 @@ int verify_modes_and_default() {
     auto release_config = config;
     release_config.launch_detection_mode = LaunchDetectionMode::two_stage;
     FlightStateEstimator two_stage(release_config);
-    constexpr std::int64_t t = 200;
+    constexpr std::int64_t t = 1000;
     for (auto* estimator : {&acceleration, &two_stage}) {
         CHECK(calibrate(*estimator) == t);
         for (const auto ms : {5, 10, 15, 20})

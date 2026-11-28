@@ -176,7 +176,8 @@ int main() {
     for(const auto* deleted:{"guidance_algorithm=png\n","body_vector_los_sigma_a=4\n","body_vector_navigation_constant=3\n",
             "inertial_los_sigma_a=4\n","inertial_los_sigma_l=0.0005\n","inertial_los_initial_rate_covariance=1\n",
             "inertial_los_maximum_gap_ms=200\n","inertial_los_camera_lever_arm_x=0.18\n","inertial_los_estimated_target_distance=15\n",
-            "los_process_noise=4\n","ballistic_png_navigation_constant=3\n"}) {
+            "los_process_noise=4\n","ballistic_png_navigation_constant=3\n",
+            "attitude_gyro_bias_filter_alpha=0.02\n"}) {
         CHECK(!file.load(deleted,config,error));
         CHECK(error.find(std::string(deleted).substr(0,std::string(deleted).find('=')))!=std::string::npos);
     }
@@ -204,15 +205,15 @@ int main() {
         runtime::FlightStateEstimator estimator(config.algorithms.attitude);
         domain::ImuKinematicSample imu;
         imu.acceleration={0,9.80665,0};
-        for(std::int64_t ms=0;ms<=200;ms+=5) {
+        for(std::int64_t ms=0;ms<=1000;ms+=5) {
             imu.time.monotonic_ns=ms*1'000'000;
-            CHECK(estimator.update(imu).attitude.valid==(ms==200));
+            CHECK(estimator.update(imu).attitude.valid==(ms>=200));
         }
-        imu.time.monotonic_ns=205'000'000;imu.acceleration={30,0,0};estimator.update(imu);
-        imu.time.monotonic_ns=225'000'000;
+        imu.time.monotonic_ns=1005'000'000;imu.acceleration={30,0,0};estimator.update(imu);
+        imu.time.monotonic_ns=1025'000'000;
         CHECK((estimator.update(imu).launch.phase==domain::LaunchPhase::launched)==(mode=="acceleration"));
-        imu.time.monotonic_ns=230'000'000;imu.acceleration={1,0,0};estimator.update(imu);
-        imu.time.monotonic_ns=240'000'000;
+        imu.time.monotonic_ns=1030'000'000;imu.acceleration={1,0,0};estimator.update(imu);
+        imu.time.monotonic_ns=1040'000'000;
         CHECK(estimator.update(imu).launch.phase==domain::LaunchPhase::launched);
     }
     CHECK(file.load("png_gravity=10\npng_maximum_command_overload=10\npng_maximum_command_acceleration=inf\n",config,error));

@@ -36,8 +36,6 @@ struct FlightStateEstimatorConfig {
     double stationary_acceleration_tolerance_mps2 = 0.3;
     /** @brief 静止判定的原始角速度模长上限，单位 rad/s，默认约 2.86°/s。 */
     double gyro_stationary_threshold_rad_s = 0.05;
-    /** @brief 静止阶段陀螺仪零偏的 EMA 系数，必须位于 (0, 1]。 */
-    double gyro_bias_filter_alpha = 0.02;
     /** @brief 连续静止段内重力矢量的 EMA 系数，必须位于 (0, 1]。 */
     double accel_filter_alpha = 0.02;
     /** @brief 静止姿态确认时长，单位 ns；不得低于 200 ms，扰动后重新计时。 */
@@ -88,7 +86,9 @@ public:
      *
      * @par 校准阶段
      * 连续静止确认后用 EMA 重力矢量校准姿态；首次确认前姿态无效且禁止触发。
-     * 扰动清除静止计时和 EMA 候选，重新连续静止确认前保持上次锁定姿态。
+     * 初始陀螺零偏取连续静止 1 s 内的原始角速度均值，完成前禁止触发；
+     * 完成后冻结零偏，只有完整 reset 才重新标定。
+     * 扰动清除静止计时、EMA 和未完成的零偏候选，重新确认前保持上次锁定姿态。
      *
      * @par 触发阶段
      * 按所选模式累计加速或离架证据；两种模式均冻结触发前的非静止姿态。
@@ -153,7 +153,14 @@ private:
     bool is_stationary(
         const common::math::Vector3& acceleration,
         const common::math::Vector3& angular_velocity) const noexcept;
-    void update_gyro_bias(const common::math::Vector3& angular_velocity) noexcept;
+    /**
+     * @brief 累计初始静止段角速度，满 1 s 后锁定均值，已锁定时不再更新。
+     * @param angular_velocity 当前静止样本的原始角速度，单位 rad/s。
+     * @param timestamp_ns 当前样本时间，单位 ns；静止段起点必须已初始化。
+     */
+    void accumulate_initial_gyro_bias(
+        const common::math::Vector3& angular_velocity,
+        TimestampNs timestamp_ns) noexcept;
 
     /**
      * @brief 从已确认静止段的平滑重力矢量更新滚转和俯仰，不估计航向。
@@ -179,6 +186,8 @@ private:
 
     common::math::Quaternion orientation_{};
     common::math::Vector3 gyro_bias_{0.0, 0.0, 0.0};
+    common::math::Vector3 gyro_bias_sum_{0.0, 0.0, 0.0};
+    std::uint64_t gyro_bias_sample_count_ = 0;
     common::math::Vector3 corrected_angular_velocity_{0.0, 0.0, 0.0};
     double speed_mps_ = 0.0;
 

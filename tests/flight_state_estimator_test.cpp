@@ -20,7 +20,7 @@ mosas::domain::AccelerationDartMps2 gravity_at(double pitch) {
     return {kGravity * std::sin(pitch), kGravity * std::cos(pitch), 0.0};
 }
 
-/** @brief 验证两种模式的首次姿态、零偏和基线必须等待完整静止窗口。 @return 通过时为 0。 */
+/** @brief 验证两种模式的首次姿态和基线必须等待完整静止窗口。 @return 通过时为 0。 */
 int verify_stationary_persistence() {
     for (const auto mode : {LaunchDetectionMode::acceleration, LaunchDetectionMode::two_stage}) {
         FlightStateEstimatorConfig config;
@@ -42,6 +42,82 @@ int verify_stationary_persistence() {
         for (TimestampNs ms = 25; ms <= 60; ms += 5) {
             const auto state = estimator.update({{ms * kMs}, {30.0, 0.0, 0.0}, {}, 0.0, 0.0});
             CHECK(!state.attitude.valid && state.launch.phase != LaunchPhase::launched);
+        }
+    }
+    return 0;
+}
+
+/** @brief 验证初始零偏取完整 1 s 均值，之后冻结，完整重置后重新标定。 @return 通过时为 0。 */
+int verify_initial_gyro_bias() {
+    for (const auto mode : {LaunchDetectionMode::acceleration, LaunchDetectionMode::two_stage}) {
+        FlightStateEstimatorConfig config;
+        config.launch_detection_mode = mode;
+        FlightStateEstimator estimator(config);
+        for (TimestampNs ms = 0; ms <= 1000; ms += 5) {
+            const double x = 0.02 * ms / 1000.0;
+            const auto state = estimator.update({{ms * kMs}, gravity_at(0.4), {x, -0.01, 0.03}, 0.0, 0.0});
+            CHECK(state.attitude.valid == (ms >= 200));
+            CHECK_NEAR(state.imu_sample.angular_velocity.x, ms < 1000 ? x : 0.01, 1e-12);
+            CHECK_NEAR(state.imu_sample.angular_velocity.y, ms < 1000 ? -0.01 : 0.0, 1e-12);
+            CHECK_NEAR(state.imu_sample.angular_velocity.z, ms < 1000 ? 0.03 : 0.0, 1e-12);
+        }
+        for (TimestampNs ms = 1005; ms <= 1500; ms += 5) {
+            const auto state = estimator.update({{ms * kMs}, gravity_at(0.6), {0.02, 0.0, 0.01}, 0.0, 0.0});
+            CHECK_NEAR(state.attitude.corrected_angular_velocity.x, 0.01, 1e-12);
+            CHECK_NEAR(state.attitude.corrected_angular_velocity.y, 0.01, 1e-12);
+            CHECK_NEAR(state.attitude.corrected_angular_velocity.z, -0.02, 1e-12);
+        }
+        // 运动、无效样本和断流后的静止重确认只更新姿态，不重估零偏。
+        estimator.update({{1505 * kMs}, gravity_at(0.6), {0.1, 0.0, 0.0}, 0.0, 0.0});
+        estimator.update({{1510 * kMs}, {}, {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, 0.0, 0.0});
+        for (TimestampNs ms = 1600; ms <= 2600; ms += 5) {
+            const auto state = estimator.update({{ms * kMs}, gravity_at(0.6), {0.02, 0.0, 0.01}, 0.0, 0.0});
+            CHECK_NEAR(state.imu_sample.angular_velocity.z, -0.02, 1e-12);
+        }
+        for (TimestampNs ms = 2605; ms <= 2625; ms += 5)
+            estimator.update({{ms * kMs}, {40.0, 0.0, 0.0}, {}, 0.0, 0.0});
+        estimator.update({{2630 * kMs}, {}, {}, 0.0, 0.0});
+        CHECK(estimator.update({{2640 * kMs}, {}, {}, 0.0, 0.0}).launch.phase == LaunchPhase::launched);
+        estimator.reset();
+        for (TimestampNs ms = 0; ms < 1000; ms += 5) {
+            const auto state = estimator.update({{ms * kMs}, gravity_at(0.4), {0.02, 0.0, 0.01}, 0.0, 0.0});
+            CHECK_NEAR(state.imu_sample.angular_velocity.z, 0.01, 1e-12);
+        }
+        CHECK_NEAR(estimator.update({{1000 * kMs - 1}, gravity_at(0.4), {0.02, 0.0, 0.01}, 0.0, 0.0}).imu_sample.angular_velocity.z, 0.01, 1e-12);
+        CHECK_NEAR(estimator.update({{1000 * kMs}, gravity_at(0.4), {0.02, 0.0, 0.01}, 0.0, 0.0}).imu_sample.angular_velocity.z, 0.0, 1e-12);
+    }
+    return 0;
+}
+
+/** @brief 零偏完成前禁止两种发射触发，中断后均值和 1 s 窗口重新累计。 @return 通过时为 0。 */
+int verify_interrupted_gyro_bias() {
+    for (const auto mode : {LaunchDetectionMode::acceleration, LaunchDetectionMode::two_stage}) {
+        FlightStateEstimatorConfig config;
+        config.launch_detection_mode = mode;
+        for (int interruption = 0; interruption < 4; ++interruption) {
+            FlightStateEstimator estimator(config);
+            for (TimestampNs ms = 0; ms < 600; ms += 5)
+                estimator.update({{ms * kMs}, gravity_at(0.4), {0.0, 0.0, 0.03}, 0.0, 0.0});
+            TimestampNs start_ms = 605;
+            if (interruption == 0) {
+                for (TimestampNs ms = 600; ms <= 620; ms += 5)
+                    CHECK(estimator.update({{ms * kMs}, {40.0, 0.0, 0.0}, {}, 0.0, 0.0}).launch.phase == LaunchPhase::pre_launch);
+                for (TimestampNs ms = 625; ms <= 640; ms += 5)
+                    CHECK(estimator.update({{ms * kMs}, {}, {}, 0.0, 0.0}).launch.phase == LaunchPhase::pre_launch);
+                start_ms = 645;
+            } else if (interruption == 1) {
+                estimator.update({{600 * kMs}, gravity_at(0.4), {0.051, 0.0, 0.0}, 0.0, 0.0});
+            } else if (interruption == 2) {
+                estimator.update({{600 * kMs}, {}, {std::numeric_limits<double>::infinity(), 0.0, 0.0}, 0.0, 0.0});
+            } else {
+                start_ms = 630;
+            }
+            for (TimestampNs ms = start_ms; ms < start_ms + 1000; ms += 5) {
+                const auto state = estimator.update({{ms * kMs}, gravity_at(0.4), {0.0, 0.0, 0.01}, 0.0, 0.0});
+                CHECK_NEAR(state.imu_sample.angular_velocity.z, 0.01, 1e-12);
+            }
+            const auto calibrated = estimator.update({{(start_ms + 1000) * kMs}, gravity_at(0.4), {0.0, 0.0, 0.01}, 0.0, 0.0});
+            CHECK_NEAR(calibrated.imu_sample.angular_velocity.z, 0.0, 1e-12);
         }
     }
     return 0;
@@ -160,24 +236,26 @@ int verify_estimator_and_integration() {
     const auto aligned = estimator.update(sample_at(200, gravity_at(0.4)));
     CHECK(aligned.attitude.valid);
     CHECK_NEAR(aligned.attitude.pitch_rad.value, 0.4, 1e-12);
-    for (const auto ms : {210, 230})
+    for (TimestampNs ms = 205; ms <= 1000; ms += 5)
+        estimator.update(sample_at(ms, gravity_at(0.4)));
+    for (const auto ms : {1010, 1030})
         CHECK(estimator.update(sample_at(ms, {30.0, 0.0, 0.0})).launch.phase == LaunchPhase::pre_launch);
-    estimator.update(sample_at(240, {1.0, 0.0, 0.0}));
-    const auto launched = estimator.update(sample_at(250, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}));
+    estimator.update(sample_at(1040, {1.0, 0.0, 0.0}));
+    const auto launched = estimator.update(sample_at(1050, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}));
     CHECK(launched.launch.phase == LaunchPhase::launched);
     CHECK(launched.launch.reason == mosas::domain::LaunchReason::threshold_confirmed);
-    CHECK(launched.launch.transition_time.monotonic_ns == 250 * kMs);
+    CHECK(launched.launch.transition_time.monotonic_ns == 1050 * kMs);
     CHECK_NEAR(launched.attitude.pitch_rad.value, 0.4, 1e-12);
     CHECK_NEAR(launched.speed_mps.value, 16.0, 1e-12);
-    const auto flight = estimator.update(sample_at(260, {2.0, 0.0, 0.0}, {0.0, 0.0, 1.0}));
+    const auto flight = estimator.update(sample_at(1060, {2.0, 0.0, 0.0}, {0.0, 0.0, 1.0}));
     CHECK_NEAR(flight.attitude.pitch_rad.value, 0.41, 1e-12);
     CHECK_NEAR(flight.speed_mps.value, 16.0 + (2.0 - kGravity * std::sin(0.41)) * 0.01, 1e-12);
-    const auto balanced = estimator.update(sample_at(270, {kGravity * std::sin(0.41), 0.0, 0.0}));
+    const auto balanced = estimator.update(sample_at(1070, {kGravity * std::sin(0.41), 0.0, 0.0}));
     CHECK_NEAR(balanced.speed_mps.value, flight.speed_mps.value, 1e-12);
-    CHECK_NEAR(estimator.update(sample_at(260, {100.0, 0.0, 0.0})).speed_mps.value, flight.speed_mps.value, 1e-12);
-    estimator.update(sample_at(280, {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}));
-    CHECK_NEAR(estimator.update(sample_at(290, {100.0, 0.0, 0.0})).speed_mps.value, flight.speed_mps.value, 1e-12);
-    CHECK_NEAR(estimator.update(sample_at(500, {100.0, 0.0, 0.0})).speed_mps.value, flight.speed_mps.value, 1e-12);
+    CHECK_NEAR(estimator.update(sample_at(1060, {100.0, 0.0, 0.0})).speed_mps.value, flight.speed_mps.value, 1e-12);
+    estimator.update(sample_at(1080, {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}));
+    CHECK_NEAR(estimator.update(sample_at(1090, {100.0, 0.0, 0.0})).speed_mps.value, flight.speed_mps.value, 1e-12);
+    CHECK_NEAR(estimator.update(sample_at(1300, {100.0, 0.0, 0.0})).speed_mps.value, flight.speed_mps.value, 1e-12);
     estimator.reset();
     const auto reset = estimator.update(sample_at(0, {0.0, 0.0, kGravity}));
     CHECK(!reset.attitude.valid);
@@ -196,14 +274,14 @@ int verify_rejected_sample_contract() {
     sample.acceleration = gravity_at(0.4);
     sample.angular_velocity = {0.01, -0.02, 0.03};
     FlightStateSnapshot accepted{};
-    for (TimestampNs ms = 0; ms <= 200; ms += 5) {
+    for (TimestampNs ms = 0; ms <= 1000; ms += 5) {
         sample.time = make_simulation_time(ms * kMs);
         accepted = estimator.update(sample);
     }
     CHECK(accepted.attitude.valid);
     CHECK_NEAR(accepted.imu_sample.angular_velocity.z, 0.0, 1e-12);
     CHECK_NEAR(accepted.attitude.corrected_angular_velocity.z, 0.0, 1e-12);
-    for (const TimestampNs timestamp_ns : {190 * kMs, 200 * kMs, TimestampNs{-1}, 205 * kMs}) {
+    for (const TimestampNs timestamp_ns : {990 * kMs, 1000 * kMs, TimestampNs{-1}, 1005 * kMs}) {
         sample.time = make_simulation_time(timestamp_ns);
         sample.acceleration.x = std::numeric_limits<double>::quiet_NaN();
         sample.imu_index = 123;
@@ -214,7 +292,7 @@ int verify_rejected_sample_contract() {
         CHECK(rejected.imu_sample.imu_index == 123);
         CHECK_NEAR(rejected.imu_sample.servo_control_p_normalized, 0.25, 1e-12);
         CHECK(std::isnan(rejected.imu_sample.acceleration.x));
-        CHECK(rejected.attitude.time.monotonic_ns == 200 * kMs);
+        CHECK(rejected.attitude.time.monotonic_ns == 1000 * kMs);
         CHECK(rejected.attitude.time.source == TimestampSource::simulation);
         CHECK(rejected.attitude.time.source_time_ns == timestamp_ns);
         CHECK(rejected.attitude.time.quality == sample.time.quality);
@@ -239,6 +317,8 @@ int verify_rejected_sample_contract() {
 }  // namespace
 
 int main() {
+    CHECK(verify_initial_gyro_bias() == 0);
+    CHECK(verify_interrupted_gyro_bias() == 0);
     CHECK(verify_stationary_persistence() == 0);
     CHECK(verify_filtered_lock() == 0);
     CHECK(verify_interrupted_calibration() == 0);

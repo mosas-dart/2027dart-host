@@ -10,6 +10,7 @@ using common::math::RotationMatrix3;
 using common::math::Vector3;
 
 constexpr double kEpsilon = 1e-12;
+constexpr TimestampNs kGyroBiasCalibrationNs = 1'000'000'000;
 
 bool finite(double value) noexcept { return std::isfinite(value); }
 
@@ -37,9 +38,6 @@ bool FlightStateEstimator::valid_config(
         config.stationary_acceleration_tolerance_mps2 <= 0.0 ||
         !finite(config.gyro_stationary_threshold_rad_s) ||
         config.gyro_stationary_threshold_rad_s <= 0.0 ||
-        !finite(config.gyro_bias_filter_alpha) ||
-        config.gyro_bias_filter_alpha <= 0.0 ||
-        config.gyro_bias_filter_alpha > 1.0 ||
         !finite(config.accel_filter_alpha) ||
         config.accel_filter_alpha <= 0.0 || config.accel_filter_alpha > 1.0 ||
         config.stationary_confirm_ns < 200'000'000) {
@@ -160,18 +158,22 @@ bool FlightStateEstimator::is_stationary(
            angular_velocity_norm <= config_.gyro_stationary_threshold_rad_s;
 }
 
-void FlightStateEstimator::update_gyro_bias(
-    const Vector3& angular_velocity) noexcept {
-    if (!has_gyro_bias_) {
-        gyro_bias_ = angular_velocity;
-        has_gyro_bias_ = true;
+void FlightStateEstimator::accumulate_initial_gyro_bias(
+    const Vector3& angular_velocity, TimestampNs timestamp_ns) noexcept {
+    if (has_gyro_bias_) {
         return;
     }
 
-    const double alpha = config_.gyro_bias_filter_alpha;
-    gyro_bias_.x = alpha * angular_velocity.x + (1.0 - alpha) * gyro_bias_.x;
-    gyro_bias_.y = alpha * angular_velocity.y + (1.0 - alpha) * gyro_bias_.y;
-    gyro_bias_.z = alpha * angular_velocity.z + (1.0 - alpha) * gyro_bias_.z;
+    gyro_bias_sum_.x += angular_velocity.x;
+    gyro_bias_sum_.y += angular_velocity.y;
+    gyro_bias_sum_.z += angular_velocity.z;
+    ++gyro_bias_sample_count_;
+    if (timestamp_ns - stationary_start_ns_ >= kGyroBiasCalibrationNs) {
+        const double count = static_cast<double>(gyro_bias_sample_count_);
+        gyro_bias_ = {gyro_bias_sum_.x / count, gyro_bias_sum_.y / count,
+                      gyro_bias_sum_.z / count};
+        has_gyro_bias_ = true;
+    }
 }
 
 bool FlightStateEstimator::update_prelaunch_attitude(
@@ -290,6 +292,8 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
             // 新连续段从当前样本初始化，不能混入上次姿态或冲击前的重力。
             stationary_start_ns_ = timestamp_ns;
             filtered_acceleration_ = acceleration;
+            gyro_bias_sum_ = {0.0, 0.0, 0.0};
+            gyro_bias_sample_count_ = 0;
         } else {
             const double alpha = config_.accel_filter_alpha;
             filtered_acceleration_.x =
@@ -300,12 +304,13 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
                 alpha * acceleration.z + (1.0 - alpha) * filtered_acceleration_.z;
         }
 
-        // 姿态、零偏和发射基线共用确认窗，首帧不能绕过静止确认。
+        accumulate_initial_gyro_bias(angular_velocity, timestamp_ns);
+
+        // 姿态和基线保持原确认窗；首次零偏独立等待完整 1 s。
         if (timestamp_ns - stationary_start_ns_ >=
                 config_.stationary_confirm_ns &&
             update_prelaunch_attitude(filtered_acceleration_)) {
             attitude_valid = true;
-            update_gyro_bias(angular_velocity);
             launch_baseline_x_ = filtered_acceleration_.x;
             has_launch_baseline_ = true;
         }
@@ -319,7 +324,7 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
         angular_velocity.y - gyro_bias_.y,
         angular_velocity.z - gyro_bias_.z};
 
-    if (!was_launched && has_launch_baseline_ && attitude_valid) {
+    if (!was_launched && has_launch_baseline_ && has_gyro_bias_ && attitude_valid) {
         update_launch_state(acceleration.x, acceleration_norm, timestamp_ns);
     }
 
@@ -346,6 +351,8 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
 void FlightStateEstimator::reset() noexcept {
     orientation_ = {};
     gyro_bias_ = {0.0, 0.0, 0.0};
+    gyro_bias_sum_ = {0.0, 0.0, 0.0};
+    gyro_bias_sample_count_ = 0;
     filtered_acceleration_ = {0.0, 0.0, 0.0};
     corrected_angular_velocity_ = {0.0, 0.0, 0.0};
     speed_mps_ = config_.launch_speed_mps;

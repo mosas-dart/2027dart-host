@@ -153,9 +153,9 @@ int device_time_imu_csv_without_camera() {
     output::ImuCsvRecorder recorder((directory.path() / "imu_only.avi").string());
     CHECK(recorder.start());
     std::vector<runtime::ImuAngularVelocitySample> samples;
-    for (std::uint32_t i = 0; i <= 222; ++i) {
+    for (std::uint32_t i = 0; i <= 1022; ++i) {
         runtime::ImuAngularVelocitySample sample{-1,
-            {i <= 200 ? 0.0 : 40.0, i <= 200 ? 9.80665 : 0.0, 0}, {0, 0, 0.01}};
+            {i <= 1000 ? 0.0 : 40.0, i <= 1000 ? 9.80665 : 0.0, 0}, {0, 0, 0.01}};
         sample.imu_index = 5000 + i;
         sample.received_timestamp_ns = 9'000'000'000 + i * 1'000'100LL;
         sample.last_trig_seq = static_cast<std::uint16_t>(i / 10);

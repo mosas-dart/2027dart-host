@@ -198,12 +198,12 @@ int two_rounds() {
             !emission->mapping.command.target_found &&
             emission->mapping.command.overload_g.y == 0 && emission->mapping.command.overload_g.z == 0;
     };
-    for (std::uint32_t seq = 0; seq <= 222; ++seq) sample(seq, 0, seq > 200);
-    CHECK(accepted(222));
+    for (std::uint32_t seq = 0; seq <= 1022; ++seq) sample(seq, 0, seq > 1000);
+    CHECK(accepted(1022));
     CHECK(supervisor.latest_state()->launch.phase == domain::LaunchPhase::launched);
     CHECK(wait_for([&] { const auto e = serial->latest_emission(); return e && e->mapping.command.launched; }));
-    sample(230, 1);
-    CHECK(accepted(230));
+    sample(1030, 1);
+    CHECK(accepted(1030));
     capture->push(100, 100);
     CHECK(wait_for([&] { return recorded->count == 1; }));
     const auto first_timestamp = recorded->timestamp.load();
@@ -212,16 +212,16 @@ int two_rounds() {
     serial->writes_succeed = false;
     std::this_thread::sleep_for(80ms);
     CHECK(!is_zero()); // 主机等待不能推进设备计时。
-    sample(280, 1);
-    CHECK(accepted(280));
+    sample(1080, 1);
+    CHECK(accepted(1080));
     CHECK(wait_for(is_zero)); // 无新相机帧、保存仍阻塞时也必须到时归零。
     CHECK(wait_for([&] { return recorded->finishing == 0; }));
     CHECK(completed == UINT64_MAX);
     recorded->save_allowed = true;
     std::this_thread::sleep_for(80ms);
     CHECK(capture->configurations == 1); // 失败的 0 写入不能重开相机。
-    sample(281, 1);
-    CHECK(accepted(281)); // 相机暂停、归零等待均不阻塞 IMU 接收与状态更新。
+    sample(1081, 1);
+    CHECK(accepted(1081)); // 相机暂停、归零等待均不阻塞 IMU 接收与状态更新。
     CHECK(is_zero());
     CHECK(supervisor.latest_state()->launch.generation == 0);
     capture->push(101, 100); // 停止触发前的残留帧不能跨到新轮。
@@ -232,8 +232,8 @@ int two_rounds() {
     }));
     CHECK(!supervisor.latest_state()); // 新轮首个 IMU 前不能泄露上一轮已发射姿态。
     CHECK(recorded->count == 1);
-    sample(300, 1);
-    CHECK(accepted(300));
+    sample(1100, 1);
+    CHECK(accepted(1100));
     CHECK(supervisor.latest_state()->launch.generation == 1);
     CHECK(!supervisor.latest_state()->attitude.valid);
     CHECK(supervisor.latest_state()->launch.phase == domain::LaunchPhase::pre_launch);
@@ -243,24 +243,24 @@ int two_rounds() {
     completed = 0;
     std::this_thread::sleep_for(80ms);
     CHECK(capture->configurations == 2);
-    for (std::uint32_t seq = 301; seq <= 400; ++seq) sample(seq, 1);
-    CHECK(accepted(400));
+    for (std::uint32_t seq = 1101; seq <= 1200; ++seq) sample(seq, 1);
+    CHECK(accepted(1200));
     CHECK(!supervisor.latest_state()->attitude.valid);
     CHECK(supervisor.latest_state()->launch.phase == domain::LaunchPhase::pre_launch);
-    for (std::uint32_t seq = 401; seq <= 522; ++seq) sample(seq, 1, seq > 500);
-    CHECK(accepted(522));
+    for (std::uint32_t seq = 1201; seq <= 2122; ++seq) sample(seq, 1, seq > 2100);
+    CHECK(accepted(2122));
     CHECK(supervisor.latest_state()->attitude.valid);
     CHECK(supervisor.latest_state()->launch.phase == domain::LaunchPhase::launched);
     CHECK(wait_for([&] { const auto e = serial->latest_emission(); return e && e->mapping.command.launched; }));
-    sample(530, 2);
-    CHECK(accepted(530));
+    sample(2130, 2);
+    CHECK(accepted(2130));
     capture->push(900, 900); // 相机帧号也无需从 0 开始。
     CHECK(wait_for([&] { return recorded->count == 2; }));
     CHECK(recorded->generation == 1);
     CHECK(recorded->timestamp <= first_timestamp); // 新设备相对轴不能被误判为上一轮时间倒退。
     recorded->save_allowed = false;
-    sample(580, 2);
-    CHECK(accepted(580));
+    sample(2180, 2);
+    CHECK(accepted(2180));
     CHECK(wait_for(is_zero));
     CHECK(wait_for([&] { return recorded->finishing == 1; }));
     std::this_thread::sleep_for(80ms);
@@ -274,12 +274,12 @@ int two_rounds() {
         const auto e = serial->latest_emission();
         return e && e->mapping.command.generation == 2;
     }));
-    for (std::uint32_t seq = 600; seq <= 822; ++seq) sample(seq, 2, seq > 800);
-    CHECK(accepted(822));
+    for (std::uint32_t seq = 2200; seq <= 3222; ++seq) sample(seq, 2, seq > 3200);
+    CHECK(accepted(3222));
     CHECK(supervisor.latest_state()->launch.phase == domain::LaunchPhase::launched);
     serial->writes_succeed = false;
-    sample(880, 2);
-    CHECK(accepted(880));
+    sample(3280, 2);
+    CHECK(accepted(3280));
     CHECK(wait_for(is_zero));
     std::this_thread::sleep_for(30ms);
     const auto stopping = std::chrono::steady_clock::now();
