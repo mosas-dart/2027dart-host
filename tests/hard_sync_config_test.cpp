@@ -30,6 +30,8 @@ void test_default_config_loading() {
     CHECK(cfg.hard_sync.trig_div == 10);
     CHECK(cfg.hard_sync.max_seq_gap == 20);
     CHECK(cfg.hard_sync.max_trig_backfill == 8);
+    CHECK(cfg.hard_sync.initial_trig_skip == 2);
+    CHECK(std::abs(cfg.hard_sync.dt_cal_ms - 4.5) < 1e-9);
     CHECK(cfg.algorithms.attitude.stationary_confirm_ns == 200'000'000);
     CHECK(cfg.algorithms.attitude.launch_detection_mode == mosas::runtime::LaunchDetectionMode::two_stage);
     CHECK(std::abs(cfg.algorithms.attitude.launch_speed_mps - 16.0) < 1e-6);
@@ -55,6 +57,23 @@ void test_invalid_hard_sync_config() {
     const bool ok = mosas::app::AppConfigLoader::load(temp_path, &cfg, &error);
     std::filesystem::remove(temp_path);
     CHECK(!ok);
+    CHECK(!error.empty());
+
+    const auto bad_skip_path = std::filesystem::temp_directory_path() /
+                               ("test_invalid_trig_skip_" + std::to_string(::getpid()) + ".conf");
+    {
+        std::ifstream base(std::filesystem::path(MOSAS_SOURCE_DIR) / "config/mosas_guidance.conf");
+        std::string content((std::istreambuf_iterator<char>(base)), std::istreambuf_iterator<char>());
+        const std::string key = "initial_trig_skip=2";
+        const auto pos = content.find(key);
+        CHECK(pos != std::string::npos);
+        content.replace(pos, key.size(), "initial_trig_skip=-1");
+        std::ofstream out(bad_skip_path);
+        out << content;
+    }
+    const bool bad_skip_ok = mosas::app::AppConfigLoader::load(bad_skip_path, &cfg, &error);
+    std::filesystem::remove(bad_skip_path);
+    CHECK(!bad_skip_ok);
     CHECK(!error.empty());
 }
 

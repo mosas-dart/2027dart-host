@@ -129,41 +129,52 @@ private:
 
 class TrigSeqMap {
 public:
-    enum class Update { unchanged, advanced, standby };
+    enum class Update { unchanged, advanced };
     std::condition_variable updated;
 
     /** @brief 清除采集会话的触发映射，并推进等待者检查的代际。 */
     void reset() noexcept {
         records_.fill({});
+        observed_ = false;
         last_raw_ = 0;
         unwrapped_ = 0;
+        first_active_trig_ = 0;
+        first_host_ms_ = 0.0;
         ++generation_;
     }
 
+    /** @brief 首包只建立基线，后续按 uint16 回绕差值生成真实触发映射。
+     * @param packet 当前 IMU 包，触发计数在 0..65535 循环，0 不代表复位。
+     * @param sequence_time_ns 当前包的设备相对采样时间。
+     * @param cfg 分频、回填上限和延迟统计配置。
+     * @param diag 累计触发回填诊断。
+     * @return 映射未变或真实触发推进。
+     */
     Update observe(const ImuSyncPacket& packet, std::int64_t sequence_time_ns, const HardSyncConfig& cfg,
                    HardSyncDiagnostics& diag) noexcept {
         const auto raw = packet.last_trig_seq;
+        if (!observed_) {
+            observed_ = true;
+            last_raw_ = raw;
+            unwrapped_ = raw;
+            return Update::unchanged;
+        }
         if (raw == last_raw_) {
             return Update::unchanged;
         }
-        if (raw == 0) {
-            records_.fill({});
-            last_raw_ = 0;
-            unwrapped_ = 0;
-            ++generation_;
-            ++diag.auto_reset_count;
-            return Update::standby;
-        }
         const std::uint32_t phase = packet.imu_seq % cfg.trig_div;
-        if (last_raw_ == 0 && cfg.enable_latency_profiling) {
-            first_host_ms_ = packet.host_rx_ms -
-                (static_cast<double>(phase) + static_cast<double>(raw - 1) * cfg.trig_div) *
-                    kImuPeriodNs / 1e6;
-        }
-        const std::uint64_t advance = raw > last_raw_ ? raw - last_raw_
-            : static_cast<std::uint64_t>(UINT16_MAX) - last_raw_ + raw;
+        const auto advance = static_cast<std::uint16_t>(raw - last_raw_);
         unwrapped_ += advance;
         last_raw_ = raw;
+        if (!active()) {
+            first_active_trig_ = unwrapped_;
+            if (cfg.enable_latency_profiling) {
+                // 延迟参考仍以展开序号 1 为原点，不能在非零基线回绕时使用 raw。
+                first_host_ms_ = packet.host_rx_ms -
+                    (static_cast<double>(phase) + static_cast<double>(unwrapped_ - 1) * cfg.trig_div) *
+                        kImuPeriodNs / 1e6;
+            }
+        }
         const std::uint32_t edge = packet.imu_seq - phase;
         const auto count = std::min<std::uint64_t>(advance, cfg.max_trig_backfill);
         for (auto remaining = count; remaining != 0; --remaining) {
@@ -194,14 +205,18 @@ public:
         return std::nullopt;
     }
 
-    bool active() const noexcept { return last_raw_ != 0; }
+    bool active() const noexcept { return first_active_trig_ != 0; }
+    /** @brief 首次真实跳变的展开触发序号；待机时为 0。 */
+    std::uint64_t first_active_trig() const noexcept { return first_active_trig_; }
     double first_host_ms() const noexcept { return first_host_ms_; }
     std::uint64_t generation() const noexcept { return generation_; }
 
 private:
     std::array<Record, 64> records_{};
+    bool observed_ = false;
     std::uint16_t last_raw_ = 0;
     std::uint64_t unwrapped_ = 0;
+    std::uint64_t first_active_trig_ = 0;
     std::uint64_t generation_ = 0;
     double first_host_ms_ = 0.0;
 };
@@ -247,7 +262,9 @@ public:
             }
             const auto first_raw = event.hw_frame_cnt_is_16bit
                 ? event.first_hw_frame_cnt & 0xffffU : event.first_hw_frame_cnt;
-            diag.seq_offset = 1 - static_cast<std::int64_t>(first_raw);
+            // 部分 UVC/ISP 管线在 STREAMON 后会吞掉首批触发脉冲，首帧需跳过 initial_trig_skip 个脉冲再配对。
+            diag.seq_offset = static_cast<std::int64_t>(trigs.first_active_trig() + cfg_.initial_trig_skip) -
+                              static_cast<std::int64_t>(first_raw);
             const std::uint32_t delta = raw - first_raw;
             const auto missed = event.hw_frame_cnt_is_16bit ? delta & 0xffffU : delta;
             hw_count_ = static_cast<std::uint64_t>(first_raw) + missed;
@@ -428,11 +445,8 @@ public:
             // 时间和原始样本从首包即可发布，姿态有效性独立于采样时间。
             latest_pose_ = pose;
             trigger = trigs_.observe(packet, sample.time.monotonic_ns, cfg_, diag_);
-            if (trigger == TrigSeqMap::Update::standby) {
-                aligner_.reset_round(diag_);
-            }
         }
-        if (wrote_pose || trigger == TrigSeqMap::Update::standby) {
+        if (wrote_pose) {
             imu_.updated.notify_all();
         }
         if (trigger != TrigSeqMap::Update::unchanged) {

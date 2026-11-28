@@ -84,27 +84,116 @@ void matrix_conversion() {
     }
 }
 
-/** @brief 非零 16 位触发计数回绕跳过待机值，重复计数不产生新触发。 */
+/** @brief 16 位触发计数经 0 连续回绕，重复的 0 不产生触发或解除锁相。 */
 void trigger_uint16_wrap() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
     auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
     calibrate(*engine);
     const double first_rx = host_origin_ms + 8.0 * (UINT16_MAX - 2ULL);
-    for (std::uint32_t i = 0; i < 3; ++i) {
-        const auto raw = static_cast<std::uint16_t>(i == 2 ? 1U : UINT16_MAX - 1U + i);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        const auto raw = static_cast<std::uint16_t>(UINT16_MAX - 1U + i);
         const auto tick = 8U * (i + 1);
         imu(*engine, tick, raw, first_rx + i * 8.0);
         const auto pose = frame(*engine, 100 + i, first_rx + i * 8.0, first_rx + i * 8.0,
-                                0, false, 100U - (UINT16_MAX - 2U));
+                                0, false, 100);
         CHECK(pose.status == AlignStatus::ok);
         CHECK(pose.matched_trig_seq == static_cast<std::uint64_t>(UINT16_MAX) - 1 + i);
         CHECK(pose.trig_imu_seq == tick);
+        CHECK(engine->diagnostics().sync_locked);
+        if (raw == 0) {
+            const auto count = engine->diagnostics().trig_backfill_count;
+            CHECK(imu(*engine, tick + 1, 0, first_rx + i * 8.0 + 1.0));
+            CHECK(engine->diagnostics().trig_backfill_count == count);
+            CHECK(engine->diagnostics().sync_locked);
+        }
     }
-    const auto count = engine->diagnostics().trig_backfill_count;
-    imu(*engine, 25, 1, first_rx + 17.0);
-    CHECK(engine->diagnostics().trig_backfill_count == count);
-    CHECK(engine->diagnostics().auto_reset_count == 0);
+}
+
+/** @brief 跨回绕丢失触发包时，65535 和 0 的触发沿均可补回且不改变锁相偏移。 */
+void trigger_backfill_at_wrap() {
+    HardSyncConfig cfg;
+    cfg.trig_div = 8;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
+    calibrate(*engine);
+    CHECK(imu(*engine, 8, UINT16_MAX - 1, host_origin_ms + 8));
+    CHECK(frame(*engine, 100, host_origin_ms + 8, host_origin_ms + 8).status == AlignStatus::ok);
+    const auto offset = engine->diagnostics().seq_offset;
+    const auto backfilled = engine->diagnostics().trig_backfill_count;
+    CHECK(imu(*engine, 32, 1, host_origin_ms + 32));
+    for (std::uint32_t i = 1; i <= 3; ++i) {
+        const auto tick = 8U * (i + 1);
+        const auto pose = frame(*engine, 100 + i, host_origin_ms + tick, host_origin_ms + tick);
+        CHECK(pose.status == AlignStatus::ok);
+        CHECK(pose.matched_trig_seq == static_cast<std::uint64_t>(UINT16_MAX) - 1 + i);
+        CHECK(pose.trig_imu_seq == tick);
+        CHECK(pose.time.monotonic_ns == 200'000'000 + static_cast<std::int64_t>(tick) * 1'000'000);
+        CHECK(engine->diagnostics().seq_offset == offset);
+    }
+    CHECK(engine->diagnostics().sync_locked);
+    CHECK(engine->diagnostics().trig_backfill_count == backfilled + 2);
+}
+
+/** @brief 非零待机基线不锁相，校准起飞后按真实触发沿连续对齐并统计延迟。 */
+void nonzero_standby_baseline() {
+    for (const std::uint16_t baseline : {500, UINT16_MAX - 1, UINT16_MAX}) {
+        HardSyncConfig cfg;
+        cfg.trig_div = 8;
+        cfg.enable_latency_profiling = true;
+        auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
+        // 同时验证启动和显式复位后的首包基线。
+        for (int round = 0; round < 2; ++round) {
+            if (round != 0) engine->reset_to_static_calib();
+            constexpr double rx_origin = 1'000'000.0;
+            constexpr std::uint32_t first_hw = 65533;
+            for (std::uint32_t seq = 0; seq <= 223; ++seq) {
+                CHECK(imu(*engine, seq, baseline, rx_origin + seq, {},
+                          seq <= 200 ? Vec3d{0, gravity, 0} : Vec3d{40, 0, 0}));
+                if (seq == 200) {
+                    CHECK(engine->diagnostics().attitude_initialized);
+                    CHECK(engine->diagnostics().mode == AttitudeMode::static_calib);
+                }
+                if (seq == 0 || seq == 200 || seq == 223) {
+                    CHECK(frame(*engine, first_hw - 1, rx_origin + seq, rx_origin + seq,
+                                0, true).status == AlignStatus::discarded_pre_trigger_dirty_frame);
+                    CHECK(!engine->diagnostics().sync_locked);
+                    CHECK(engine->diagnostics().trig_backfill_count == 0);
+                }
+            }
+            CHECK(engine->diagnostics().attitude_initialized);
+            CHECK(engine->diagnostics().mode == AttitudeMode::dynamic_integration);
+            // 首个触发沿 224 的包缺失，225 的包须扣除相位后建立延迟基准。
+            for (std::uint32_t seq = 225; seq <= 617; ++seq) {
+                const auto trig = static_cast<std::uint64_t>(baseline) + (seq - 224) / 8 + 1;
+                const auto raw = static_cast<std::uint16_t>(trig);
+                CHECK(imu(*engine, seq, raw, rx_origin + seq, {}, {}));
+                if ((seq - 225) % 8 != 0) continue;
+                const auto hw = static_cast<std::uint16_t>(first_hw + (seq - 225) / 8);
+                const auto pose = frame(*engine, hw, rx_origin + seq - 1,
+                                        rx_origin + seq - 1 + 2.25, 1000, true, first_hw);
+                CHECK(pose.status == AlignStatus::ok);
+                CHECK(pose.matched_trig_seq == trig && pose.trig_imu_seq == seq - 1);
+                CHECK(pose.time.monotonic_ns == static_cast<std::int64_t>(seq - 1) * 1'000'000 + 500'000);
+                CHECK(pose.mode == AttitudeMode::dynamic_integration);
+                CHECK(pose.launch_transition_time.monotonic_ns == 221'000'000);
+            }
+            const auto diag = engine->diagnostics();
+            CHECK(diag.seq_offset == static_cast<std::int64_t>(baseline) + 1 - first_hw);
+            CHECK(diag.camera_dropped_frames == 0 && diag.trig_backfill_count == 0);
+            CHECK(diag.latency_profile_ready && near(diag.latency_mean_ms, 2.25));
+            CHECK(near(diag.latency_stddev_ms, 0.0));
+            CHECK(near(diag.latency_min_ms, 2.25) && near(diag.latency_max_ms, 2.25));
+            engine->reset_to_static_calib();
+            CHECK(!engine->diagnostics().sync_locked);
+            calibrate(*engine, 618);
+            CHECK(frame(*engine, 776, rx_origin + 618, rx_origin + 618).status ==
+                  AlignStatus::discarded_pre_trigger_dirty_frame);
+            CHECK(imu(*engine, 624, 1, rx_origin + 624, {}, {}));
+            const auto restarted = frame(*engine, 777, rx_origin + 624, rx_origin + 624);
+            CHECK(restarted.status == AlignStatus::ok && restarted.matched_trig_seq == 1);
+            CHECK(restarted.trig_imu_seq == 624);
+        }
+    }
 }
 
 void normal_alignment() {
@@ -197,7 +286,7 @@ void trigger_counter_wrap() {
     calibrate(*engine);
     for (std::uint32_t trig = 1; trig <= 65537; ++trig) {
         const auto tick = trig * 8;
-        const auto raw = static_cast<std::uint16_t>((trig - 1) % UINT16_MAX + 1);
+        const auto raw = static_cast<std::uint16_t>(trig);
         imu(*engine, tick, raw, host_origin_ms + tick);
         if (trig == 1 || trig >= 65534) {
             const auto pose = frame(*engine, 50000U + trig, host_origin_ms + tick, host_origin_ms + tick);
@@ -206,7 +295,7 @@ void trigger_counter_wrap() {
         }
     }
     const auto diag = engine->diagnostics();
-    CHECK(diag.camera_frames_aligned == 5 && diag.auto_reset_count == 0 && diag.trig_backfill_count == 0);
+    CHECK(diag.camera_frames_aligned == 5 && diag.sync_locked && diag.trig_backfill_count == 0);
 }
 
 void trigger_backfill() {
@@ -264,7 +353,8 @@ void camera_drops_at_wrap() {
     CHECK(engine->diagnostics().camera_frames_aligned == 7);
 }
 
-void standby_and_heal() {
+/** @brief 只有显式复位清除锁相，重校准后可按新首帧号重新建立映射。 */
+void explicit_reset_and_relock() {
     HardSyncConfig cfg;
     cfg.trig_div = 8;
     auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
@@ -274,9 +364,10 @@ void standby_and_heal() {
     CHECK(frame(*engine, 1000, host_origin_ms + 8, host_origin_ms + 11).status == AlignStatus::ok);
     imu(*engine, 16, 2, host_origin_ms + 16);
     CHECK(frame(*engine, 1001, host_origin_ms + 16, host_origin_ms + 19).matched_trig_seq == 2);
-    imu(*engine, 17, 0, host_origin_ms + 17);
-    CHECK(!engine->diagnostics().sync_locked && engine->diagnostics().auto_reset_count == 1);
-    CHECK(engine->diagnostics().attitude_initialized && engine->latest_imu_pose());
+    engine->reset_to_static_calib();
+    CHECK(!engine->diagnostics().sync_locked && !engine->diagnostics().attitude_initialized);
+    CHECK(!engine->latest_imu_pose());
+    calibrate(*engine, 17);
     CHECK(frame(*engine, 1002, host_origin_ms + 17, host_origin_ms + 20).status == AlignStatus::discarded_pre_trigger_dirty_frame);
     imu(*engine, 24, 1, host_origin_ms + 24);
     imu(*engine, 32, 2, host_origin_ms + 32);
@@ -473,22 +564,62 @@ void device_time_without_camera_clock() {
     CHECK(pose.matched_trig_seq == 1 && pose.trig_imu_seq == 208);
 }
 
+/** @brief initial_trig_skip 跳过首轮及重布防开流丢弃的脉冲，并叠加 dt_cal_ms 对齐实测曝光时刻。 */
+void initial_trig_skip_and_trigger_delay_alignment() {
+    HardSyncConfig cfg;
+    cfg.trig_div = 10;
+    cfg.initial_trig_skip = 2;
+    cfg.dt_cal_ms = 4.5;
+    auto engine = create_hard_sync_engine(cfg, std::make_unique<FlightStateEstimator>());
+    calibrate(*engine, 200);
+    for (std::uint32_t seq = 201; seq <= 240; ++seq) {
+        const auto trig = static_cast<std::uint16_t>(seq < 210 ? 0 : (seq - 210) / 10 + 1);
+        CHECK(imu(*engine, seq, trig, host_origin_ms + seq, {0.0, 0.0, 2.0}));
+    }
+    CameraTriggerEvent round1_frame{10, false, 1000, host_origin_ms + 260.0};
+    round1_frame.first_hw_frame_cnt = 10;
+    const auto aligned1 = engine->align_camera_frame(round1_frame);
+    CHECK(aligned1.status == AlignStatus::ok);
+    CHECK(aligned1.matched_trig_seq == 3 && aligned1.trig_imu_seq == 230);
+    CHECK(aligned1.time.monotonic_ns == 235'000'000);
+    CHECK(aligned1.camera_dropped_frames == 0);
+
+    engine->reset_to_static_calib();
+    for (std::uint32_t i = 0; i <= 200; ++i) {
+        CHECK(imu(*engine, 1000U + i, 401, host_origin_ms + 5000.0 + i));
+    }
+    for (std::uint32_t seq = 1201; seq <= 1240; ++seq) {
+        const auto trig = static_cast<std::uint16_t>(seq < 1210 ? 401 : 402 + (seq - 1210) / 10);
+        CHECK(imu(*engine, seq, trig, host_origin_ms + 5000.0 + (seq - 1000U), {0.0, 0.0, 2.0}));
+    }
+    CameraTriggerEvent round2_frame{0, false, 1000, host_origin_ms + 5260.0};
+    round2_frame.first_hw_frame_cnt = 0;
+    const auto aligned2 = engine->align_camera_frame(round2_frame);
+    CHECK(aligned2.status == AlignStatus::ok);
+    CHECK(aligned2.matched_trig_seq == 404 && aligned2.trig_imu_seq == 1230);
+    CHECK(aligned2.time.monotonic_ns == 235'000'000);
+    CHECK(aligned2.camera_dropped_frames == 0);
+}
+
 int main() {
     device_time_without_camera_clock();
     matrix_conversion();
     trigger_uint16_wrap();
+    trigger_backfill_at_wrap();
+    nonzero_standby_baseline();
     normal_alignment();
     imu_counter_wrap();
     trigger_counter_wrap();
     trigger_backfill();
     camera_drops_at_wrap();
-    standby_and_heal();
+    explicit_reset_and_relock();
     launch_speed_dynamics_and_interpolation();
     initialization_gating();
     launch_boundary();
     sdk_time_is_diagnostic_only();
     callback_origin_survives_first_frame_drop();
     host_receive_time_does_not_gate_alignment();
-    std::puts("15 hard sync scenarios passed (device time, callback origin and host-time independence)");
+    initial_trig_skip_and_trigger_delay_alignment();
+    std::puts("18 hard sync scenarios passed (device time, trigger wrap and callback origin)");
     return 0;
 }

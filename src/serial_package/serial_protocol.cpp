@@ -200,9 +200,9 @@ bool decode_imu_frame(const std::uint8_t* data, std::size_t size,
                         (static_cast<std::uint32_t>(data[21]) << 8u) |
                         (static_cast<std::uint32_t>(data[22]) << 16u) |
                         (static_cast<std::uint32_t>(data[23]) << 24u);
-    decoded.last_trig_seq = static_cast<std::uint16_t>(data[24]) |
-                            static_cast<std::uint16_t>(data[25] << 8u);
-    decoded.trigger_flag = data[26];
+    decoded.trigger_flag = data[24];
+    decoded.last_trig_seq = static_cast<std::uint16_t>(data[25]) |
+                            static_cast<std::uint16_t>(data[26] << 8u);
     decoded.crc = received_crc;
     *values = decoded;
     if (error != nullptr) {

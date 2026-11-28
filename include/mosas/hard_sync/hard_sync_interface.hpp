@@ -33,7 +33,7 @@ using Mat3d = std::array<double, 9>;
 /** @brief IMU 同步输入包。 */
 struct ImuSyncPacket {
     std::uint32_t imu_seq = 0;                  ///< 1000 Hz 递增序号（1 ms 虚拟时钟，允许 uint32 回绕）。
-    std::uint16_t last_trig_seq = 0;            ///< 0=待机；1..65535 循环，每次触发加 1。
+    std::uint16_t last_trig_seq = 0;            ///< 每次触发加 1，65535 后回绕到 0；0 不代表复位。
     double gyro_rad_s[3] = {0.0, 0.0, 0.0};     ///< 机体系三轴角速度 [x, y, z]，单位：rad/s。
     double acc_mps2[3] = {0.0, 0.0, 0.0};       ///< 机体系三轴比力 [x, y, z]，单位：m/s²。
     double host_rx_ms = 0.0;                    ///< 上位机单调时钟接收时刻（ms），仅用于延迟统计。
@@ -46,7 +46,7 @@ struct CameraTriggerEvent {
     std::uint32_t exposure_us = 0;       ///< 本帧实际曝光时长，单位：微秒。
     double host_rx_ms = -1.0;            ///< 相机回调/取帧的上位机单调时钟时刻（ms）；未提供时无效。
     std::int64_t exposure_start_ns = -1; ///< 可选的本帧 SDK 单调曝光开始时间，仅供主机诊断；不参与同步。
-    std::uint32_t first_hw_frame_cnt = 0; ///< callback 保存的采集首帧号，对应 trigger=1。
+    std::uint32_t first_hw_frame_cnt = 0; ///< callback 保存的采集首帧号，对应本轮首个真实触发沿。
 };
 
 /** @brief 硬同步参数配置。 */
@@ -54,10 +54,11 @@ struct HardSyncConfig {
     std::uint32_t trig_div = 10;             ///< 锁相分频：8 对应 125 Hz，10 对应 100 Hz。
     std::uint32_t max_seq_gap = 20;         ///< 超过 20 个采样槽告警；积分连续性由估计器判定。
     std::uint32_t max_trig_backfill = 8;    ///< 跨周期连续丢包最多回填次数。
+    std::uint32_t initial_trig_skip = 0;    ///< 开流后硬件/驱动吞掉的首批触发脉冲数；首帧按首个触发沿加此偏移配对。
 
     double gyro_saturation_rad_s = 34.2;        ///< ±2000 dps 的 98%，只用于诊断。
 
-    double dt_cal_ms = 0.0;                     ///< 残余时间标定偏移（ms，可正可负）。
+    double dt_cal_ms = 0.0;                     ///< 触发沿到曝光开始/实测中点的残余标定偏移（ms，可正可负）。
     bool enable_latency_profiling = false;      ///< 开启后每 50 帧统计延迟均值/标准差/极值。
     std::uint32_t trig_map_wait_ms = 2;
     std::uint32_t imu_ring_wait_ms = 3;
@@ -111,7 +112,6 @@ struct HardSyncDiagnostics {
     std::uint64_t camera_frames_aligned = 0;
     std::uint64_t camera_frames_failed = 0;
     std::uint64_t camera_dropped_frames = 0;
-    std::uint64_t auto_reset_count = 0;
     bool latency_profile_ready = false;
     double latency_mean_ms = 0.0;
     double latency_stddev_ms = 0.0;
@@ -131,7 +131,7 @@ public:
     virtual bool on_imu_packet(const ImuSyncPacket& packet) noexcept = 0;
     /** @brief 对齐相机硬件触发帧并返回插值姿态与速度。 */
     virtual SyncAlignedPose align_camera_frame(const CameraTriggerEvent& event) noexcept = 0;
-    /** @brief 重置静止校准、设备序号时间和触发映射。 */
+    /** @brief 显式重置静止校准、设备序号时间和触发映射；触发计数为 0 不会自动复位。 */
     virtual void reset_to_static_calib() noexcept = 0;
     /** @brief 返回最近接受样本的时间及状态；尚无样本时为空，静止初始化期间时间有效但姿态无效。
      * @return on_imu_packet() 接受数据后必须有状态；时间不依赖相机或 SDK 标志。

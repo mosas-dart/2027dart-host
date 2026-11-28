@@ -40,8 +40,8 @@ struct ImuFrameValues {
     double outer_loop_y_rad_s = 0.0;  ///< 字节 16..17，int16 × 0.001 rad/s。
     double outer_loop_p_rad_s = 0.0;  ///< 字节 18..19，int16 × 0.001 rad/s。
     std::uint32_t imu_index = 0;       ///< 字节 20..23，每个 IMU 上行帧递增，允许回绕。
-    std::uint16_t last_trig_seq = 0;    ///< 字节 24..25，0 为待机；触发递增，65535 后回到 1。
-    std::uint8_t trigger_flag = 0;      ///< 字节 26，原始触发标志，仅记录，不参与同步。
+    std::uint16_t last_trig_seq = 0;    ///< 字节 25..26，每次触发加 1，65535 后回绕到 0；0 不代表复位。
+    std::uint8_t trigger_flag = 0;      ///< 字节 24，原始触发标志，仅记录，不参与同步。
     std::uint16_t crc = 0;
 };
 

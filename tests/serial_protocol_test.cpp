@@ -24,7 +24,7 @@ int main() {
     CHECK(imu.imu_index == 0x12345678u);
     CHECK(imu.last_trig_seq == 0xCDEFu);
     CHECK(imu.trigger_flag == 1);
-    CHECK(imu.crc == 0xB02B);
+    CHECK(imu.crc == 0x735F);
 
     // 每个数据字节（包括外环、序号和触发位）均必须参与 CRC，失败不改写输出。
     for (std::size_t offset = 2; offset <= 28; ++offset) {
@@ -49,6 +49,11 @@ int main() {
     const auto unflagged = mosas::test::make_imu_frame(42, UINT16_MAX, 0);
     CHECK(serial_package::decode_imu_frame(unflagged.data(), unflagged.size(), &imu));
     CHECK(imu.last_trig_seq == UINT16_MAX && imu.trigger_flag == 0);
+    // 固件布局：标志在 24，触发计数以小端存于 25..26，标志不转为 bool。
+    const auto raw_flag = mosas::test::make_imu_frame(42, 0x1234u, 0xA5u);
+    CHECK(raw_flag[24] == 0xA5u && raw_flag[25] == 0x34u && raw_flag[26] == 0x12u);
+    CHECK(serial_package::decode_imu_frame(raw_flag.data(), raw_flag.size(), &imu));
+    CHECK(imu.last_trig_seq == 0x1234u && imu.trigger_flag == 0xA5u);
     auto bad_header = mosas::test::kValidImuFrame;
     bad_header[0] = 0x00;
     CHECK(!serial_package::decode_imu_frame(

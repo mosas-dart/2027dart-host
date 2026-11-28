@@ -593,6 +593,12 @@ bool parse_key(const std::filesystem::path& path, std::size_t line,
             hs.max_trig_backfill = static_cast<std::uint32_t>(val);
             return true;
         }
+        if (key == "initial_trig_skip") {
+            int val = 0;
+            if (!parse_int(value, &val) || val < 0) return invalid();
+            hs.initial_trig_skip = static_cast<std::uint32_t>(val);
+            return true;
+        }
         if (key == "gyro_saturation_rad_s") return (set_double(&hs.gyro_saturation_rad_s) && hs.gyro_saturation_rad_s > 0.0) || invalid();
         if (key == "dt_cal_ms") return set_double(&hs.dt_cal_ms) || invalid();
         if (key == "enable_latency_profiling") return parse_bool(value, &hs.enable_latency_profiling) || invalid();

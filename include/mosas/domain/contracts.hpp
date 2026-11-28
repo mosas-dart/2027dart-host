@@ -32,7 +32,7 @@ struct ImuKinematicSample {
     double outer_loop_p_rad_s = 0.0;
     /** @brief 原始设备序号；仿真使用会话内分配的输入序号。 */
     std::uint32_t imu_index = 0;
-    /** @brief 0 为待机；硬件每次触发加 1，65535 后回到 1。 */
+    /** @brief 硬件每次触发加 1，65535 后回绕到 0；0 不代表复位。 */
     std::uint16_t last_trig_seq = 0;
     /** @brief 原始触发标志，仅供记录，不参与同步。 */
     std::uint8_t trigger_flag = 0;
