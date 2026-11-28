@@ -12,7 +12,9 @@
 #include <mosas/runtime/output_diagnostics.hpp>
 #include <mosas/runtime/processed_frame.hpp>
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace mosas::runtime {
@@ -35,10 +37,11 @@ public:
      */
     virtual bool record(const ProcessedFrame& frame) = 0;
     /**
-     * @brief 取出起飞窗口完成后请求重新布防的通知。
-     * @return 存在尚未消费的请求时为 true；非窗口式实现默认返回 false。
+     * @brief 保存指定代际已缓存的完整窗口，不等待下一帧。
+     * @param generation 到时的发射代际。
+     * @return 保存成功时为 true；仅由本 sink worker 在队列排空后调用。
      */
-    virtual bool take_rearm_request() noexcept { return false; }
+    virtual bool finish_window(std::uint64_t generation) = 0;
     /** @brief 请求中止录像工作；不替代 stop() 的资源回收。 */
     virtual void cancel() noexcept = 0;
     /** @brief 关闭录像资源并完成待处理清理。 */
@@ -63,8 +66,12 @@ public:
      * @note 可能执行阻塞式文件 I/O；仅由遥测 worker 调用。
      */
     virtual bool record(const ProcessedFrame& frame) = 0;
-    /** @brief 取出起飞窗口完成后的重新布防请求。 @return 有待处理请求时为 true。 */
-    virtual bool take_rearm_request() noexcept { return false; }
+    /**
+     * @brief 保存指定代际已缓存的完整窗口，不等待下一帧。
+     * @param generation 到时的发射代际。
+     * @return 保存成功时为 true；仅由本 sink worker 在队列排空后调用。
+     */
+    virtual bool finish_window(std::uint64_t generation) = 0;
     /** @brief 请求停止遥测记录。 */
     virtual void cancel() noexcept = 0;
     /** @brief 关闭文件并完成待处理清理。 */
@@ -146,6 +153,13 @@ struct RuntimeOutputPorts {
     std::unique_ptr<IVisualizationSink> visualization;
     std::unique_ptr<IImuRecorder> imu_recorder;
     std::unique_ptr<IAsyncLogger> logger;
+    /** @brief match 窗口时长（ns），与下方完成回调同时配置；按 IMU 设备时间计时。 */
+    std::int64_t recording_window_duration_ns = 0;
+    /**
+     * @brief 由独立维护线程消费视频与 CSV 共同保存成功的轮次；回调须线程安全且不执行 I/O。
+     * @return 新完成代际；无通知时为空。未配置此回调时不启用自动复位。
+     */
+    std::function<std::optional<std::uint64_t>()> take_completed_recording;
 };
 
 }  // namespace mosas::runtime

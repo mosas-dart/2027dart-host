@@ -155,6 +155,7 @@ private:
 
 class BlockingVideoRecorder final : public mosas::runtime::IVideoRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     bool start() override { return true; }
     void reset() noexcept override {}
 
@@ -261,6 +262,7 @@ private:
 class CountingTelemetryRecorder final
     : public mosas::runtime::ITelemetryRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     bool start() override { return true; }
     void reset() noexcept override {}
 

@@ -138,6 +138,7 @@ void ImuPipeline::reset() noexcept {
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
     latest_state_.reset();
+    synchronized_generation_.store(generation_coordinator_.current(), std::memory_order_release);
 }
 
 void ImuPipeline::start_worker() {
@@ -167,7 +168,14 @@ void ImuPipeline::stop_source() noexcept {
 
 std::optional<ImuStateSnapshot> ImuPipeline::latest_state() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    if (latest_state_ && latest_state_->launch.generation != generation_coordinator_.current()) {
+        return std::nullopt;
+    }
     return latest_state_;
+}
+
+bool ImuPipeline::synchronized_generation() const noexcept {
+    return synchronized_generation_.load(std::memory_order_acquire) == generation_coordinator_.current();
 }
 
 ImuSourceDiagnostics ImuPipeline::diagnostics() const noexcept {
@@ -181,6 +189,30 @@ void ImuPipeline::report_fault(std::string message) noexcept {
     try {
         callbacks_.report_fault(std::move(message));
     } catch (...) {
+    }
+}
+
+void ImuPipeline::begin_state_reporting(std::uint64_t generation) {
+    initialization_reported_ = false;
+    launch_reported_ = false;
+    if (callbacks_.log) {
+        callbacks_.log("等待 IMU 静止初始化，请保持设备静止；未发射时相机等待下位机触发: generation=" +
+                       std::to_string(generation));
+    }
+}
+
+void ImuPipeline::report_state(const domain::FlightStateSnapshot& snapshot) {
+    if (!callbacks_.log) return;
+    if (snapshot.attitude.valid && !initialization_reported_) {
+        initialization_reported_ = true;
+        callbacks_.log("IMU 静止初始化完成: generation=" + std::to_string(snapshot.launch.generation) +
+                       ", imu_timestamp_ns=" + std::to_string(snapshot.time.monotonic_ns));
+    }
+    if (snapshot.launch.phase == domain::LaunchPhase::launched && !launch_reported_) {
+        launch_reported_ = true;
+        callbacks_.log("发射确认: generation=" + std::to_string(snapshot.launch.generation) +
+                       ", imu_timestamp_ns=" + std::to_string(snapshot.launch.transition_time.monotonic_ns) +
+                       ", imu_index=" + std::to_string(snapshot.imu_sample.imu_index));
     }
 }
 
@@ -210,12 +242,15 @@ bool ImuPipeline::process_sample(const ImuAngularVelocitySample& sample,
 
     domain::FlightStateSnapshot snapshot{};
     bool accepted = false;
+    bool generation_changed = false;
     generation_coordinator_.with_generation([&](std::uint64_t active_generation) {
         if (active_generation != estimator_generation) {
             hard_sync_engine_->reset_to_static_calib();
             estimator_generation = active_generation;
+            generation_changed = true;
             std::lock_guard<std::mutex> lock(state_mutex_);
             latest_state_.reset();
+            synchronized_generation_.store(active_generation, std::memory_order_release);
         }
         accepted = hard_sync_engine_->on_imu_packet(packet);
         if (!accepted) {
@@ -226,16 +261,19 @@ bool ImuPipeline::process_sample(const ImuAngularVelocitySample& sample,
         const auto pose = hard_sync_engine_->latest_imu_pose().value();
         domain_sample.time = pose.time;
         snapshot = build_flight_snapshot(domain_sample, pose, estimator_generation);
+        // 状态发布也属于代际屏障，禁止切代后才写回上一轮已发射快照。
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        latest_state_ = snapshot;
     });
+    if (generation_changed) {
+        begin_state_reporting(estimator_generation);
+    }
     if (!accepted) {
         return true;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        latest_state_ = snapshot;
-    }
     received_sample_count_.fetch_add(1, std::memory_order_release);
+    report_state(snapshot);
 
     if (callbacks_.try_record_sample &&
         !callbacks_.try_record_sample(domain_sample)) {
@@ -248,6 +286,7 @@ bool ImuPipeline::process_sample(const ImuAngularVelocitySample& sample,
 void ImuPipeline::worker_loop() noexcept {
     try {
         std::uint64_t estimator_generation = generation_coordinator_.current();
+        begin_state_reporting(estimator_generation);
         while (true) {
             ImuAngularVelocitySample sample{};
             if (!try_acquire_sample(sample)) {

@@ -27,6 +27,8 @@ struct ImuPipelineCallbacks {
     std::function<bool()> stop_requested;
     std::function<bool(const domain::ImuKinematicSample&)> try_record_sample;
     std::function<void(std::string)> report_fault;
+    /** @brief 提交非阻塞状态日志，不依赖相机或视觉命令。 */
+    std::function<void(const std::string&)> log;
 };
 
 /// IMU 数据流水线：独占样本消费与飞行状态发布；历史匹配由同步引擎负责。
@@ -37,7 +39,7 @@ public:
      * @param source IMU 数据源；本对象接管其所有权。
      * @param hard_sync_engine 硬件触发与位姿/速度积分引擎。
      * @param generation_coordinator 运行代际协调器；切代时触发引擎 reset。
-     * @param callbacks 停止检测、IMU 记录提交及故障报告回调。
+     * @param callbacks 停止检测、IMU 记录提交、状态日志及故障报告回调。
      */
     ImuPipeline(std::unique_ptr<ImuSource> source,
                 std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine,
@@ -69,6 +71,11 @@ public:
      */
     std::optional<ImuStateSnapshot> latest_state() const;
 
+    /** @brief 判断同步引擎是否已切入当前代际，阻止新轮帧读取尚未复位的旧姿态。
+     * @return 当前引擎代际与运行代际一致时为 true；首次启动无需等待姿态有效。
+     */
+    bool synchronized_generation() const noexcept;
+
     /** @brief 获取本次运行被同步引擎接受的样本数，供断流监测使用。
      * @return 不依赖设备时间戳的累计进度；reset() 时清零。
      */
@@ -93,8 +100,19 @@ private:
     bool try_acquire_sample(ImuAngularVelocitySample& sample) noexcept;
     bool process_sample(const ImuAngularVelocitySample& sample,
                         std::uint64_t& estimator_generation);
+    /** @brief 新运行或切代时重置日志去重并报告初始化等待。
+     * @param generation 当前运行代际；仅由 IMU worker 调用，不改变控制状态。
+     */
+    void begin_state_reporting(std::uint64_t generation);
+    /** @brief 报告本代际首次姿态有效及首次发射确认，不等待相机帧。
+     * @param snapshot 当前接受样本的飞行状态；初始化和发射日志各至多一条。
+     */
+    void report_state(const domain::FlightStateSnapshot& snapshot);
     void report_fault(std::string message) noexcept;
 
+    // 仅由 IMU worker 访问，每轮运行及切代重置，不参与控制判定。
+    bool initialization_reported_ = false;
+    bool launch_reported_ = false;
     std::unique_ptr<ImuSource> source_;
     std::shared_ptr<hard_sync::IHardSyncEngine> hard_sync_engine_;
     LaunchGenerationCoordinator& generation_coordinator_;
@@ -102,6 +120,7 @@ private:
     mutable std::mutex state_mutex_;
     std::optional<ImuStateSnapshot> latest_state_;
     std::atomic<std::uint64_t> received_sample_count_{0};
+    std::atomic<std::uint64_t> synchronized_generation_{0};
     std::thread worker_;
 };
 

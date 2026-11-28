@@ -57,7 +57,8 @@ public:
      * @note 可能执行图像处理和磁盘写入；只由视频输出 worker 调用。
      */
     bool record(const runtime::ProcessedFrame& frame) override;
-    bool take_rearm_request() noexcept override;
+    /** @brief 保存到时的缓存窗口。 @param generation 发射代际。 @return 保存是否成功。 */
+    bool finish_window(std::uint64_t generation) override;
     void cancel() noexcept override;
     void stop() noexcept override;
     std::string last_error() const override;

@@ -14,6 +14,7 @@
 /** @brief 保留逐帧快照，验证失败分支不会遗漏输出或沿用上一帧结果。 */
 class SnapshotRecorder final : public mosas::runtime::ITelemetryRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     bool start() override { return true; }
     void reset() noexcept override {
         std::lock_guard<std::mutex> lock(mutex_);

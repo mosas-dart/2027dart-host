@@ -34,7 +34,6 @@ struct OutputDispatcherCallbacks {
     std::function<void(OutputDispatchTimingStage,
                        std::chrono::steady_clock::duration)> record_timing;
     std::function<void()> record_published_frame;
-    std::function<void()> request_rearm;
     std::function<void(std::string)> report_fault;
 };
 
@@ -50,7 +49,7 @@ public:
      * @param visualization_sink 可视化 sink，可为空。
      * @param imu_recorder IMU 样本记录 sink，可为空。
      * @param queue_capacity 每个帧 sink 独立队列的容量。
-     * @param callbacks 生命周期、时序、重新布防和故障回调。
+     * @param callbacks 生命周期、时序和故障回调。
      */
     OutputDispatcher(std::unique_ptr<IVideoRecorder> video_recorder,
                      std::unique_ptr<ITelemetryRecorder> telemetry_recorder,
@@ -75,6 +74,15 @@ public:
      * @note 只做有界 fan-out，不执行视频编码、文件或网络 I/O。
      */
     bool enqueue(ProcessedFrame snapshot);
+
+    /**
+     * @brief 关闭帧队列，各 worker 排空后独立保存到时的窗口；不执行 I/O 或等待保存。
+     * @param generation 到时的发射代际。
+     * @pre 帧生产者已暂停。
+     */
+    void finish_recording_window(std::uint64_t generation);
+    /** @brief 等待上一轮 worker 退出并重开帧队列；不重置 sink、IMU 记录或完成通知。 */
+    void resume_frame_workers();
 
     /**
      * @brief 非阻塞地向 IMU recorder 提交一条运动样本。

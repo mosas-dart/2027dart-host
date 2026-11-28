@@ -109,6 +109,7 @@ private:
 
 class CapturingVideoRecorder final : public mosas::runtime::IVideoRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     struct PublishedFrame {
         mosas::runtime::CameraFrame frame;
         mosas::domain::VisionDetection vision;
@@ -152,7 +153,7 @@ int verify_initialization_logging() {
         std::vector<runtime::ImuAngularVelocitySample>{});
     auto* imu_control = imu.get();
     auto camera = std::make_unique<test::FakeCameraSource>(
-        std::vector<runtime::CameraFrame>{make_frame(kStartNs + 50 * kMs, 0)});
+        std::vector<runtime::CameraFrame>{});
     auto* camera_control = camera.get();
     auto commands = std::make_unique<test::FakeCommandSink>();
     auto* command_control = commands.get();
@@ -200,7 +201,20 @@ int verify_initialization_logging() {
             return message.find(text) != std::string::npos;
         });
     };
+    const auto wait_for_log = [&](const std::string& text) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (message_count(text) > 0) return true;
+            std::this_thread::yield();
+        }
+        return false;
+    };
     CHECK(supervisor.start());
+    // 下位机尚未收到发射位，不提供图像；初始化提示必须独立于相机。
+    CHECK(camera_control->wait_until_capture_waiting(std::chrono::seconds(1)));
+    CHECK(wait_for_log("等待 IMU 静止初始化"));
+    CHECK(video_control->frames().empty());
+    camera_control->push(make_frame(kStartNs + 50 * kMs, 0));
     camera_control->release();
     CHECK(wait_for_frames(1));
     CHECK(message_count("等待 IMU 静止初始化") == 1);
@@ -226,6 +240,7 @@ int verify_initialization_logging() {
     imu_control->push({kStartNs + 210 * kMs, {0.0, 9.80665, 0.0}, {}, 0.0, 0.0});
     CHECK(wait_for_state(kStartNs + 210 * kMs));
     CHECK(supervisor.latest_state()->attitude.valid);
+    CHECK(wait_for_log("IMU 静止初始化完成")); // 不交付新的相机帧也必须报告完成。
     camera_control->push(make_frame(kStartNs + 205 * kMs, 0));
     camera_control->push(make_frame(kStartNs + 207 * kMs, 0));
     CHECK(wait_for_frames(4));

@@ -25,6 +25,7 @@ public:
 };
 class Recorder final:public runtime::IVideoRecorder{
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     bool start()override{return true;}void reset()noexcept override{}
     bool record(const runtime::ProcessedFrame& f)override{std::lock_guard<std::mutex> lock(mutex);frame=f;cv.notify_all();return true;}
     void cancel()noexcept override{}void stop()noexcept override{}std::string last_error()const override{return {};}

@@ -170,6 +170,8 @@ void FrameProcessor::log_imu_match_failure(
 }
 
 bool FrameProcessor::process(CameraFrame frame, CameraSource& camera_source) {
+    // 切代后的首个 IMU 尚未重置并发布新状态时，不允许旧引擎姿态配上新代际。
+    if (!imu_pipeline_.synchronized_generation()) return true;
     ProcessedFrame result{};
     result.frame = std::move(frame);
     const auto aligned =
@@ -248,16 +250,11 @@ FrameProcessor::FrameAction FrameProcessor::check_alignment(
         return FrameAction::discard;
     }
     if (aligned.status == hard_sync::AlignStatus::attitude_not_initialized) {
-        if (state_.initialized_generation.has_value()) {
+        const auto latest = imu_pipeline_.latest_state();
+        if (latest && latest->attitude.valid) {
             log_output_diagnostic(
                 "姿态历史无法匹配相机曝光时刻",
                 "camera_timestamp_ns=" + std::to_string(timestamp_ns));
-        } else {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= state_.next_initialization_log) {
-                log("等待 IMU 静止初始化，请保持设备静止；视觉/引导输出暂为 N/A");
-                state_.next_initialization_log = now + std::chrono::seconds(1);
-            }
         }
         reset_rate_segment();
         mark_guidance_invalid(result, domain::GuidanceInvalidReason::invalid_attitude);
@@ -294,12 +291,6 @@ FrameProcessor::FrameAction FrameProcessor::check_alignment(
 void FrameProcessor::update_flight_state(
     ProcessedFrame& result, const hard_sync::SyncAlignedPose& aligned,
     std::uint64_t generation) {
-    if (!state_.initialized_generation.has_value() ||
-        *state_.initialized_generation != generation) {
-        log("IMU 静止初始化完成: camera_timestamp_ns=" +
-            std::to_string(result.frame.time.monotonic_ns));
-        state_.initialized_generation = generation;
-    }
     if (state_.rate_generation.has_value() &&
         *state_.rate_generation != generation) {
         reset_rate_segment();

@@ -23,6 +23,7 @@ namespace {
 /** @brief 捕获录像端收到的逐帧叠加快照，验证距离与当前观测同步且不会残留。 */
 class CapturingVideoRecorder final : public mosas::runtime::IVideoRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     bool start() override { return true; }
     void reset() noexcept override {
         std::lock_guard<std::mutex> lock(mutex_);

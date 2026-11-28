@@ -36,6 +36,13 @@ int main(){
     CHECK(camera.prepare(&frame).status==runtime::SourceStatus::ok);
     CHECK(frame.image.format==domain::PixelFormat::bgr8 && frame.image.data[0]==0 && frame.image.data[2]==255 && frame.image.data[3]==255);
     CHECK(clock.now_ns()==5'000'000); std::this_thread::sleep_for(120ms);CHECK(clock.now_ns()==5'000'000);
+    // 相机轮次暂停不能取消共享 IMU 会话；重新配置后仍可继续接收。
+    auto capture_wait=std::async(std::launch::async,[&]{runtime::CameraFrame pending;return camera.capture(&pending);});
+    camera.cancel();
+    CHECK(capture_wait.wait_for(100ms)==std::future_status::ready);
+    CHECK(capture_wait.get().status==runtime::SourceStatus::cancelled);
+    CHECK(session->ready()&&!session->cancelled());
+    CHECK(camera.configure().status==runtime::SourceStatus::ok);
     auto wait=std::async(std::launch::async,[&]{return imu.wait_for_data();});session->cancel();
     CHECK(wait.wait_for(100ms)==std::future_status::ready && !wait.get());session->stop();
     {

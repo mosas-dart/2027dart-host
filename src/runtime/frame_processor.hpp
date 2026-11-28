@@ -106,8 +106,6 @@ private:
         std::chrono::steady_clock::time_point next_imu_match_log{};
         std::uint64_t output_diagnostic_count = 0;
         std::chrono::steady_clock::time_point next_output_diagnostic_log{};
-        std::optional<std::uint64_t> initialized_generation;
-        std::chrono::steady_clock::time_point next_initialization_log{};
     };
 
     /// 中立指令提交成功后同样输出本帧。

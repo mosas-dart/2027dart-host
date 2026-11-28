@@ -68,14 +68,35 @@ public:
     void reset() noexcept override { launched = false; }
 };
 
+/** @brief 记录命令，并显式发布输出结果以模拟首帧前的发送失败和恢复。 */
+class ObservedCommandSink final : public runtime::CommandSink {
+public:
+    FakeCommandSink submitted;
+    bool start() override { command_output_.reset(); return submitted.start(); }
+    void cancel() noexcept override { submitted.cancel(); }
+    void stop() noexcept override { submitted.stop(); }
+    bool try_submit(const domain::GuidanceCommand& request) noexcept override {
+        return submitted.try_submit(request);
+    }
+    void set_active_generation(std::uint64_t generation) noexcept override {
+        submitted.set_active_generation(generation);
+        command_output_.invalidate();
+    }
+    /** @brief 以最新 IMU 状态映射空视觉邮箱，并发布指定的本地输出处置。 */
+    void emit(domain::CommandEmissionDisposition disposition) {
+        command_output_.complete(command_output_.prepare({}, 0), disposition);
+    }
+};
+
 struct Fixture {
     explicit Fixture(int imu_timeout_ms = 80, int camera_timeout_ms = 120) {
         auto source = std::make_unique<FakeImuSource>(std::vector<runtime::ImuAngularVelocitySample>{});
         imu = source.get();
         auto camera_source = std::make_unique<FakeCameraSource>(std::vector<runtime::CameraFrame>{});
         camera = camera_source.get();
-        auto output = std::make_unique<FakeCommandSink>();
-        command = output.get();
+        auto output = std::make_unique<ObservedCommandSink>();
+        command = &output->submitted;
+        emission = output.get();
         auto logger = std::make_unique<LogProbe>();
         logs = logger.get();
         auto state_estimator = std::make_unique<LaunchEstimator>();
@@ -98,6 +119,7 @@ struct Fixture {
     FakeImuSource* imu;
     FakeCameraSource* camera;
     FakeCommandSink* command;
+    ObservedCommandSink* emission;
     LaunchEstimator* launch;
     LogProbe* logs;
     std::unique_ptr<runtime::RuntimeSupervisor> supervisor;
@@ -109,13 +131,17 @@ public:
     explicit ImuFeed(FakeImuSource& source) : source_(source), worker_([this] {
         source_.release();
         while (!stop_.load()) {
-            source_.push({1'000'000'000, {0, 9.80665, 0}, {}});
+            runtime::ImuAngularVelocitySample sample{1'000'000'000, {0, 9.80665, 0}, {}};
+            sample.last_trig_seq = trigger_sequence_.load();
+            source_.push(sample);
             std::this_thread::sleep_for(10ms);
         }
     }) {}
     ~ImuFeed() { stop_ = true; worker_.join(); }
+    void report_trigger(std::uint16_t sequence) { trigger_sequence_ = sequence; }
 private:
     FakeImuSource& source_;
+    std::atomic<std::uint16_t> trigger_sequence_{0};
     std::atomic<bool> stop_{false};
     std::thread worker_;
 };
@@ -190,8 +216,18 @@ int camera_arming_and_recovery() {
     request.valid = request.launched = request.target_found = true;
     request.overload_g = {0, 0.3, 0.2};
     CHECK(f.command->try_submit(request));
+    f.emission->emit(domain::CommandEmissionDisposition::io_rejected);
+    CHECK(f.logs->wait_for("错误: 发射位输出超时", 1));
+    CHECK(f.logs->count("相机 数据断流") == 0); // 内部已发射不等于发射位已成功写出。
+    std::this_thread::sleep_for(150ms);
+    CHECK(f.logs->count("发射位输出超时") == 1);
+    const auto written = Clock::now();
+    f.emission->emit(domain::CommandEmissionDisposition::serial_written);
+    CHECK(f.logs->wait_for("发射位输出已恢复", 1));
     CHECK(f.logs->wait_for("错误: 相机 数据断流", 1));
-    CHECK(Clock::now() - launched >= 100ms);
+    CHECK(Clock::now() - written >= 100ms);
+    CHECK(Clock::now() - launched >= 250ms);
+    CHECK(f.logs->count("计数为 0（初始值或回绕），不能单独判断是否已触发") == 1);
     std::this_thread::sleep_for(150ms);
     CHECK(f.logs->count("错误: 相机 数据断流") == 1);
     CHECK(f.logs->count("IMU 数据断流") == 0);
@@ -200,14 +236,17 @@ int camera_arming_and_recovery() {
     CHECK(f.command->commands().back().overload_g.y == 0.3);
     CHECK(f.command->cancel_count() == 0 && f.command->stop_count() == 0);
 
+    feed.report_trigger(1);
     f.camera->push(make_frame());
     CHECK(f.logs->wait_for("相机 数据流已恢复", 1));
+    f.emission->emit(domain::CommandEmissionDisposition::io_rejected); // 已成功输出过，不因后续失败解除相机监测。
     for (int i = 0; i < 15; ++i) {
         f.camera->push(make_frame());
         std::this_thread::sleep_for(10ms);
     }
     CHECK(f.logs->count("错误: 相机 数据断流") == 1);
     CHECK(f.logs->wait_for("错误: 相机 数据断流", 2));
+    CHECK(f.logs->count("下位机已报告触发") == 1);
     CHECK(f.logs->count("IMU 数据断流") == 0);
     CHECK(f.supervisor->running() && !f.supervisor->faulted());
     f.supervisor->stop();

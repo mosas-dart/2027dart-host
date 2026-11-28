@@ -352,6 +352,14 @@ if(BUILD_TESTING)
     target_link_libraries(test_hard_sync PRIVATE mosas_runtime)
     add_test(NAME test_hard_sync COMMAND test_hard_sync)
 
+    add_executable(recording_round_completion_test
+        tests/recording_round_completion_test.cpp
+        src/output/local_recording_session.cpp
+        src/output/recording_paths.cpp)
+    configure_mosas_target(recording_round_completion_test)
+    target_link_libraries(recording_round_completion_test PRIVATE Threads::Threads)
+    add_test(NAME recording_round_completion_test COMMAND recording_round_completion_test)
+
     add_executable(imu_stream_decoder_test
         tests/imu_stream_decoder_test.cpp
         src/adapters/imu_stream_decoder.cpp
@@ -448,6 +456,13 @@ if(BUILD_TESTING)
     configure_mosas_target(runtime_supervisor_test)
     target_link_libraries(runtime_supervisor_test PRIVATE mosas_runtime)
     add_test(NAME runtime_supervisor_test COMMAND runtime_supervisor_test)
+
+    add_executable(runtime_round_reset_test
+        tests/runtime_round_reset_test.cpp
+        tests/fakes/fake_imu_source.cpp)
+    configure_mosas_target(runtime_round_reset_test)
+    target_link_libraries(runtime_round_reset_test PRIVATE mosas_runtime mosas_guidance)
+    add_test(NAME runtime_round_reset_test COMMAND runtime_round_reset_test)
 
     add_executable(runtime_stream_watchdog_test
         tests/runtime_stream_watchdog_test.cpp

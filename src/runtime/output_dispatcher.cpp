@@ -27,10 +27,10 @@ struct FrameOutputHandlers {
     std::function<bool()> start;
     std::function<void()> reset;
     std::function<bool(const ProcessedFrame&)> process;
+    std::function<bool(std::uint64_t)> finish_window;
     std::function<void()> cancel;
     std::function<void()> stop;
     std::function<std::string()> last_error;
-    std::function<bool()> take_rearm_request;
 };
 
 }  // namespace
@@ -48,9 +48,11 @@ public:
 
     void reset() noexcept {
         queue_.reset();
+        finishing_generation_.reset();
         cancelled_.store(false, std::memory_order_release);
         accepted_count_.store(0, std::memory_order_relaxed);
         failure_count_.store(0, std::memory_order_relaxed);
+        previous_dropped_count_.store(0, std::memory_order_relaxed);
         healthy_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(error_mutex_);
@@ -76,6 +78,20 @@ public:
         }
         worker_ = std::thread(&OutputFrameWorker::worker_loop, this);
         return true;
+    }
+
+    void finish_window(std::uint64_t generation) {
+        // close/pop 的互斥锁同步保证 worker 在排空后看到该代际；生产者已暂停。
+        finishing_generation_ = generation;
+        queue_.close();
+    }
+
+    void resume() {
+        join();
+        previous_dropped_count_.fetch_add(queue_.dropped_count(), std::memory_order_relaxed);
+        queue_.reset();
+        finishing_generation_.reset();
+        worker_ = std::thread(&OutputFrameWorker::worker_loop, this);
     }
 
     bool enqueue(ProcessedFrame frame) {
@@ -134,7 +150,8 @@ public:
         result.healthy = healthy_.load(std::memory_order_acquire);
         result.accepted_count =
             accepted_count_.load(std::memory_order_relaxed);
-        result.dropped_count = queue_.dropped_count();
+        result.dropped_count = previous_dropped_count_.load(std::memory_order_relaxed) +
+                               queue_.dropped_count();
         result.failure_count =
             failure_count_.load(std::memory_order_relaxed);
         result.queue_depth = queue_.size();
@@ -258,16 +275,16 @@ private:
                     set_failure(read_sink_error(), true);
                     return;
                 }
-                if (handlers_.take_rearm_request &&
-                    handlers_.take_rearm_request() && callbacks_.request_rearm) {
-                    callbacks_.request_rearm();
-                }
                 record_timing(OutputDispatchTimingStage::publish,
                               std::chrono::steady_clock::now() - output_started);
                 if (primary_ && callbacks_.record_published_frame) {
                     callbacks_.record_published_frame();
                 }
                 queued = QueuedProcessedFrame{};
+            }
+            if (!stopping() && finishing_generation_ && handlers_.finish_window &&
+                !handlers_.finish_window(*finishing_generation_)) {
+                set_failure(read_sink_error(), true);
             }
         } catch (const std::exception& exception) {
             set_failure(exception.what(), true);
@@ -282,9 +299,11 @@ private:
     FrameOutputHandlers handlers_;
     OutputDispatcherCallbacks callbacks_;
     std::thread worker_;
+    std::optional<std::uint64_t> finishing_generation_;
     std::atomic<bool> cancelled_{false};
     std::atomic<std::uint64_t> accepted_count_{0};
     std::atomic<std::uint64_t> failure_count_{0};
+    std::atomic<std::uint64_t> previous_dropped_count_{0};
     std::atomic<bool> healthy_{true};
     mutable std::mutex error_mutex_;
     std::string last_error_;
@@ -318,12 +337,12 @@ OutputDispatcher::OutputDispatcher(
         handlers.process = [sink](const ProcessedFrame& frame) {
             return sink->record(frame);
         };
-        handlers.take_rearm_request = [sink] {
-            return sink->take_rearm_request();
-        };
         handlers.cancel = [sink] { sink->cancel(); };
         handlers.stop = [sink] { sink->stop(); };
         handlers.last_error = [sink] { return sink->last_error(); };
+        handlers.finish_window = [sink](std::uint64_t generation) {
+            return sink->finish_window(generation);
+        };
         frame_workers_.push_back(std::make_unique<OutputFrameWorker>(
             FrameOutputKind::video, queue_capacity, !primary_assigned,
             std::move(handlers), callbacks_));
@@ -339,12 +358,12 @@ OutputDispatcher::OutputDispatcher(
         handlers.process = [sink](const ProcessedFrame& frame) {
             return sink->record(frame);
         };
-        handlers.take_rearm_request = [sink] {
-            return sink->take_rearm_request();
-        };
         handlers.cancel = [sink] { sink->cancel(); };
         handlers.stop = [sink] { sink->stop(); };
         handlers.last_error = [sink] { return sink->last_error(); };
+        handlers.finish_window = [sink](std::uint64_t generation) {
+            return sink->finish_window(generation);
+        };
         frame_workers_.push_back(std::make_unique<OutputFrameWorker>(
             FrameOutputKind::telemetry, queue_capacity, !primary_assigned,
             std::move(handlers), callbacks_));
@@ -411,6 +430,18 @@ bool OutputDispatcher::enqueue(ProcessedFrame snapshot) {
         accepted = frame_workers_[index]->enqueue(std::move(frame)) && accepted;
     }
     return accepted;
+}
+
+void OutputDispatcher::finish_recording_window(std::uint64_t generation) {
+    for (const auto& worker : frame_workers_) {
+        worker->finish_window(generation);
+    }
+}
+
+void OutputDispatcher::resume_frame_workers() {
+    for (const auto& worker : frame_workers_) {
+        worker->resume();
+    }
 }
 
 bool OutputDispatcher::try_record_imu_sample(

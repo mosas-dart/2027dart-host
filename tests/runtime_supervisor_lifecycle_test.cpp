@@ -361,6 +361,7 @@ private:
 
 class ProbeVideoRecorder final : public mosas::runtime::IVideoRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     explicit ProbeVideoRecorder(EventLog& events) : events_(events) {}
 
     void set_publish_blocked(bool blocked) noexcept {
@@ -392,10 +393,6 @@ public:
         if (!succeeds) {
             last_error_ = "injected sink publish failure";
         }
-        if (rearm_on_publish_) {
-            rearm_on_publish_ = false;
-            rearm_pending_ = true;
-        }
         publish_active_ = false;
         events_.push("sink.publish.exit");
         condition_.notify_all();
@@ -414,7 +411,6 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         cancelled_ = false;
         publish_released_ = false;
-        rearm_pending_ = false;
         events_.push("sink.reset");
     }
 
@@ -425,21 +421,9 @@ public:
         events_.push("sink.stop");
     }
 
-    bool take_rearm_request() noexcept override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const bool pending = rearm_pending_;
-        rearm_pending_ = false;
-        return pending;
-    }
-
     std::string last_error() const override {
         std::lock_guard<std::mutex> lock(mutex_);
         return last_error_.empty() ? reported_error_ : last_error_;
-    }
-
-    void request_rearm_after_publish() noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        rearm_on_publish_ = true;
     }
 
     bool wait_for_publish(std::chrono::milliseconds timeout) {
@@ -486,8 +470,6 @@ private:
     bool publish_released_ = false;
     bool cancelled_ = false;
     bool stopped_while_publishing_ = false;
-    bool rearm_on_publish_ = false;
-    bool rearm_pending_ = false;
 };
 
 class ProbeVisionDetector final : public mosas::ports::IVisionDetector {
@@ -833,9 +815,10 @@ int test_frame_sink_fault_preserves_first_error() {
     return 0;
 }
 
-int test_frame_sink_rearm_advances_command_generation() {
+/** @return 帧输出完成后仍保留本轮发射状态和命令代际时返回 0。 */
+int test_frame_sink_completion_preserves_launch_state() {
     RuntimeFixture fixture(valid_samples());
-    fixture.sink->request_rearm_after_publish();
+    fixture.flight_state->set_launched();
     CHECK(fixture.runtime->start());
     fixture.imu->release_samples(2);
     CHECK(fixture.wait_for_latest_state(1'020'000'000));
@@ -843,13 +826,12 @@ int test_frame_sink_rearm_advances_command_generation() {
     fixture.camera->release_frame();
     CHECK(fixture.sink->wait_for_publish(1s));
 
-    const auto deadline = std::chrono::steady_clock::now() + 1s;
-    while (fixture.command->active_generation() == 0 &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
-    }
-    CHECK(fixture.command->active_generation() == 1);
     fixture.runtime->stop();
+    CHECK(fixture.command->active_generation() == 0);
+    const auto state = fixture.runtime->latest_state();
+    CHECK(state && state->launch.generation == 0);
+    CHECK(state->launch.phase == mosas::domain::LaunchPhase::launched);
+    CHECK(state->launch.transition_time.monotonic_ns == 900'000'000);
     CHECK(fixture.command->commands().empty());
     CHECK(!fixture.runtime->faulted());
     return 0;
@@ -913,7 +895,7 @@ int main() {
     if (test_frame_sink_fault_preserves_first_error() != 0) {
         return 1;
     }
-    if (test_frame_sink_rearm_advances_command_generation() != 0) {
+    if (test_frame_sink_completion_preserves_launch_state() != 0) {
         return 1;
     }
     if (test_cancel_unblocks_sink_and_stop_joins_workers() != 0) {

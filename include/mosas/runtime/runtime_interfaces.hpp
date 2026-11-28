@@ -111,7 +111,12 @@ public:
 class CameraSource {
 public:
     virtual ~CameraSource() = default;
-    /** @brief 初始化相机资源；设备参数由具体适配器持有。 @return 配置状态。 */
+    /**
+     * @brief 初始化或重新建立相机采集会话，清除旧缓存与首帧基准。
+     * @return 配置状态；失败不得沿用旧会话。
+     * @note 初次启动或 match 内录完成、归零成功后调用；capture/prepare 线程须已退出，
+     *       下位机须停止触发。cancel() 后允许 configure() 重开相机，不中断 IMU 源。
+     */
     virtual SourceResult configure() = 0;
 
     /**

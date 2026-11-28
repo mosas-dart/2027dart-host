@@ -1,7 +1,7 @@
 /**
  * @file    local_recording_session.hpp
  * @brief   声明本地视频与遥测共用的记录会话。
- * @details 管理各输出的文件路径、记录窗口和重新准备请求。
+ * @details 管理文件路径和记录窗口；视频与遥测均保存成功后通知运行时整轮复位。
  */
 
 #ifndef MOSAS_OUTPUT_LOCAL_RECORDING_SESSION_HPP
@@ -106,17 +106,19 @@ public:
      * @brief 标记一个 sink 已完成指定代际的起飞窗口。
      * @param sink 完成窗口的视频或遥测 sink。
      * @param generation 已完成的起飞代际。
-     * @note 视频和遥测均完成后才产生一次重新布防请求并释放路径。
+     * @note 视频和遥测均完成后释放路径并产生一次完成通知；本轮后续帧忽略。
+     *       未收到帧的空窗口也可标记完成，计时收尾不依赖相机供数。
      */
     void mark_completed(LocalRecordingSinkKind sink,
                         std::uint64_t generation) noexcept;
 
     /**
-     * @brief 消费一次待处理的重新布防请求。
-     * @return 存在新请求时为 true；每个请求只返回一次。
+     * @brief 线程安全地消费视频与遥测共同保存成功的轮次通知。
+     * @return 完成代际；尚未共同完成或通知已消费时为空，连续录像始终为空。
      */
-    bool take_rearm_request() noexcept;
-    /** @brief 清除窗口协调、路径分配及重新布防状态。 */
+    std::optional<std::uint64_t> take_completed_generation() noexcept;
+
+    /** @brief 为新一轮运行清除窗口完成记录、待消费通知和路径分配状态。 */
     void reset() noexcept;
 
 private:
@@ -138,7 +140,7 @@ private:
     mutable std::mutex mutex_;
     std::array<WindowState, 2> windows_{};
     std::uint8_t completed_sink_mask_ = 0;
-    bool rearm_request_pending_ = false;
+    std::optional<std::uint64_t> completed_generation_;
     std::optional<std::uint64_t> path_generation_;
     std::optional<LocalRecordingPaths> paths_;
 };

@@ -15,6 +15,7 @@ using namespace mosas;
 using namespace std::chrono_literals;
 class FrameRecorder final : public runtime::IVideoRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     bool start() override { return true; }
     void reset() noexcept override {}
     bool record(const runtime::ProcessedFrame& frame) override {

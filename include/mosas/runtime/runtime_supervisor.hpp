@@ -62,7 +62,7 @@ struct RuntimeTiming {
 struct RuntimeSupervisorConfig {
     /** @brief IMU 无有效样本的报警阈值，单位 ms，必须大于 0；仅报错，不停止运行。 */
     int imu_stream_timeout_ms = 500;
-    /** @brief 发射后相机无有效帧的报警阈值，单位 ms，必须大于 0；仅报错。 */
+    /** @brief 发射位输出等待及成功写出后相机无有效帧的报警阈值，单位 ms，必须大于 0；仅报错。 */
     int camera_stream_timeout_ms = 1000;
     domain::CameraIntrinsics camera_intrinsics{1.0, 1.0, 0.0, 0.0};
     domain::Rotation3<domain::DartFrameTag, domain::CameraFrameTag>

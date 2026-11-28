@@ -9,6 +9,7 @@
 #include "imu_pipeline.hpp"
 #include "launch_generation_coordinator.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -75,7 +76,8 @@ int main() {
             return command_sink.try_submit(command);
         });
     CHECK(initial_command_accepted);
-    CHECK(generation_coordinator.advance(command_sink) == 1);
+    generation_coordinator.reset(command_sink, 1);
+    CHECK(generation_coordinator.current() == 1);
     CHECK(command_sink.active_generation() == 1);
     CHECK(command_sink.drain_pending().empty());
     const bool stale_command_accepted =
@@ -159,6 +161,17 @@ int main() {
         runtime::ImuPipelineCallbacks launch_callbacks;
         launch_callbacks.stop_requested = [&] { return stop_requested.load(); };
         std::vector<domain::ImuKinematicSample> recorded;
+        std::vector<std::string> state_logs;
+        launch_callbacks.log = [&](const std::string& message) {
+            std::lock_guard<std::mutex> lock(fault_mutex);
+            state_logs.push_back(message);
+        };
+        const auto log_count = [&](const std::string& text) {
+            std::lock_guard<std::mutex> lock(fault_mutex);
+            return std::count_if(state_logs.begin(), state_logs.end(), [&](const auto& message) {
+                return message.find(text) != std::string::npos;
+            });
+        };
         launch_callbacks.try_record_sample = [&](const domain::ImuKinematicSample& sample) {
             std::lock_guard<std::mutex> lock(fault_mutex);
             recorded.push_back(sample);
@@ -198,6 +211,26 @@ int main() {
         delayed.debug.yaw_overload_g = 0.2;
         context.emit_time_ns = 0; // 与设备时间不同原点；不应参与发射延时计算。
         CHECK(guidance::CommandOutputMapper(delayed).map({}, context).command.valid);
+        CHECK(log_count("等待 IMU 静止初始化") == 1);
+        CHECK(log_count("IMU 静止初始化完成") == 1);
+        CHECK(log_count("发射确认:") == 1);
+
+        // 显式切代必须清除去重状态，且不等待相机重新初始化。
+        const auto next_generation = generation_coordinator.current() + 1;
+        generation_coordinator.reset(command_sink, next_generation);
+        for (auto sample : samples) {
+            sample.imu_index += static_cast<std::uint32_t>(samples.size());
+            input->push(sample);
+        }
+        {
+            std::unique_lock<std::mutex> lock(fault_mutex);
+            CHECK(fault_condition.wait_for(lock, 1s, [&] { return recorded.size() == 2 * samples.size(); }));
+        }
+        CHECK(launch_pipeline.latest_state()->launch.generation == next_generation);
+        CHECK(launch_pipeline.latest_state()->launch.phase == domain::LaunchPhase::launched);
+        CHECK(log_count("等待 IMU 静止初始化") == 2);
+        CHECK(log_count("IMU 静止初始化完成") == 2);
+        CHECK(log_count("发射确认:") == 2);
         stop_requested = true;
         launch_pipeline.cancel_source();
         launch_pipeline.join_worker();

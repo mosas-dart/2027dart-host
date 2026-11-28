@@ -50,5 +50,7 @@ private:
     const std::int64_t budget_;
     std::optional<dart_sim_transport::Message> pending_;
     std::atomic<std::uint64_t> sync_timeouts_{0};
+    std::atomic<bool> capture_cancelled_{false};
+    bool configured_ = false;
 };
 } // namespace mosas::adapters

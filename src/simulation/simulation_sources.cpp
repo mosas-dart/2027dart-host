@@ -15,11 +15,18 @@ void SimulationImuSource::stop()noexcept{session_->stop();}
 void SimulationImuSource::cancel()noexcept{session_->cancel();}
 runtime::ImuSourceDiagnostics SimulationImuSource::diagnostics()const noexcept{return session_->imu_diagnostics();}
 SimulationCameraSource::SimulationCameraSource(std::shared_ptr<SimulationSession> session,std::int64_t budget):session_(std::move(session)),budget_(budget){if(budget<=0)throw std::invalid_argument("nonpositive simulation sync budget");}
-runtime::SourceResult SimulationCameraSource::configure(){return status(*session_);}
+runtime::SourceResult SimulationCameraSource::configure(){
+    pending_.reset();
+    if(configured_)session_->take_image(); // 重布防时不重新交付上一轮尚未消费的图像。
+    configured_=true;
+    capture_cancelled_.store(false,std::memory_order_release);
+    return status(*session_);
+}
 runtime::SourceResult SimulationCameraSource::capture(runtime::CameraFrame* frame){
     if(!frame)return {runtime::SourceStatus::fatal,"null camera frame"};
     auto deadline=std::chrono::steady_clock::now()+100ms;
     do{
+        if(capture_cancelled_.load(std::memory_order_acquire))return {runtime::SourceStatus::cancelled,{}};
         auto current=status(*session_);if(current.status!=runtime::SourceStatus::ok){pending_.reset();return current;}
         if(auto newest=session_->take_image())pending_=std::move(newest);
         if(pending_){
@@ -49,6 +56,6 @@ runtime::SourceResult SimulationCameraSource::prepare(runtime::CameraFrame* fram
     if(!vision::assign_bgr8_mat(&frame->image,std::move(bgr)))return {runtime::SourceStatus::fatal,"BGR conversion failed"};
     return {runtime::SourceStatus::ok,{}};
 }
-void SimulationCameraSource::cancel()noexcept{session_->cancel();}
+void SimulationCameraSource::cancel()noexcept{capture_cancelled_.store(true,std::memory_order_release);}
 void SimulationCameraSource::stop()noexcept{session_->stop();pending_.reset();}
 } // namespace mosas::adapters

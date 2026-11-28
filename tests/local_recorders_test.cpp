@@ -206,11 +206,117 @@ int device_time_imu_csv_without_camera() {
     return 0;
 }
 
+/** @return QVGA/VGA/SVGA 窗口缓存按 BGR 字节计量，录像保持原生尺寸和帧率时为 0。 */
+int native_resolution_recording() {
+    using namespace mosas;
+    for (const auto& size : {cv::Size(320, 240), cv::Size(640, 480), cv::Size(800, 600)}) {
+        TemporaryDirectory temporary_directory;
+        auto config = make_config(temporary_directory.path() / "native.avi",
+                                  output::LocalRecordingMode::launch_window);
+        config.width = size.width;
+        config.height = size.height;
+        config.fps = 120;
+        config.max_buffer_bytes = 800 * 600 * 3;
+        auto session = std::make_shared<output::LocalRecordingSession>(config);
+        CHECK(session->max_window_frame_count() == (size.width == 320 ? 6 : 1));
+        output::LocalVideoRecorderOptions options;
+        options.draw_visualization = true;
+        output::LocalVideoRecorder video(session, options);
+        CHECK(video.start());
+        auto frame = make_frame(1, 100, 100, 1);
+        const std::size_t frame_bytes = size.area() * 3;
+        auto pixels = std::make_shared<std::vector<std::uint8_t>>(frame_bytes, 30);
+        frame.frame.image = {pixels, pixels->data(), pixels->size(), size.width,
+                             size.height, static_cast<std::size_t>(size.width * 3),
+                             domain::PixelFormat::bgr8};
+        CHECK(video.record(frame));
+        CHECK(video.buffered_frame_count() == 1);
+        CHECK(video.buffered_pixel_bytes() == frame_bytes);
+        CHECK((*pixels)[0] == 30 && (*pixels)[frame_bytes - 1] == 30);
+        video.stop();
+        CHECK(video.last_error().empty());
+        CHECK(video.buffered_pixel_bytes() == 0);
+        const auto videos = find_extension(temporary_directory.path(), ".avi");
+        CHECK(videos.size() == 1);
+        cv::VideoCapture capture(videos.front().string());
+        CHECK_NEAR(capture.get(cv::CAP_PROP_FPS), 120.0, 1e-6);
+        cv::Mat decoded;
+        CHECK(capture.read(decoded));
+        CHECK(decoded.size() == size);
+        CHECK(!capture.read(decoded));
+    }
+    return 0;
+}
+/** @return 视频保存失败，即使 CSV 成功完成也不能产生复位通知时为 0。 */
+int failed_window_does_not_notify() {
+    using namespace mosas;
+    TemporaryDirectory directory;
+    auto session = std::make_shared<output::LocalRecordingSession>(
+        make_config(directory.path() / "failed-window.avi", output::LocalRecordingMode::launch_window));
+    output::LocalVideoRecorder video(session);
+    output::TelemetryCsvRecorder telemetry(session);
+    CHECK(video.start() && telemetry.start());
+    const auto first = make_frame(1, 100, 100, 0);
+    CHECK(video.record(first) && telemetry.record(first));
+    const auto paths = session->paths_for_generation(0);
+    std::filesystem::create_directories(paths.video); // 同名目录使 AVI 写入明确失败。
+    CHECK(!video.finish_window(0));
+    CHECK(!video.last_error().empty());
+    CHECK(telemetry.finish_window(0));
+    CHECK(!session->take_completed_generation());
+    video.stop();
+    telemetry.stop();
+    CHECK(read_lines(paths.telemetry_csv).size() == 2);
+    CHECK(!session->take_completed_generation());
+    return 0;
+}
+
+/** @return 同一组 writer 连续完成两轮并产生独立配对文件，且仅共同保存成功才通知时为 0。 */
+int two_complete_windows() {
+    using namespace mosas;
+    TemporaryDirectory directory;
+    auto session = std::make_shared<output::LocalRecordingSession>(
+        make_config(directory.path() / "two-rounds.avi", output::LocalRecordingMode::launch_window));
+    std::uint64_t active_generation = 0;
+    runtime::OutputDispatcherCallbacks callbacks;
+    callbacks.active_generation = [&] { return active_generation; };
+    runtime::OutputDispatcher dispatcher(
+        std::make_unique<output::LocalVideoRecorder>(session),
+        std::make_unique<output::TelemetryCsvRecorder>(session),
+        nullptr, nullptr, 4, std::move(callbacks));
+    dispatcher.reset();
+    dispatcher.start();
+    for (std::uint64_t generation = 0; generation < 2; ++generation) {
+        active_generation = generation;
+        if (generation != 0) dispatcher.resume_frame_workers();
+        CHECK(dispatcher.enqueue(make_frame(10 + generation, 100, 100, generation)));
+        CHECK(dispatcher.enqueue(make_frame(20 + generation, 110, 100, generation)));
+        // 不提供窗口结束帧：关闭队列后须先排空两帧，再分别保存完整窗口。
+        dispatcher.finish_recording_window(generation);
+        dispatcher.join();
+        CHECK(session->take_completed_generation() == generation);
+        CHECK(!session->take_completed_generation());
+    }
+    CHECK(dispatcher.stop_sink().empty());
+    const auto videos = find_extension(directory.path(), ".avi");
+    const auto csvs = find_extension(directory.path(), ".csv");
+    CHECK(videos.size() == 2 && csvs.size() == 2);
+    for (const auto& path : videos) {
+        CHECK(count_video_frames(path) == 2);
+        auto csv = path;
+        csv.replace_extension(".csv");
+        CHECK(read_lines(csv).size() == 3);
+    }
+    return 0;
+}
 }  // namespace
 
 int main() {
     using namespace mosas;
     CHECK(device_time_imu_csv_without_camera() == 0);
+    CHECK(native_resolution_recording() == 0);
+    CHECK(two_complete_windows() == 0);
+    CHECK(failed_window_does_not_notify() == 0);
 
     {
         TemporaryDirectory temporary_directory;
@@ -282,10 +388,13 @@ int main() {
         CHECK(video.record(second));
         CHECK(telemetry.record(second));
         CHECK(video.record(end));
-        CHECK(!video.take_rearm_request());
         CHECK(telemetry.record(end));
-        CHECK(telemetry.take_rearm_request());
-        CHECK(!video.take_rearm_request());
+        // 保存完成后，同一轮后续帧不再打开窗口或生成新文件。
+        const auto later = make_frame(204, 200, 100, 7);
+        CHECK(video.record(later));
+        CHECK(telemetry.record(later));
+        CHECK(video.buffered_frame_count() == 0);
+        CHECK(video.buffered_pixel_bytes() == 0);
         video.stop();
         telemetry.stop();
         CHECK(video.last_error().empty());
@@ -324,8 +433,6 @@ int main() {
         CHECK(telemetry.record(second));
         video.stop();
         telemetry.stop();
-        CHECK(!video.take_rearm_request());
-        CHECK(!telemetry.take_rearm_request());
         CHECK(video.last_error().empty());
         CHECK(telemetry.last_error().empty());
         const auto videos = find_extension(temporary_directory.path(), ".avi");
@@ -334,6 +441,7 @@ int main() {
         CHECK(csv_files.size() == 1);
         CHECK(count_video_frames(videos[0]) == 2);
         CHECK(read_lines(csv_files[0]).size() == 3);
+        CHECK(!session->take_completed_generation()); // 停止时保存部分窗口不触发整轮复位。
     }
 
     // 内录旋转私有副本，检测框跟随旋转；主链路图像及检测坐标不能被修改。
@@ -341,17 +449,17 @@ int main() {
         TemporaryDirectory temporary_directory;
         auto config = make_config(temporary_directory.path() / "rotated.avi",
                                   output::LocalRecordingMode::continuous);
-        config.width = 640;
-        config.height = 480;
+        config.width = 800;
+        config.height = 600;
         auto session = std::make_shared<output::LocalRecordingSession>(config);
         output::LocalVideoRecorderOptions options;
         options.draw_visualization = visualization;
         output::LocalVideoRecorder video(session, options);
         auto frame = make_frame(1, 100);
-        auto pixels = std::make_shared<std::vector<std::uint8_t>>(640*480*3, 0);
-        std::fill(pixels->begin(), pixels->begin() + 640*240*3, 240);
-        frame.frame.image = {pixels, pixels->data(), pixels->size(), 640, 480,
-                             640*3, domain::PixelFormat::bgr8};
+        auto pixels = std::make_shared<std::vector<std::uint8_t>>(800*600*3, 0);
+        std::fill(pixels->begin(), pixels->begin() + 800*300*3, 240);
+        frame.frame.image = {pixels, pixels->data(), pixels->size(), 800, 600,
+                             800*3, domain::PixelFormat::bgr8};
         frame.vision_detection.observation.valid = true;
         frame.vision_detection.observation.center = {40, 40};
         frame.vision_detection.diagnostics.bounding_box = {30, 30, 20, 20};
@@ -369,13 +477,14 @@ int main() {
         cv::VideoCapture capture(videos.front().string());
         cv::Mat decoded;
         CHECK(capture.read(decoded));
-        CHECK(decoded.at<cv::Vec3b>(220, 600)[0] < 20);
-        CHECK(decoded.at<cv::Vec3b>(400, 600)[0] > 220);
+        CHECK(decoded.cols == 800 && decoded.rows == 600);
+        CHECK(decoded.at<cv::Vec3b>(220, 760)[0] < 20);
+        CHECK(decoded.at<cv::Vec3b>(500, 760)[0] > 220);
         if (visualization) {
-            // 原框 [30,50) 翻转为 [590,610)，应位于右下角，蓝色占优。
-            const auto box = decoded.at<cv::Vec3b>(439, 590);
+            // 原框 [30,50) 翻转为 [750,770)，应位于右下角，蓝色占优。
+            const auto box = decoded.at<cv::Vec3b>(559, 750);
             CHECK(box[0] > box[1] + 30 && box[0] > box[2] + 30);
-            const auto roi = decoded.at<cv::Vec3b>(439, 580);
+            const auto roi = decoded.at<cv::Vec3b>(559, 740);
             CHECK(roi[2] > roi[0] + 30 && roi[2] > roi[1] + 30);
         }
     }

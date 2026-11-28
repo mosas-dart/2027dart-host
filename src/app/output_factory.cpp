@@ -59,6 +59,12 @@ runtime::RuntimeOutputPorts make_runtime_output_ports(
                 output::kMatchRecordingMemoryLimitBytes;
             auto session = std::make_shared<output::LocalRecordingSession>(
                 std::move(recorder_config));
+            if (config.output.mode == output::OutputMode::match) {
+                outputs.recording_window_duration_ns = session->config().window_duration_ns;
+                outputs.take_completed_recording = [session] {
+                    return session->take_completed_generation();
+                };
+            }
             output::LocalVideoRecorderOptions video_options;
             video_options.draw_visualization = config.output.draw_visualization;
             outputs.video = std::make_unique<output::LocalVideoRecorder>(

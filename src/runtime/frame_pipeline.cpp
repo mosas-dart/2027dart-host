@@ -44,6 +44,8 @@ SourceResult FramePipeline::configure_source() {
 
 void FramePipeline::reset() noexcept {
     received_frame_count_.store(0, std::memory_order_release);
+    next_frame_id_ = 0;
+    paused_.store(false, std::memory_order_release);
     capture_queue_.reset();
     processor_.reset_algorithms();
 }
@@ -52,8 +54,27 @@ void FramePipeline::start_workers() {
     if (capture_thread_.joinable() || processing_thread_.joinable()) {
         throw std::logic_error("frame pipeline workers are already running");
     }
+    paused_.store(false, std::memory_order_release);
     capture_thread_ = std::thread(&FramePipeline::capture_worker, this);
     processing_thread_ = std::thread(&FramePipeline::processing_worker, this);
+}
+
+void FramePipeline::pause_for_rearm() noexcept {
+    paused_.store(true, std::memory_order_release);
+    cancel_source();
+    close_queue();
+    join_capture_worker();
+    join_processing_worker();
+}
+
+SourceResult FramePipeline::rearm_source() {
+    const auto result = configure_source();
+    if (result.status == SourceStatus::ok) {
+        // 生产者与消费者均已退出，旧帧及上一轮设备时间基准不能跨轮。
+        capture_queue_.reset();
+        processor_.reset_algorithms();
+    }
+    return result;
 }
 
 void FramePipeline::cancel_source() noexcept {
@@ -157,11 +178,11 @@ void FramePipeline::report_fault(std::string message) noexcept {
 
 void FramePipeline::capture_worker() noexcept {
     try {
-        std::uint64_t next_frame_id = 0;
-        while (!callbacks_.stop_requested()) {
+        while (!callbacks_.stop_requested() && !paused_.load(std::memory_order_acquire)) {
             CameraFrame frame{};
             const auto capture_started = std::chrono::steady_clock::now();
             const SourceResult source_result = camera_source_->capture(&frame);
+            if (callbacks_.stop_requested() || paused_.load(std::memory_order_acquire)) return;
             switch (source_result.status) {
                 case SourceStatus::ok:
                     break;
@@ -194,7 +215,7 @@ void FramePipeline::capture_worker() noexcept {
                 return;
             }
             received_frame_count_.fetch_add(1, std::memory_order_release);
-            frame.source_frame_id = next_frame_id++;
+            frame.source_frame_id = next_frame_id_++;
 
             capture_fps_meter_.record();
             record_timing(TimingStage::capture,
@@ -230,7 +251,7 @@ void FramePipeline::processing_worker() noexcept {
             record_timing(TimingStage::capture_queue_delay,
                           dequeued_at - queued_frame.enqueued_at);
 
-            if (callbacks_.stop_requested()) {
+            if (callbacks_.stop_requested() || paused_.load(std::memory_order_acquire)) {
                 break;
             }
             if (!processor_.process(std::move(queued_frame.frame),

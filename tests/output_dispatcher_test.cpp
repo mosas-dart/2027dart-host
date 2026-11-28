@@ -16,6 +16,7 @@ namespace {
 
 class FakeVideoRecorder final : public mosas::runtime::IVideoRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     struct Published {
         std::uint64_t frame_id = 0;
         std::uint64_t generation = 0;
@@ -35,7 +36,6 @@ public:
     void reset() noexcept override {
         std::lock_guard<std::mutex> lock(mutex_);
         ++reset_count_;
-        rearm_pending_ = false;
         cancelled_ = false;
     }
 
@@ -50,22 +50,11 @@ public:
         published_.push_back({frame.frame.source_frame_id,
                                frame.flight_state.launch.generation,
                                frame.overlay.processing_fps});
-        if (request_rearm_once_) {
-            request_rearm_once_ = false;
-            rearm_pending_ = true;
-        }
         if (fail_record_) {
             last_error_ = "injected record failure";
         }
         condition_.notify_all();
         return !fail_record_;
-    }
-
-    bool take_rearm_request() noexcept override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const bool pending = rearm_pending_;
-        rearm_pending_ = false;
-        return pending;
     }
 
     void cancel() noexcept override {
@@ -83,11 +72,6 @@ public:
     std::string last_error() const override {
         std::lock_guard<std::mutex> lock(mutex_);
         return last_error_;
-    }
-
-    void request_rearm_once() noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        request_rearm_once_ = true;
     }
 
     bool wait_for_published(std::size_t count) {
@@ -140,8 +124,6 @@ private:
     std::size_t reset_count_ = 0;
     std::size_t cancel_count_ = 0;
     std::size_t stop_count_ = 0;
-    bool request_rearm_once_ = false;
-    bool rearm_pending_ = false;
     bool record_entered_ = false;
     bool record_released_ = false;
     bool cancelled_ = false;
@@ -199,7 +181,6 @@ int main() {
 
     std::atomic<bool> stop_requested{false};
     std::atomic<std::uint64_t> active_generation{0};
-    std::atomic<std::size_t> rearm_count{0};
     std::atomic<std::size_t> published_count{0};
     std::mutex error_mutex;
     std::condition_variable error_condition;
@@ -210,7 +191,6 @@ int main() {
     auto* video_control = video.get();
     auto imu = std::make_unique<FakeImuRecorder>();
     auto* imu_control = imu.get();
-    video_control->request_rearm_once();
     runtime::OutputDispatcherCallbacks callbacks;
     callbacks.stop_requested = [&] { return stop_requested.load(); };
     callbacks.active_generation = [&] { return active_generation.load(); };
@@ -221,10 +201,6 @@ int main() {
         timing_stages.push_back(stage);
     };
     callbacks.record_published_frame = [&] { ++published_count; };
-    callbacks.request_rearm = [&] {
-        ++active_generation;
-        ++rearm_count;
-    };
     callbacks.report_fault = [](std::string) {};
 
     runtime::OutputDispatcher dispatcher(
@@ -239,16 +215,10 @@ int main() {
     CHECK(imu_control->accepted_count() == 1);
     CHECK(dispatcher.enqueue(make_frame(1, 0)));
     CHECK(video_control->wait_for_published(1));
-    const auto rearm_deadline = std::chrono::steady_clock::now() + 1s;
-    while (rearm_count.load() == 0 &&
-           std::chrono::steady_clock::now() < rearm_deadline) {
-        std::this_thread::yield();
-    }
-    CHECK(rearm_count.load() == 1);
-    CHECK(active_generation.load() == 1);
+    CHECK(active_generation.load() == 0);
 
-    CHECK(dispatcher.enqueue(make_frame(2, 0)));
-    CHECK(dispatcher.enqueue(make_frame(3, 1)));
+    CHECK(dispatcher.enqueue(make_frame(2, 1)));
+    CHECK(dispatcher.enqueue(make_frame(3, 0)));
     CHECK(video_control->wait_for_published(2));
     auto published = video_control->published();
     CHECK(published.size() == 2);
@@ -256,8 +226,7 @@ int main() {
     CHECK(published[0].generation == 0);
     CHECK_NEAR(published[0].processing_fps, 42.0, 1e-12);
     CHECK(published[1].frame_id == 3);
-    CHECK(published[1].generation == 1);
-    CHECK(published_count.load() == 2);
+    CHECK(published[1].generation == 0);
 
     dispatcher.cancel();
     CHECK(imu_control->cancel_count() == 0);
@@ -265,6 +234,8 @@ int main() {
     dispatcher.close_queue();
     dispatcher.join();
     CHECK(dispatcher.stop_sink().empty());
+    CHECK(published_count.load() == 2);
+    CHECK(active_generation.load() == 0);
     CHECK(video_control->cancel_count() >= 1);
     CHECK(video_control->stop_count() == 1);
     CHECK(imu_control->cancel_count() == 1);

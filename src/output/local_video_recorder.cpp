@@ -519,6 +519,17 @@ bool LocalVideoRecorder::record(const runtime::ProcessedFrame& frame) {
     return false;
 }
 
+bool LocalVideoRecorder::finish_window(std::uint64_t generation) {
+    if (cancelled_.load(std::memory_order_acquire)) return true;
+    if (failed_) return false;
+    if (session_->config().mode == LocalRecordingMode::continuous) return true;
+    if (!launch_window_active_) {
+        session_->mark_completed(LocalRecordingSinkKind::video, generation);
+        return true;
+    }
+    return persist_buffered_window(true);
+}
+
 bool LocalVideoRecorder::record_continuous(
     const runtime::ProcessedFrame& frame) {
     if ((recording_writer_ == nullptr || !recording_writer_->is_open()) &&
@@ -857,10 +868,6 @@ void LocalVideoRecorder::release_recording() noexcept {
     if (recording_writer_ != nullptr) {
         recording_writer_->close();
     }
-}
-
-bool LocalVideoRecorder::take_rearm_request() noexcept {
-    return session_ != nullptr && session_->take_rearm_request();
 }
 
 void LocalVideoRecorder::cancel() noexcept {

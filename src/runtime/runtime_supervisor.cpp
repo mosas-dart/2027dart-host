@@ -18,6 +18,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -65,6 +66,7 @@ private:
     void record_timing(OutputDispatchTimingStage stage,
                        std::chrono::steady_clock::duration duration) noexcept;
     void watchdog_loop() noexcept;
+    void recording_round_loop() noexcept;
     void report_stream_error(const std::string& message);
     void log(const std::string& message);
     void set_error(const std::string& message);
@@ -80,7 +82,10 @@ private:
     RuntimeSupervisorConfig config_;
     bool output_bound_ = false;
     std::unique_ptr<IAsyncLogger> logger_;
+    std::function<std::optional<std::uint64_t>()> take_completed_recording_;
+    std::int64_t recording_window_duration_ns_ = 0;
     std::atomic<bool> logger_running_{false};
+    std::atomic<bool> round_resetting_{false};
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> running_{false};
@@ -92,6 +97,7 @@ private:
     std::atomic<std::uint32_t> active_cancel_calls_{0};
     mutable std::mutex lifecycle_mutex_;
     std::thread watchdog_thread_;
+    std::thread recording_round_thread_;
     std::mutex watchdog_mutex_;
     std::condition_variable watchdog_condition_;
 
@@ -125,7 +131,9 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     : command_sink_(std::move(command_sink)),
       monotonic_clock_(std::move(dependencies.monotonic_clock)),
       config_(config),
-      logger_(std::move(output_ports.logger)) {
+      logger_(std::move(output_ports.logger)),
+      take_completed_recording_(std::move(output_ports.take_completed_recording)),
+      recording_window_duration_ns_(output_ports.recording_window_duration_ns) {
     generation_coordinator_ = std::make_unique<LaunchGenerationCoordinator>();
 
     OutputDispatcherCallbacks callbacks;
@@ -142,9 +150,6 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
             record_timing(stage, duration);
         };
     callbacks.record_published_frame = [this] { output_fps_meter_.record(); };
-    callbacks.request_rearm = [this] {
-        generation_coordinator_->advance(*command_sink_);
-    };
     callbacks.report_fault = [this](std::string message) {
         set_fault(message);
     };
@@ -163,6 +168,7 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     imu_callbacks.report_fault = [this](std::string message) {
         set_fault(message);
     };
+    imu_callbacks.log = [this](const std::string& message) { log(message); };
 
     hard_sync_engine_ = std::move(dependencies.hard_sync_engine);
     imu_pipeline_ = std::make_unique<ImuPipeline>(
@@ -173,7 +179,11 @@ RuntimeSupervisor::Impl::Impl(std::unique_ptr<ImuSource> imu_source,
     if (command_sink_ && monotonic_clock_ && dependencies.command_mapper) {
         CommandOutputBinding binding;
         binding.mapper = std::move(dependencies.command_mapper);
-        binding.latest_state = [this] { return imu_pipeline_->latest_state(); };
+        binding.latest_state = [this]() -> std::optional<domain::FlightStateSnapshot> {
+            // 窗口到时即归零，保存及重新布防期间任何旧请求都只能映射为全零输出。
+            if (round_resetting_.load(std::memory_order_acquire)) return std::nullopt;
+            return imu_pipeline_->latest_state();
+        };
         binding.now_ns = [this] { return monotonic_clock_->now_ns(); };
         binding.output_enabled = [this] { return !stop_requested_.load() && !faulted_.load(); };
         output_bound_ = command_sink_->bind_output(std::move(binding));
@@ -223,6 +233,10 @@ bool RuntimeSupervisor::Impl::start() {
         set_error("stream watchdog timeouts must be positive");
         return false;
     }
+    if (take_completed_recording_ && recording_window_duration_ns_ <= 0) {
+        set_error("recording window duration must be positive");
+        return false;
+    }
     if (!validate_dependencies()) {
         set_error("runtime dependencies are incomplete");
         return false;
@@ -234,6 +248,7 @@ bool RuntimeSupervisor::Impl::start() {
     running_.store(false);
     fault_initiated_.store(false);
     faulted_.store(false);
+    round_resetting_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(error_mutex_);
         last_error_.clear();
@@ -300,6 +315,9 @@ bool RuntimeSupervisor::Impl::start() {
         imu_pipeline_->start_worker();
         frame_pipeline_->start_workers();
         watchdog_thread_ = std::thread(&RuntimeSupervisor::Impl::watchdog_loop, this);
+        if (take_completed_recording_) {
+            recording_round_thread_ = std::thread(&RuntimeSupervisor::Impl::recording_round_loop, this);
+        }
     } catch (const std::exception& exception) {
         set_fault(exception.what());
         stop_locked();
@@ -358,6 +376,10 @@ void RuntimeSupervisor::Impl::stop_locked() noexcept {
         std::this_thread::yield();
     }
 
+    // 轮次维护也会回收/重启相机 worker，先等待它退出，避免并发 join。
+    if (recording_round_thread_.joinable()) {
+        recording_round_thread_.join();
+    }
     if (watchdog_thread_.joinable()) {
         watchdog_thread_.join();
     }
@@ -452,7 +474,8 @@ void RuntimeSupervisor::Impl::cancel_sources() noexcept {
 /**
  * @brief 独立监测有效输入的累计进度，源阻塞时仍能报告断流。
  * @note 使用主机 steady_clock，仅作诊断，不检查传感器时间或改变控制状态。
- *       相机只在当前代际已发射时布防；每段断流只报警一次，供数恢复后允许再次报警。
+ *       设备相机在当前代际发射位成功写出后布防；仿真无此硬触发握手。
+ *       输出等待及每段断流只报警一次，供数恢复后允许再次报警。
  *       轮询间隔不超过 50 ms 或较小阈值的四分之一（至少 1 ms），不是硬实时保证。
  */
 void RuntimeSupervisor::Impl::watchdog_loop() noexcept {
@@ -469,9 +492,13 @@ void RuntimeSupervisor::Impl::watchdog_loop() noexcept {
             1, 50));
         StreamProgress imu{imu_pipeline_->received_sample_count(), Clock::now()};
         StreamProgress camera{frame_pipeline_->received_frame_count(), Clock::now()};
+        std::optional<std::uint64_t> launch_generation;
         std::optional<std::uint64_t> camera_generation;
+        auto launch_observed_at = Clock::now();
+        bool send_timeout_reported = false;
         const auto check = [this](StreamProgress& stream, std::uint64_t count,
-                                  Clock::time_point now, int timeout_ms, const char* name) {
+                                  Clock::time_point now, int timeout_ms, const char* name,
+                                  const std::string& details) {
             if (count != stream.count) {
                 stream.count = count;
                 stream.last_progress = now;
@@ -483,24 +510,55 @@ void RuntimeSupervisor::Impl::watchdog_loop() noexcept {
                 stream.reported = true;
                 const auto elapsed = std::chrono::duration_cast<Milliseconds>(now - stream.last_progress).count();
                 report_stream_error(std::string(name) + " 数据断流: 已连续 " +
-                    std::to_string(elapsed) + " ms 未收到有效数据（仅报错，继续运行）");
+                    std::to_string(elapsed) + " ms 未收到有效数据" + details + "（仅报错，继续运行）");
             }
         };
         while (!stop_requested_.load()) {
             const auto now = Clock::now();
             check(imu, imu_pipeline_->received_sample_count(), now,
-                  config_.imu_stream_timeout_ms, "IMU");
+                  config_.imu_stream_timeout_ms, "IMU", {});
             const auto state = imu_pipeline_->latest_state();
             const auto generation = generation_coordinator_->current();
-            if (state && state->launch.generation == generation &&
+            if (!round_resetting_.load(std::memory_order_acquire) &&
+                state && state->launch.generation == generation &&
                 state->launch.phase == domain::LaunchPhase::launched) {
-                if (camera_generation != generation) {
-                    camera_generation = generation;
-                    camera = {frame_pipeline_->received_frame_count(), now};
+                if (launch_generation != generation) {
+                    launch_generation = generation;
+                    launch_observed_at = now;
+                    send_timeout_reported = false;
+                    camera_generation.reset();
                 }
-                check(camera, frame_pipeline_->received_frame_count(), now,
-                      config_.camera_stream_timeout_ms, "相机");
+                if (!camera_generation) {
+                    const auto emitted = command_sink_->latest_emission();
+                    // 写入成功只证明本地串口交付，不冒充下位机接收确认；无效视觉命令也可携带发射位。
+                    const bool launch_written = emitted &&
+                        emitted->disposition == domain::CommandEmissionDisposition::serial_written &&
+                        emitted->mapping.command.generation == generation &&
+                        emitted->mapping.command.launched;
+                    if (launch_written || state->time.source_domain == domain::ClockDomain::simulation) {
+                        camera_generation = generation;
+                        camera = {frame_pipeline_->received_frame_count(), now};
+                        if (send_timeout_reported) {
+                            log("发射位输出已恢复；开始等待相机帧（本地写入成功不代表下位机已接收）");
+                        }
+                    } else if (!send_timeout_reported &&
+                               now - launch_observed_at >= Milliseconds(config_.camera_stream_timeout_ms)) {
+                        send_timeout_reported = true;
+                        report_stream_error("发射位输出超时: 尚未观察到当前代际 launch=1 成功写入串口；"
+                                            "相机仍等待下位机触发（仅报错，继续运行）");
+                    }
+                }
+                if (camera_generation) {
+                    const auto trigger = state->imu_sample.last_trig_seq;
+                    const auto details = state->time.source_domain == domain::ClockDomain::simulation
+                        ? std::string{} : "; last_trig_seq=" + std::to_string(trigger) +
+                            (trigger == 0 ? "，计数为 0（初始值或回绕），不能单独判断是否已触发"
+                                          : "，下位机已报告触发但相机无有效帧");
+                    check(camera, frame_pipeline_->received_frame_count(), now,
+                          config_.camera_stream_timeout_ms, "相机", details);
+                }
             } else {
+                launch_generation.reset();
                 camera_generation.reset();
             }
             std::unique_lock<std::mutex> lock(watchdog_mutex_);
@@ -512,6 +570,90 @@ void RuntimeSupervisor::Impl::watchdog_loop() noexcept {
         report_stream_error(std::string("stream watchdog failed: ") + exception.what());
     } catch (...) {
         report_stream_error("unknown exception in stream watchdog");
+    }
+}
+
+/**
+ * @brief 按 IMU 时间在窗口到时归零，待双 sink 保存及归零写入成功后重建相机并切代。
+ * @note 计时不依赖相机或编码进度；保存和相机重配不阻塞 IMU 或断流看门狗。
+ */
+void RuntimeSupervisor::Impl::recording_round_loop() noexcept {
+    using namespace std::chrono_literals;
+    const auto wait = [this] {
+        std::unique_lock<std::mutex> lock(watchdog_mutex_);
+        watchdog_condition_.wait_for(lock, 10ms, [this] { return stop_requested_.load(); });
+    };
+    try {
+        while (!stop_requested_.load()) {
+            const auto state = imu_pipeline_->latest_state();
+            if (!state || state->launch.generation != generation_coordinator_->current() ||
+                state->launch.phase != domain::LaunchPhase::launched ||
+                state->time.monotonic_ns - state->launch.transition_time.monotonic_ns <
+                    recording_window_duration_ns_) {
+                wait();
+                continue;
+            }
+            const auto generation = state->launch.generation;
+            const auto previous = command_sink_->latest_emission();
+            const auto previous_attempt = previous ? previous->attempt_id : 0;
+            round_resetting_.store(true, std::memory_order_release);
+            if (!command_sink_->try_submit(detail::make_neutral_command(
+                    state->time, generation, false, false))) {
+                set_fault("内录计时结束后提交归零命令失败");
+                return;
+            }
+            log("内录计时结束，已请求归零，正在保存视频与 CSV: generation=" + std::to_string(generation));
+            const auto started = std::chrono::steady_clock::now();
+            frame_pipeline_->pause_for_rearm();
+            if (stop_requested_.load()) return;
+            output_dispatcher_->finish_recording_window(generation);
+
+            bool reported = false;
+            bool saved = false;
+            bool zero_written = false;
+            while (!stop_requested_.load()) {
+                const auto completed = take_completed_recording_();
+                saved = saved || (completed && *completed == generation);
+                const auto emitted = command_sink_->latest_emission();
+                zero_written = zero_written ||
+                    (emitted && emitted->attempt_id > previous_attempt &&
+                     emitted->mapping.command.generation == generation &&
+                     !emitted->mapping.command.launched && !emitted->mapping.command.target_found &&
+                     emitted->mapping.command.overload_g.y == 0 && emitted->mapping.command.overload_g.z == 0 &&
+                     (emitted->disposition == domain::CommandEmissionDisposition::serial_written ||
+                      (state->time.source_domain == domain::ClockDomain::simulation &&
+                       emitted->disposition == domain::CommandEmissionDisposition::transport_accepted)));
+                if (saved && zero_written) break;
+                if (!zero_written && !reported && std::chrono::steady_clock::now() - started >=
+                        std::chrono::milliseconds(config_.camera_stream_timeout_ms)) {
+                    reported = true;
+                    report_stream_error("内录计时结束后发射位归零输出超时；保持零输出，等待保存及成功写出后再重新布防");
+                }
+                wait();
+            }
+            if (stop_requested_.load()) return;
+            const auto configured = frame_pipeline_->rearm_source();
+            if (stop_requested_.load()) {
+                frame_pipeline_->cancel_source();
+                return;
+            }
+            if (configured.status != SourceStatus::ok) {
+                set_fault(detail::format_source_error("camera source", "rearm", configured));
+                return;
+            }
+            if (!generation_coordinator_->advance(*command_sink_, generation)) {
+                throw std::logic_error("recording generation changed during rearm");
+            }
+            output_dispatcher_->resume_frame_workers();
+            frame_pipeline_->start_workers();
+            round_resetting_.store(false, std::memory_order_release);
+            log("内录完成，已切入下一轮，等待静止校准与发射: generation=" +
+                std::to_string(generation_coordinator_->current()));
+        }
+    } catch (const std::exception& exception) {
+        set_fault(std::string("recording round reset failed: ") + exception.what());
+    } catch (...) {
+        set_fault("unknown exception while resetting recording round");
     }
 }
 
@@ -660,7 +802,7 @@ void RuntimeSupervisor::Impl::set_error(const std::string& message) {
 /**
  * @brief 首次故障时记录原因并尽力提交零指令，每次调用均请求取消并关闭帧队列。
  * @param message 故障原因；后续故障不覆盖首次记录。
- * @note 仅在已起飞且快照代际仍有效时提交零指令，代际锁避免与重新布防交错。
+ * @note 仅在已起飞且快照代际仍有效时提交零指令，提交期间持有代际锁。
  *       可由工作线程调用，此处不等待线程退出，最终清理由 stop() 完成。
  */
 void RuntimeSupervisor::Impl::set_fault(const std::string& message) {

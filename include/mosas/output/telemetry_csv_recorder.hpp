@@ -43,7 +43,8 @@ public:
      * @note 执行文本序列化和文件 I/O；仅由遥测输出 worker 调用。
      */
     bool record(const runtime::ProcessedFrame& frame) override;
-    bool take_rearm_request() noexcept override;
+    /** @brief 保存到时的缓存窗口。 @param generation 发射代际。 @return 保存是否成功。 */
+    bool finish_window(std::uint64_t generation) override;
     void cancel() noexcept override;
     void stop() noexcept override;
     std::string last_error() const override;

@@ -7,6 +7,8 @@
 #include "fakes/fake_imu_source.hpp"
 
 #include <mosas/app/default_guidance_algorithms.hpp>
+#include <mosas/hard_sync/hard_sync_engine.hpp>
+#include <mosas/runtime/async_info_logger.hpp>
 #include <mosas/output/local_recording_session.hpp>
 #include <mosas/output/telemetry_csv_recorder.hpp>
 #include <mosas/vision/opencv_image_frame.hpp>
@@ -44,6 +46,72 @@ std::vector<std::string> csv_columns(const std::string& row) {
     while (std::getline(input, value, ',')) columns.push_back(value);
     if (row.back() == ',') columns.emplace_back();
     return columns;
+}
+
+/** @return 无相机帧时，真实 IMU 判据可独立初始化、发送发射位，且每轮仅记录一次发射。 */
+int launch_before_first_camera_frame() {
+    SerialFixture serial;
+    CHECK(serial.open());
+    std::vector<runtime::ImuAngularVelocitySample> samples;
+    for (std::uint32_t i = 0; i <= 244; ++i) {
+        runtime::ImuAngularVelocitySample sample;
+        sample.imu_index = 5000 + i;
+        sample.acceleration = i <= 200 ? common::math::Vector3{0, 9.80665, 0}
+            : i <= 221 ? common::math::Vector3{40, 9.80665, 0}
+                       : common::math::Vector3{};
+        samples.push_back(sample);
+    }
+    auto imu = std::make_unique<FakeImuSource>(samples);
+    auto* input = imu.get();
+    auto camera = std::make_unique<FakeCameraSource>(std::vector<runtime::CameraFrame>{});
+    auto* camera_control = camera.get();
+    app::GuidanceAlgorithmConfig algorithms;
+    algorithms.attitude.launch_detection_mode = runtime::LaunchDetectionMode::two_stage;
+    auto dependencies = app::make_default_guidance_algorithms(algorithms);
+    dependencies.hard_sync_engine = hard_sync::create_hard_sync_engine({},
+        std::make_unique<runtime::FlightStateEstimator>(algorithms.attitude));
+    std::ostringstream errors, logs;
+    auto sink = std::make_unique<app::SerialCommandSink>(serial.port, app::CommandAppConfig{}, errors);
+    auto* output = sink.get();
+    runtime::RuntimeOutputPorts ports;
+    ports.logger = std::make_unique<runtime::AsyncInfoLogger>(logs);
+    runtime::RuntimeSupervisor supervisor(std::move(imu), std::move(camera), std::move(sink),
+        {}, std::move(dependencies), std::move(ports));
+    for (int run = 1; run <= 2; ++run) {
+        CHECK(supervisor.start());
+        CHECK(camera_control->wait_until_capture_waiting(1s));
+        CHECK(serial.wait_for(encoded(false, false)));
+        input->release();
+        CHECK(serial.wait_for(encoded(true, false))); // 没有首帧，也没有视觉命令提交。
+        const auto emitted = wait_for_emission(*output, [](const auto& value) {
+            return value.mapping.command.launched &&
+                value.disposition == domain::CommandEmissionDisposition::serial_written;
+        });
+        CHECK(emitted && !emitted->mapping.command.valid);
+        CHECK(!emitted->mapping.command.target_found);
+        CHECK(supervisor.latest_state()->attitude.valid);
+        CHECK(supervisor.latest_state()->time.source_domain == domain::ClockDomain::device_sequence);
+        CHECK(supervisor.timing().prepare.samples == 0);
+        CHECK(output->diagnostics().submitted_count == 0);
+        supervisor.stop();
+        CHECK(!supervisor.faulted() && errors.str().empty());
+        const auto text = logs.str(); // stop() 已 flush 并回收日志 worker。
+        const auto count = [&](const std::string& message) {
+            int found = 0;
+            std::size_t at = 0;
+            while ((at = text.find(message, at)) != std::string::npos) {
+                ++found;
+                at += message.size();
+            }
+            return found;
+        };
+        CHECK(count("等待 IMU 静止初始化") == run);
+        CHECK(count("IMU 静止初始化完成") == run);
+        CHECK(count("发射确认:") == run);
+        CHECK(count("相机 数据断流") == 0);
+        serial.drain();
+    }
+    return 0;
 }
 
 /** @return 陈旧曝光不再因主机时间被清零，发射位和识别位保持真实状态时返回 0。 */
@@ -253,6 +321,7 @@ int quantized_output() {
 } // namespace
 
 int main() {
+    CHECK(launch_before_first_camera_frame() == 0);
     const int stale = stale_exposure();
     const int runtime_age = runtime_exposure_age();
     const int quantized = quantized_output();

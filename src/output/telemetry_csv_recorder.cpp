@@ -94,6 +94,17 @@ bool TelemetryCsvRecorder::record(const runtime::ProcessedFrame& frame) {
     return record_launch_window(frame);
 }
 
+bool TelemetryCsvRecorder::finish_window(std::uint64_t generation) {
+    if (cancelled_.load(std::memory_order_acquire)) return true;
+    if (failed_) return false;
+    if (session_->config().mode == LocalRecordingMode::continuous) return true;
+    if (!launch_window_active_) {
+        session_->mark_completed(LocalRecordingSinkKind::telemetry, generation);
+        return true;
+    }
+    return persist_buffered_window(true);
+}
+
 bool TelemetryCsvRecorder::record_continuous(
     const runtime::ProcessedFrame& frame) {
     if (!writer_.is_open() && !open_recording(0)) {
@@ -332,10 +343,6 @@ void TelemetryCsvRecorder::release_recording() noexcept {
         writer_.flush();
         writer_.close();
     }
-}
-
-bool TelemetryCsvRecorder::take_rearm_request() noexcept {
-    return session_ != nullptr && session_->take_rearm_request();
 }
 
 void TelemetryCsvRecorder::cancel() noexcept {

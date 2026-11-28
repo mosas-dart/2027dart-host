@@ -88,6 +88,7 @@ struct SinkProbe {
 
 class FakeVideoRecorder final : public mosas::runtime::IVideoRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     explicit FakeVideoRecorder(std::shared_ptr<SinkProbe> probe)
         : probe_(std::move(probe)) {}
 
@@ -106,6 +107,7 @@ private:
 
 class FakeTelemetryRecorder final : public mosas::runtime::ITelemetryRecorder {
 public:
+    bool finish_window(std::uint64_t) override { return true; }
     explicit FakeTelemetryRecorder(std::shared_ptr<SinkProbe> probe)
         : probe_(std::move(probe)) {}
 

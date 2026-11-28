@@ -120,7 +120,8 @@ void LocalRecordingSession::mark_completed(LocalRecordingSinkKind sink,
     }
     std::lock_guard<std::mutex> lock(mutex_);
     WindowState& state = windows_[sink_index(sink)];
-    if (!state.active || state.generation != generation) {
+    if ((state.has_completed_generation && generation <= state.completed_generation) ||
+        (state.active && state.generation != generation)) {
         return;
     }
     state.active = false;
@@ -130,24 +131,22 @@ void LocalRecordingSession::mark_completed(LocalRecordingSinkKind sink,
     if (completed_sink_mask_ == (sink_bit(LocalRecordingSinkKind::video) |
                                  sink_bit(LocalRecordingSinkKind::telemetry))) {
         completed_sink_mask_ = 0;
-        rearm_request_pending_ = true;
+        completed_generation_ = generation;
         paths_.reset();
         path_generation_.reset();
     }
 }
 
-bool LocalRecordingSession::take_rearm_request() noexcept {
+std::optional<std::uint64_t> LocalRecordingSession::take_completed_generation() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
-    const bool pending = rearm_request_pending_;
-    rearm_request_pending_ = false;
-    return pending;
+    return std::exchange(completed_generation_, std::nullopt);
 }
 
 void LocalRecordingSession::reset() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     windows_ = {};
     completed_sink_mask_ = 0;
-    rearm_request_pending_ = false;
+    completed_generation_.reset();
     path_generation_.reset();
     paths_.reset();
 }

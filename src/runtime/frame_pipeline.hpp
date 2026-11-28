@@ -77,6 +77,18 @@ public:
      */
     void start_workers();
 
+    /**
+     * @brief 暂停并回收相机两个 worker，隔离上一轮帧；不停止 IMU 或输出 worker。
+     * @note 仅由轮次维护线程调用，最终 stop() 必须先等待该线程退出。
+     */
+    void pause_for_rearm() noexcept;
+
+    /**
+     * @brief 在暂停状态下重新配置相机、清空旧帧并重置视觉与制导历史。
+     * @return 新采集会话配置结果；成功后由 start_workers() 恢复。
+     */
+    SourceResult rearm_source();
+
     /** @brief 请求相机源取消并唤醒阻塞捕获。 */
     void cancel_source() noexcept;
 
@@ -150,6 +162,8 @@ private:
     common::containers::Queue<QueuedCameraFrame> capture_queue_;
     FrameProcessor processor_;
     std::atomic<std::uint64_t> received_frame_count_{0};
+    std::atomic<bool> paused_{false};
+    std::uint64_t next_frame_id_ = 0;
     std::thread capture_thread_;
     std::thread processing_thread_;
     FrameRateMeter capture_fps_meter_;

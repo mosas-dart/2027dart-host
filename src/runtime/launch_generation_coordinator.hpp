@@ -29,13 +29,19 @@ public:
         generation_.store(generation, std::memory_order_release);
     }
 
-    std::uint64_t advance(CommandSink& command_sink) {
+    /**
+     * @brief 当前轮保存完成后切入下一代，并等待旧代在途输出结束。
+     * @param command_sink 持有实际发送屏障的输出端。
+     * @param completed_generation 已共同保存成功的代际。
+     * @return 该通知仍属于当前代并完成切换时为 true；旧通知不重复切代。
+     */
+    bool advance(CommandSink& command_sink, std::uint64_t completed_generation) {
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::uint64_t next =
-            generation_.load(std::memory_order_relaxed) + 1;
+        if (generation_.load(std::memory_order_relaxed) != completed_generation) return false;
+        const auto next = completed_generation + 1;
         command_sink.set_active_generation(next);
         generation_.store(next, std::memory_order_release);
-        return next;
+        return true;
     }
 
     template <typename Function>
