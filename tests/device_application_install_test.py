@@ -59,6 +59,25 @@ class DeviceApplicationInstallTest(unittest.TestCase):
                         self.config_directory / "mosas_sync_calibration.conf"]:
             self.assertFalse(removed.exists())
 
+    def test_explicit_installed_configuration(self):
+        self.assertTrue((self.config_directory / "mosas_guidance_qvga.conf").is_file())
+        self.write_safe_config(self.unrelated)
+        selected = self.unrelated / "selected config.conf"
+        (self.unrelated / "mosas_guidance.conf").rename(selected)
+        for executable in ["mosas_guidance_app", "run_guidance.sh"]:
+            process = subprocess.run(
+                [str(self.prefix / "bin" / executable), "--config", selected.name],
+                cwd=self.unrelated, capture_output=True, text=True, timeout=5)
+            self.assertEqual(process.returncode, 1, process.stderr)
+            self.assertIn("打开共享下位机串口", process.stderr)
+            self.assertIn(str(selected), process.stdout)
+        selected.unlink()
+        process = subprocess.run(
+            [str(self.prefix / "bin/mosas_guidance_app"), "--config", str(selected)],
+            cwd=self.unrelated, capture_output=True, text=True, timeout=5)
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertNotIn("打开共享下位机串口", process.stderr)
+
     def test_missing_installed_configuration_does_not_fall_back(self):
         self.write_safe_config(self.unrelated / "config")
         shutil.rmtree(self.config_directory)

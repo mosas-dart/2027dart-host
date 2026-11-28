@@ -41,6 +41,75 @@ int verify_distance_overlay() {
     }
     return 0;
 }
+/** @return QVGA 文字完整、中心留空且状态可见时为 0。 */
+int verify_compact_overlay() {
+    for (const bool valid : {false, true}) {
+        VisionOverlayData data{};
+        data.lever_arm_distance_valid = valid;
+        data.lever_arm_distance_m = 12.346;
+        data.processing_fps = 120.0;
+        cv::Mat frame(240, 320, CV_8UC3, cv::Scalar(0, 0, 0));
+        VisionVisualizer::draw_guidance_overlay(frame, data);
+        cv::Mat expected(240, 320, CV_8UC3, cv::Scalar(0, 0, 0));
+        cv::putText(expected, valid ? "D=12.35 m FPS=120.00" : "D=N/A FPS=120.00",
+                    {6, 42}, cv::FONT_HERSHEY_SIMPLEX, 0.36,
+                    {255, 255, 255}, 1, cv::LINE_AA);
+        const cv::Rect distance_row(0, 33, 320, 13);
+        CHECK(cv::norm(frame(distance_row), expected(distance_row), cv::NORM_INF) == 0.0);
+        CHECK(cv::countNonZero(frame(cv::Rect(0, 65, 320, 105)).reshape(1)) == 0);
+        CHECK(cv::countNonZero(frame(cv::Rect(314, 0, 6, 240)).reshape(1)) == 0);
+    }
+    // 长数值按完整字符串测宽，不能仅靠画布裁切来隐藏行尾。
+    VisionOverlayData wide_data{};
+    wide_data.body_overload_valid = true;
+    wide_data.body_overload_x_g = wide_data.body_overload_y_g =
+        wide_data.body_overload_z_g = -123456789.0;
+    cv::Mat wide_frame(240, 320, CV_8UC3, cv::Scalar(0, 0, 0));
+    VisionVisualizer::draw_guidance_overlay(wide_frame, wide_data);
+    const std::string wide_text = "g x=-123456789.00 y=-123456789.00 z=-123456789.00";
+    int baseline = 0;
+    const auto text_size = cv::getTextSize(wide_text, cv::FONT_HERSHEY_SIMPLEX,
+                                         0.36, 1, &baseline);
+    CHECK(text_size.width > 306);
+    cv::Mat expected_wide(240, 320, CV_8UC3, cv::Scalar(0, 0, 0));
+    cv::putText(expected_wide, wide_text, {6, 56}, cv::FONT_HERSHEY_SIMPLEX,
+                0.36 * 306 / text_size.width, {255, 255, 255}, 1, cv::LINE_AA);
+    const cv::Rect overload_row(0, 48, 320, 13);
+    CHECK(cv::norm(wide_frame(overload_row), expected_wide(overload_row), cv::NORM_INF) == 0.0);
+    CHECK(cv::countNonZero(wide_frame(cv::Rect(314, 0, 6, 240)).reshape(1)) == 0);
+
+    for (const bool found : {false, true}) {
+        cv::Mat frame(240, 320, CV_8UC3, cv::Scalar(0, 0, 0));
+        VisionResult result{};
+        result.found = found;
+        VisionVisualizer::draw_result(frame, result);
+        cv::Mat expected(240, 320, CV_8UC3, cv::Scalar(0, 0, 0));
+        cv::putText(expected, found ? "Target: DETECTED" : "Target: NOT DETECTED",
+                    {6, 232}, cv::FONT_HERSHEY_SIMPLEX, 0.36,
+                    {255, 255, 255}, 1, cv::LINE_AA);
+        CHECK(cv::norm(frame, expected, cv::NORM_INF) == 0.0);
+    }
+    return 0;
+}
+/** @return QVGA/VGA/SVGA 有效姿态下的画面中心不被十字或描边覆盖时为 0。 */
+int verify_unobstructed_overlay_center() {
+    const cv::Scalar background(25, 40, 60);
+    for (const auto& size : {cv::Size(320, 240), cv::Size(640, 480),
+                             cv::Size(800, 600)}) {
+        for (const double roll : {0.0, -0.5}) {
+            VisionOverlayData data{};
+            data.attitude_valid = true;
+            data.attitude_roll_rad = roll;
+            cv::Mat frame(size, CV_8UC3, background);
+            VisionVisualizer::draw_guidance_overlay(frame, data);
+            const cv::Rect center(size.width / 4, size.height / 3,
+                                  size.width / 2, size.height / 3);
+            CHECK(cv::norm(frame(center), cv::Mat(center.size(), CV_8UC3, background),
+                           cv::NORM_INF) == 0.0);
+        }
+    }
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -162,10 +231,6 @@ int main() {
     }
     CHECK(marker_frame.at<cv::Vec3b>(160, 200) == cv::Vec3b(0, 0, 255));
     CHECK(marker_frame.at<cv::Vec3b>(180, 220) == cv::Vec3b(255, 0, 0));
-    VisionOverlayData roll_overlay{};
-    roll_overlay.attitude_valid = true;
-    VisionVisualizer::draw_guidance_overlay(marker_frame, roll_overlay);
-    CHECK(marker_frame.at<cv::Vec3b>(240, 320) == cv::Vec3b(0, 255, 255));
 
     cv::Mat yaw_frame(140, 640, CV_8UC3, cv::Scalar(25, 40, 60));
     cv::Mat changed_yaw_frame = yaw_frame.clone();
@@ -175,9 +240,11 @@ int main() {
     VisionVisualizer::draw_guidance_overlay(changed_yaw_frame, changed_yaw);
     CHECK(cv::norm(yaw_frame, changed_yaw_frame, cv::NORM_INF) > 0.0);
 
-    // 黑底上的白色抗锯齿文字必须三通道相等；禁用姿态十字以单独检查左上角文字。
+    // 姿态有效时仍只绘制白色文字，黑底上的抗锯齿像素必须三通道相等。
     cv::Mat panel_frame(480, 640, CV_8UC3, cv::Scalar(0, 0, 0));
     VisionOverlayData panel_data{};
+    panel_data.attitude_valid = true;
+    panel_data.attitude_roll_rad = -0.5;
     VisionVisualizer::draw_guidance_overlay(panel_frame, panel_data);
     std::vector<cv::Mat> panel_channels;
     cv::split(panel_frame, panel_channels);
@@ -225,5 +292,7 @@ int main() {
         domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>(invalid_matrix);
     CHECK(!output::detail::make_attitude_angles(state.attitude).valid);
     CHECK(verify_distance_overlay() == 0);
+    CHECK(verify_compact_overlay() == 0);
+    CHECK(verify_unobstructed_overlay_center() == 0);
     return 0;
 }

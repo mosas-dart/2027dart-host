@@ -92,6 +92,16 @@ uint32_t ProductionNoriSdkApi::video_stop(uint32_t device_id) {
     return Nori_Xvision_VideoStop(device_id);
 }
 
+FRAME_BUFFER_DATA* ProductionNoriSdkApi::get_frame_buff(
+    uint32_t device_id, bool block, uint32_t timeout_ms) {
+    return Nori_Xvision_GetFrameBuff(device_id, block, timeout_ms);
+}
+
+uint32_t ProductionNoriSdkApi::free_frame_buff(uint32_t device_id,
+                                              FRAME_BUFFER_DATA* frame) {
+    return Nori_Xvision_FreeFrameBuff(device_id, frame);
+}
+
 uint32_t ProductionNoriSdkApi::get_processing_unit_control(
     uint32_t device_id, int32_t id, int32_t* current, int32_t* flags,
     int32_t* step, int32_t* minimum, int32_t* maximum,

@@ -26,8 +26,8 @@ class VisionParams:
 
     initial_roi_x: int = 0
     initial_roi_y: int = 0
-    initial_roi_width: int = 640
-    initial_roi_height: int = 480
+    initial_roi_width: int = 800
+    initial_roi_height: int = 600
     h_min: int = 35
     h_max: int = 85
     s_min: int = 80

@@ -28,8 +28,8 @@ enum class LocalRecordingMode {
 struct LocalRecordingConfig {
     std::string recording_path;
     double fps = 120.0;
-    int width = 640;
-    int height = 480;
+    int width = 800;
+    int height = 600;
     LocalRecordingMode mode = LocalRecordingMode::continuous;
     std::int64_t window_duration_ns = 10'000'000'000LL;
     std::uint64_t max_buffer_bytes = kMatchRecordingMemoryLimitBytes;

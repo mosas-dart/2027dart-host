@@ -87,6 +87,7 @@ target_link_libraries(mosas_runtime
 
 # 输出适配器及其测试不依赖相机 SDK。
 if(MOSAS_BUILD_APPLICATION OR MOSAS_BUILD_OPENCV_ADAPTERS)
+    find_package(JPEG REQUIRED)
     if(MOSAS_BUILD_WIRELESS)
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
@@ -115,6 +116,7 @@ if(MOSAS_BUILD_APPLICATION OR MOSAS_BUILD_OPENCV_ADAPTERS)
     target_include_directories(mosas_output PUBLIC ${OpenCV_INCLUDE_DIRS})
     target_link_libraries(mosas_output
         PUBLIC mosas_runtime mosas_vision ${OpenCV_LIBS}
+        PRIVATE JPEG::JPEG
     )
     if(MOSAS_BUILD_WIRELESS)
         target_sources(mosas_output PRIVATE src/output/rtsp_visualization_sink.cpp)
@@ -160,7 +162,6 @@ if(MOSAS_BUILD_SIMULATION_APPLICATION)
 endif()
 
 if(MOSAS_BUILD_APPLICATION)
-find_package(JPEG REQUIRED)
 # 根据目标处理器选择 SDK 的库目录，并在配置阶段拒绝不完整的 SDK。
 set(MOSAS_CAMERA_SDK_ROOT "${PROJECT_SOURCE_DIR}/camera_SDk" CACHE PATH
     "Nori 相机 SDK 根目录")
@@ -223,6 +224,7 @@ add_library(mosas_app STATIC
     src/adapters/imu_stream_decoder.cpp
     src/adapters/nori_camera_sdk.cpp
     src/adapters/nori_camera_source.cpp
+    src/adapters/nori_camera_v4l2.cpp
     src/adapters/raw_imu_receive_buffer.cpp
     src/adapters/serial_imu_source.cpp
 )
@@ -285,7 +287,7 @@ install(TARGETS ${MOSAS_INSTALL_TARGETS}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES config/mosas_guidance.conf
+install(FILES config/mosas_guidance.conf config/mosas_guidance_qvga.conf
     DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/mosas
 )
 install(PROGRAMS scripts/run_guidance.sh

@@ -32,7 +32,9 @@ public:
      * @brief 在单帧 BGR 图像中识别目标并更新跟踪区域。
      * @param frame 输入图像；必须是非空、有效的 OpenCV 图像。
      * @return 目标识别结果；未找到目标时由结果状态表示。
-     * @note 实例有跨帧状态，应由单一处理线程串行调用。
+     * @note 宽不超过 320 且高不超过 240 时，初始/重捕获直接扫描 initial_roi，
+     *       不做池化；较大画幅保留半分辨率粗筛与原像素精检。锁定后均只扫描局部 ROI。
+     *       实例有跨帧状态，应由单一处理线程串行调用。
      */
     VisionResult process(const cv::Mat& frame);
 

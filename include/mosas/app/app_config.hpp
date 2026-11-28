@@ -41,8 +41,8 @@ struct CameraAppConfig {
     std::string device = "/dev/video0";
     // Nori SDK 设备索引；示例程序默认使用 0。
     uint32_t device_id = 0;
-    int width = 640;
-    int height = 480;
+    int width = 800;
+    int height = 600;
     int fps = 30;
     // 摄像头像素格式；支持 MJPEG（SDK 映射为 MJPG）、YUYV 和 auto。
     std::string pixel_format = "MJPEG";
@@ -69,7 +69,7 @@ struct CommandAppConfig {
 /** @brief 惯性视线角滤波、弹道 PNG 及发送端输出配置。 */
 struct GuidanceAlgorithmConfig {
     VisionConfig vision_config{
-        {0, 0, 320, 240}, {35, 85, 80, 255, 100, 255}, 40, 40, 8, 0.5,
+        {0, 0, 800, 600}, {35, 85, 80, 255, 100, 255}, 40, 40, 8, 0.5,
         0.35};
     guidance::InertialAngleLosFilterConfig los_filter{};
     guidance::BallisticPngConfig ballistic_png{};

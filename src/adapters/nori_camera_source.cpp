@@ -1,20 +1,26 @@
 #include <mosas/adapters/nori_camera_source.hpp>
 #include <mosas/vision/opencv_image_frame.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
+#include <fcntl.h>
 #include <jpeglib.h>
 #include <linux/v4l2-controls.h>
+#include <linux/videodev2.h>
 #include <opencv2/imgproc.hpp>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 namespace mosas::app {
 namespace {
@@ -27,6 +33,61 @@ std::string sdk_error(const char* api, const std::string& device,
     message << api << " 失败，设备 " << device << " (索引 " << device_id
             << ")，返回码 0x" << std::uppercase << std::hex << result;
     return message.str();
+}
+
+bool match_v4l2_capture_device(const std::string& path,
+                               const char* expected_bus_info) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    v4l2_capability cap{};
+    const int query_rc = ::ioctl(fd, VIDIOC_QUERYCAP, &cap);
+    ::close(fd);
+    if (query_rc != 0) {
+        return false;
+    }
+    const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0
+                              ? cap.device_caps
+                              : cap.capabilities;
+    if ((caps & V4L2_CAP_VIDEO_CAPTURE) == 0 ||
+        (caps & V4L2_CAP_STREAMING) == 0) {
+        return false;
+    }
+    if (expected_bus_info == nullptr || expected_bus_info[0] == '\0') {
+        return true;
+    }
+    return std::strncmp(reinterpret_cast<const char*>(cap.bus_info),
+                        expected_bus_info, sizeof(cap.bus_info)) == 0;
+}
+
+std::string resolve_v4l2_device_path(const DEVICE_INFO& info,
+                                     const std::string& fallback_device) {
+    if (info.device[0] != '\0' && ::access(info.device, F_OK) == 0) {
+        return info.device;
+    }
+    if (info.location[0] != '\0') {
+        if (!fallback_device.empty() &&
+            match_v4l2_capture_device(fallback_device, info.location)) {
+            return fallback_device;
+        }
+        std::vector<std::string> candidates;
+        std::error_code ec;
+        for (const auto& entry :
+             std::filesystem::directory_iterator("/sys/class/video4linux", ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("video", 0) == 0) {
+                candidates.push_back("/dev/" + name);
+            }
+        }
+        std::sort(candidates.begin(), candidates.end());
+        for (const auto& candidate : candidates) {
+            if (match_v4l2_capture_device(candidate, info.location)) {
+                return candidate;
+            }
+        }
+    }
+    return fallback_device;
 }
 
 bool is_supported_format(uint32_t format) {
@@ -53,6 +114,119 @@ bool same_video(const VIDEO_INFO& video, const CameraAppConfig& config,
 }
 
 }  // 匿名命名空间结束
+
+std::size_t find_mjpeg_sos_end(const std::uint8_t* data,
+                               std::size_t size) noexcept {
+    if (data == nullptr || size < 4 || data[0] != 0xFF || data[1] != 0xD8) {
+        return 0;
+    }
+    std::size_t offset = 2;
+    while (offset + 1 < size) {
+        if (data[offset] != 0xFF) {
+            return 0;
+        }
+        while (offset < size && data[offset] == 0xFF) {
+            ++offset;
+        }
+        if (offset >= size) {
+            return 0;
+        }
+        const std::uint8_t marker = data[offset++];
+        if (marker == 0x00 || marker == 0xD9) {
+            return 0;
+        }
+        if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) {
+            continue;
+        }
+        if (offset + 1 >= size) {
+            return 0;
+        }
+        const std::uint16_t segment_length = static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(data[offset]) << 8) |
+            data[offset + 1]);
+        if (segment_length < 2 || segment_length > size - offset) {
+            return 0;
+        }
+        if (marker == 0xDA) {
+            return offset + segment_length;
+        }
+        offset += segment_length;
+    }
+    return 0;
+}
+
+bool repair_mjpeg_frame(const std::uint8_t* raw, std::size_t size,
+                        const std::vector<std::uint8_t>& reference_header,
+                        std::vector<std::uint8_t>& repaired) {
+    if (raw == nullptr || size == 0) {
+        repaired.clear();
+        return false;
+    }
+    repaired.resize(size);
+    if (find_mjpeg_sos_end(raw, size) > 0) {
+        std::memcpy(repaired.data(), raw, size);
+        return true;
+    }
+    // DECXIN 相机硬触发 MJPG 仅破坏 SOS 前帧头，尾部 FF D9 与扫描熵数据仍完整。
+    const std::size_t header_size = reference_header.size();
+    if (header_size > 0 && size > header_size && size >= 2 &&
+        raw[size - 2] == 0xFF && raw[size - 1] == 0xD9) {
+        std::memcpy(repaired.data(), reference_header.data(), header_size);
+        std::memcpy(repaired.data() + header_size, raw + header_size,
+                    size - header_size);
+        return true;
+    }
+    std::memcpy(repaired.data(), raw, size);
+    return false;
+}
+
+/** @brief 复用已分配并完成页故障的 BGR8 帧缓冲，避免每帧 1.44 MB mmap/munmap 开销。 */
+struct NoriSdkCameraSource::FrameBufferPool
+    : std::enable_shared_from_this<FrameBufferPool> {
+    static constexpr std::size_t kMaxPooledFrames = 16;
+    std::mutex mutex;
+    int width = 0;
+    int height = 0;
+    std::vector<cv::Mat> buffers;
+
+    std::pair<cv::Mat, std::shared_ptr<void>> acquire(int w, int h) {
+        cv::Mat buffer;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (width != w || height != h) {
+                buffers.clear();
+                width = w;
+                height = h;
+            } else if (!buffers.empty()) {
+                buffer = std::move(buffers.back());
+                buffers.pop_back();
+            }
+        }
+        if (buffer.empty()) {
+            buffer.create(h, w, CV_8UC3);
+        }
+        auto self = shared_from_this();
+        auto holder = std::shared_ptr<cv::Mat>(
+            new cv::Mat(buffer),
+            [self = std::move(self), w, h](cv::Mat* ptr) noexcept {
+                if (ptr == nullptr) {
+                    return;
+                }
+                cv::Mat recycled = std::move(*ptr);
+                delete ptr;
+                if (recycled.u != nullptr && recycled.u->refcount == 1 &&
+                    recycled.cols == w && recycled.rows == h &&
+                    recycled.type() == CV_8UC3) {
+                    std::lock_guard<std::mutex> lock(self->mutex);
+                    if (self->width == w && self->height == h &&
+                        self->buffers.size() < kMaxPooledFrames) {
+                        self->buffers.push_back(std::move(recycled));
+                    }
+                }
+            });
+        return {std::move(buffer), std::move(holder)};
+    }
+};
 
 /** @brief 由采集线程复用的 libjpeg-turbo 状态；不持有已交付帧的像素。 */
 struct NoriSdkCameraSource::JpegDecoder {
@@ -81,7 +255,7 @@ struct NoriSdkCameraSource::JpegDecoder {
     ~JpegDecoder() { jpeg_destroy_decompress(&context); }
 
     /**
-     * @brief 按原尺寸直接解码为 BGR8，关闭色度平滑但保留默认精确 IDCT。
+     * @brief 按原尺寸直接解码为 BGR8，关闭色度平滑并使用快速整数 IDCT。
      * @param pending SDK 帧及其拥有型压缩数据，尺寸已由 capture 校验。
      * @param output 调用方持有的独立像素存储，不能与待消费帧共用。
      * @param failure 失败时写入 JPEG 错误或尺寸不匹配原因。
@@ -106,6 +280,7 @@ struct NoriSdkCameraSource::JpegDecoder {
         }
         context.out_color_space = JCS_EXT_BGR;
         context.do_fancy_upsampling = FALSE;
+        context.dct_method = JDCT_IFAST;
         output.create(static_cast<int>(pending.height),
                       static_cast<int>(pending.width), CV_8UC3);
         scanlines.resize(pending.height);
@@ -125,13 +300,20 @@ struct NoriSdkCameraSource::JpegDecoder {
 };
 
 NoriSdkCameraSource::NoriSdkCameraSource(CameraAppConfig config)
-    : NoriSdkCameraSource(std::move(config), make_nori_sdk_api()) {}
+    : NoriSdkCameraSource(std::move(config), make_nori_sdk_api(), true) {}
 
 NoriSdkCameraSource::NoriSdkCameraSource(CameraAppConfig config,
                                          std::shared_ptr<NoriSdkApi> sdk)
+    : NoriSdkCameraSource(std::move(config), std::move(sdk), false) {}
+
+NoriSdkCameraSource::NoriSdkCameraSource(CameraAppConfig config,
+                                         std::shared_ptr<NoriSdkApi> sdk,
+                                         bool enable_v4l2_mjpeg_bypass)
     : config_(std::move(config)),
       sdk_(std::move(sdk)),
       session_(sdk_),
+      v4l2_mjpeg_bypass_(enable_v4l2_mjpeg_bypass),
+      frame_pool_(std::make_shared<FrameBufferPool>()),
       jpeg_decoder_(std::make_unique<JpegDecoder>()),
       callback_context_(create_callback_context()) {
     std::lock_guard<std::mutex> lock(callback_context_->mutex);
@@ -160,7 +342,10 @@ NoriSdkCameraSource::create_callback_context() {
 
 runtime::SourceResult NoriSdkCameraSource::configure() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    stop_locked();
+    sdk_buffers_drained_.store(0, std::memory_order_relaxed);
+    if (!stop_locked()) {
+        return fatal_result();
+    }
     if (session_acquired_ || device_video_initialized_ || video_started_) {
         if (error_message().empty()) {
             set_error("上一次相机停止未完成，设备 " + config_.device);
@@ -169,6 +354,9 @@ runtime::SourceResult NoriSdkCameraSource::configure() {
     }
     set_error("");
     sdk_configuration_ = {};
+    v4l2_fatal_.store(false, std::memory_order_release);
+    callback_context_->cancel_requested.store(false, std::memory_order_release);
+    mjpeg_ref_header_.clear();
     {
         std::lock_guard<std::mutex> timestamp_lock(timestamp_mutex_);
         first_hw_frame_cnt_.reset();
@@ -273,16 +461,46 @@ runtime::SourceResult NoriSdkCameraSource::configure() {
     }
     device_video_initialized_ = true;
 
-    result = sdk_->video_callback(device_id_, &NoriSdkCameraSource::frame_callback,
-                                  callback_context_);
-    if (result != NORI_OK) {
-        set_error(sdk_error("Nori_Xvision_VideoCallBack", config_.device,
-                            device_id_, result));
+    const bool use_v4l2_mjpeg_trigger =
+        v4l2_mjpeg_bypass_ && selected_video_.u_Format == VIDEO_MEDIA_TYPE_MJPG;
+    if (use_v4l2_mjpeg_trigger) {
+        // 先切回非触发模式，避免上轮遗留硬触发阻塞曝光写入或参考帧获取。
+        result = sdk_->set_trigger_mode(device_id_, NON_TRIIGER_MODE);
+        if (result != NORI_OK) {
+            set_error(sdk_error("Nori_Xvision_SetTriggerMode", config_.device,
+                                device_id_, result));
+            stop_locked();
+            return fatal_result();
+        }
+    }
+
+    // 沿用台架工具的开流前配置顺序；曝光和可选增益均在开流前完成。
+    if (!configure_exposure()) {
         stop_locked();
         return fatal_result();
     }
 
-    const E_TRIGGER_MODE desired_trigger_mode = HARDWARE_TRIGGER_MODE;
+    if (use_v4l2_mjpeg_trigger) {
+        if (!capture_mjpeg_reference_header()) {
+            const bool cancelled = callback_context_->cancel_requested.load(
+                std::memory_order_acquire);
+            stop_locked();
+            if (cancelled) {
+                return {runtime::SourceStatus::cancelled,
+                        "camera configure cancelled"};
+            }
+            return fatal_result();
+        }
+    }
+
+    // 每轮都明确写入硬触发；已有读回值不能替代本次视频初始化后的模式设置。
+    result = sdk_->set_trigger_mode(device_id_, HARDWARE_TRIGGER_MODE);
+    if (result != NORI_OK) {
+        set_error(sdk_error("Nori_Xvision_SetTriggerMode", config_.device,
+                            device_id_, result));
+        stop_locked();
+        return fatal_result();
+    }
     E_TRIGGER_MODE trigger_mode = NON_TRIIGER_MODE;
     result = sdk_->get_trigger_mode(device_id_, &trigger_mode);
     if (result != NORI_OK) {
@@ -291,16 +509,75 @@ runtime::SourceResult NoriSdkCameraSource::configure() {
         stop_locked();
         return fatal_result();
     }
-    if (trigger_mode != desired_trigger_mode) {
-        result = sdk_->set_trigger_mode(device_id_, desired_trigger_mode);
-    }
-    if (result != NORI_OK) {
-        set_error(sdk_error("Nori_Xvision_SetTriggerMode", config_.device,
-                            device_id_, result));
+    if (trigger_mode != HARDWARE_TRIGGER_MODE) {
+        set_error("Nori_Xvision_SetTriggerMode 硬触发模式读回不一致，设备 " + config_.device);
         stop_locked();
         return fatal_result();
     }
 
+    if (!drain_sdk_buffers()) {
+        stop_locked();
+        return fatal_result();
+    }
+    if (callback_context_->cancel_requested.load(std::memory_order_acquire)) {
+        stop_locked();
+        return {runtime::SourceStatus::cancelled, "camera configure cancelled"};
+    }
+
+    if (use_v4l2_mjpeg_trigger) {
+        const std::string v4l2_device =
+            resolve_v4l2_device_path(device_info, config_.device);
+        // 必须在进入 V4L2 MMAP 采集前释放 Nori 视频及会话，交还内核视频节点。
+        result = sdk_->device_video_uninit(device_id_);
+        if (result != NORI_OK) {
+            set_error(sdk_error("Nori_Xvision_DeviceVideoUnInit",
+                                config_.device, device_id_, result));
+            stop_locked();
+            return fatal_result();
+        }
+        device_video_initialized_ = false;
+        std::string release_error;
+        if (!session_.release(&release_error)) {
+            set_error(release_error + "，设备 " + config_.device);
+            stop_locked();
+            return fatal_result();
+        }
+        session_acquired_ = false;
+
+        {
+            std::lock_guard<std::mutex> queue_lock(queue_mutex_);
+            pending_frames_.clear();
+            queue_closed_ = false;
+        }
+        {
+            std::lock_guard<std::mutex> callback_lock(callback_context_->mutex);
+            callback_context_->callbacks_enabled = false;
+        }
+        if (!start_v4l2_capture(v4l2_device) ||
+            callback_context_->cancel_requested.load(std::memory_order_acquire)) {
+            const bool cancelled = callback_context_->cancel_requested.load(std::memory_order_acquire);
+            stop_locked();
+            if (cancelled) {
+                return {runtime::SourceStatus::cancelled, "camera configure cancelled"};
+            }
+            return fatal_result();
+        }
+        configured_ = true;
+        {
+            std::lock_guard<std::mutex> capture_lock(capture_mutex_);
+            capture_stopping_ = false;
+        }
+        return {runtime::SourceStatus::ok, {}};
+    }
+
+    result = sdk_->video_callback(device_id_, &NoriSdkCameraSource::frame_callback,
+                                   callback_context_);
+    if (result != NORI_OK) {
+        set_error(sdk_error("Nori_Xvision_VideoCallBack", config_.device,
+                            device_id_, result));
+        stop_locked();
+        return fatal_result();
+    }
     {
         std::lock_guard<std::mutex> queue_lock(queue_mutex_);
         pending_frames_.clear();
@@ -308,9 +585,8 @@ runtime::SourceResult NoriSdkCameraSource::configure() {
     }
     {
         std::lock_guard<std::mutex> callback_lock(callback_context_->mutex);
-        callback_context_->cancel_requested.store(false,
-                                                   std::memory_order_release);
-        callback_context_->callbacks_enabled = false;
+        // VideoStart 可能同步调用回调，必须先开放准入，不能漏掉真正的首帧。
+        callback_context_->callbacks_enabled = true;
     }
     result = sdk_->video_start(device_id_);
     if (result != NORI_OK) {
@@ -321,14 +597,9 @@ runtime::SourceResult NoriSdkCameraSource::configure() {
     }
     video_started_ = true;
 
-    if (!configure_exposure()) {
+    if (callback_context_->cancel_requested.load(std::memory_order_acquire)) {
         stop_locked();
-        return fatal_result();
-    }
-
-    {
-        std::lock_guard<std::mutex> callback_lock(callback_context_->mutex);
-        callback_context_->callbacks_enabled = true;
+        return {runtime::SourceStatus::cancelled, "camera configure cancelled"};
     }
     configured_ = true;
     {
@@ -336,6 +607,93 @@ runtime::SourceResult NoriSdkCameraSource::configure() {
         capture_stopping_ = false;
     }
     return {runtime::SourceStatus::ok, {}};
+}
+
+/** @brief 在正式采集准入前或停流后归还可取得的 SDK 帧，不使用延时盲丢帧。 */
+bool NoriSdkCameraSource::drain_sdk_buffers() {
+    // 下位机必须保持不触发；有限上限避免错误供帧使初始化无法结束。
+    constexpr std::size_t kMaximumDrainCount = 1024;
+    for (std::size_t count = 0; count < kMaximumDrainCount; ++count) {
+        FRAME_BUFFER_DATA* frame = sdk_->get_frame_buff(device_id_, false, 0);
+        if (frame == nullptr) {
+            return true; // SDK 不区分空队列和获取失败，不能据此断言物理缓存已空。
+        }
+        const uint32_t result = sdk_->free_frame_buff(device_id_, frame);
+        if (result != NORI_OK) {
+            set_error(sdk_error("Nori_Xvision_FreeFrameBuff", config_.device,
+                                device_id_, result));
+            return false;
+        }
+        sdk_buffers_drained_.fetch_add(1, std::memory_order_relaxed);
+    }
+    set_error("SDK 缓冲排空超限，初始化期间不得持续触发，设备 " + config_.device);
+    return false;
+}
+
+bool NoriSdkCameraSource::capture_mjpeg_reference_header() {
+    const uint32_t started = sdk_->video_start(device_id_);
+    if (started != NORI_OK) {
+        set_error(sdk_error("Nori_Xvision_VideoStart(reference)", config_.device,
+                            device_id_, started));
+        return false;
+    }
+    video_started_ = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline &&
+           !callback_context_->cancel_requested.load(std::memory_order_acquire)) {
+        FRAME_BUFFER_DATA* frame = sdk_->get_frame_buff(device_id_, true, 100);
+        if (frame == nullptr) {
+            continue;
+        }
+        const bool valid = frame->pBufAddr != nullptr && frame->buff_Length > 0 &&
+            frame->buff_Length <= kMaxCallbackFrameBytes &&
+            frame->buff_Offset <= frame->buffer.length &&
+            frame->buff_Length <= frame->buffer.length - frame->buff_Offset &&
+            frame->PixFormat.u_Format == VIDEO_MEDIA_TYPE_MJPG &&
+            frame->PixFormat.u_Width == selected_video_.u_Width &&
+            frame->PixFormat.u_Height == selected_video_.u_Height;
+        std::size_t header_size = 0;
+        try {
+            if (valid) {
+                const auto* bytes = static_cast<const uint8_t*>(frame->pBufAddr) + frame->buff_Offset;
+                header_size = find_mjpeg_sos_end(bytes, frame->buff_Length);
+                if (header_size != 0) {
+                    mjpeg_ref_header_.assign(bytes, bytes + header_size);
+                }
+            }
+        } catch (...) {
+            const auto released = sdk_->free_frame_buff(device_id_, frame);
+            if (released != NORI_OK) {
+                set_error(sdk_error("Nori_Xvision_FreeFrameBuff(reference)",
+                                    config_.device, device_id_, released));
+            }
+            throw;
+        }
+        const uint32_t released = sdk_->free_frame_buff(device_id_, frame);
+        if (released != NORI_OK) {
+            set_error(sdk_error("Nori_Xvision_FreeFrameBuff(reference)",
+                                config_.device, device_id_, released));
+            return false;
+        }
+        if (header_size != 0) {
+            break;
+        }
+    }
+    const uint32_t stopped = sdk_->video_stop(device_id_);
+    if (stopped != NORI_OK) {
+        set_error(sdk_error("Nori_Xvision_VideoStop(reference)", config_.device,
+                            device_id_, stopped));
+        return false;
+    }
+    video_started_ = false;
+    if (!drain_sdk_buffers()) {
+        return false;
+    }
+    if (mjpeg_ref_header_.empty()) {
+        set_error("获取 MJPEG 参考帧超时或已取消，设备 " + config_.device);
+        return false;
+    }
+    return true;
 }
 
 bool NoriSdkCameraSource::configure_exposure() {
@@ -435,7 +793,8 @@ bool NoriSdkCameraSource::configure_exposure() {
         return false;
     }
 
-    sdk_configuration_ = {selected_video_.u_Width,
+    sdk_configuration_ = {selected_video_.u_Format,
+                          selected_video_.u_Width,
                           selected_video_.u_Height,
                           selected_video_.f_Fps,
                           actual_shutter,
@@ -454,7 +813,8 @@ NoriCameraTiming NoriSdkCameraSource::camera_timing() const {
             callback_queue_delay_timing_.summary(),
             decode_convert_timing_.summary(),
             dropped_callback_queue_count_.load(std::memory_order_relaxed),
-            unavailable_timestamp_count_.load(std::memory_order_relaxed)};
+            unavailable_timestamp_count_.load(std::memory_order_relaxed),
+            sdk_buffers_drained_.load(std::memory_order_relaxed)};
 }
 
 void NoriSdkCameraSource::record_camera_timing(
@@ -495,6 +855,9 @@ runtime::SourceResult NoriSdkCameraSource::capture(runtime::CameraFrame* frame) 
             return queue_closed_ || !pending_frames_.empty();
         });
         if (queue_closed_ || pending_frames_.empty()) {
+            if (v4l2_fatal_.load(std::memory_order_acquire)) {
+                return fatal_result();
+            }
             return {runtime::SourceStatus::cancelled,
                     "camera capture queue is closed"};
         }
@@ -522,8 +885,13 @@ runtime::SourceResult NoriSdkCameraSource::capture(runtime::CameraFrame* frame) 
 
     const auto decode_convert_started = std::chrono::steady_clock::now();
     cv::Mat decoded_image;
+    std::shared_ptr<void> frame_backing_owner;
     try {
         if (pending.media_type == VIDEO_MEDIA_TYPE_MJPG) {
+            auto pooled = frame_pool_->acquire(
+                static_cast<int>(pending.width), static_cast<int>(pending.height));
+            decoded_image = std::move(pooled.first);
+            frame_backing_owner = std::move(pooled.second);
             std::string decode_error;
             if (!jpeg_decoder_->decode(pending, decoded_image, decode_error)) {
                 set_error("capture 解码 MJPG 帧失败：" + decode_error +
@@ -548,8 +916,10 @@ runtime::SourceResult NoriSdkCameraSource::capture(runtime::CameraFrame* frame) 
                 set_error("capture YUYV 输出尺寸溢出，设备 " + config_.device);
                 return fatal_result();
             }
-            cv::Mat bgr(static_cast<int>(pending.height),
-                        static_cast<int>(pending.width), CV_8UC3);
+            auto pooled = frame_pool_->acquire(
+                static_cast<int>(pending.width), static_cast<int>(pending.height));
+            cv::Mat bgr = std::move(pooled.first);
+            frame_backing_owner = std::move(pooled.second);
             sdk_->yuyv_to_bgr24(pending.bytes.data(), bgr.data,
                                 static_cast<int>(pending.width),
                                 static_cast<int>(pending.height));
@@ -570,7 +940,8 @@ runtime::SourceResult NoriSdkCameraSource::capture(runtime::CameraFrame* frame) 
         set_error("capture 图像转换发生未知异常，设备 " + config_.device);
         return fatal_result();
     }
-    if (!vision::assign_bgr8_mat(&frame->image, std::move(decoded_image))) {
+    if (!vision::assign_bgr8_mat(&frame->image, std::move(decoded_image),
+                                 std::move(frame_backing_owner))) {
         set_error("capture 无法保留 BGR 图像帧，设备 " + config_.device);
         return fatal_result();
     }
@@ -638,6 +1009,7 @@ runtime::SourceResult NoriSdkCameraSource::prepare(runtime::CameraFrame* frame) 
 void NoriSdkCameraSource::cancel() noexcept {
     callback_context_->cancel_requested.store(true,
                                                std::memory_order_release);
+    signal_v4l2_cancel();
     close_queue();
 }
 
@@ -653,6 +1025,7 @@ void NoriSdkCameraSource::cancel_locked() noexcept {
                                                    std::memory_order_release);
     }
     configured_ = false;
+    signal_v4l2_cancel();
     close_queue();
 }
 
@@ -686,9 +1059,12 @@ void NoriSdkCameraSource::stop() noexcept {
     stop_locked();
 }
 
-void NoriSdkCameraSource::stop_locked() noexcept {
+bool NoriSdkCameraSource::stop_locked() noexcept {
     cancel_locked();
     wait_for_captures();
+    if (!stop_v4l2_capture()) {
+        return false;
+    }
 
     if (video_started_) {
         const uint32_t result = sdk_->video_stop(device_id_);
@@ -696,7 +1072,7 @@ void NoriSdkCameraSource::stop_locked() noexcept {
             set_error(sdk_error("Nori_Xvision_VideoStop", config_.device,
                                 device_id_, result));
             wait_for_callbacks();
-            return;
+            return false;
         }
         video_started_ = false;
     }
@@ -705,12 +1081,14 @@ void NoriSdkCameraSource::stop_locked() noexcept {
     // 此等待屏障覆盖 VideoStop 返回前已经通过准入检查的回调。
     wait_for_callbacks();
 
+    bool drained = true;
     if (device_video_initialized_) {
+        drained = drain_sdk_buffers();
         const uint32_t result = sdk_->device_video_uninit(device_id_);
         if (result != NORI_OK) {
             set_error(sdk_error("Nori_Xvision_DeviceVideoUnInit", config_.device,
                                 device_id_, result));
-            return;
+            return false;
         }
         device_video_initialized_ = false;
     }
@@ -719,12 +1097,13 @@ void NoriSdkCameraSource::stop_locked() noexcept {
         std::string error;
         if (!session_.release(&error) && !error.empty()) {
             set_error(error + "，设备 " + config_.device);
-            return;
+            return false;
         }
         session_acquired_ = false;
     }
 
     callback_capture_fps_meter_.reset();
+    return drained;
 }
 
 NoriSdkCameraSource::CaptureGuard::~CaptureGuard() noexcept {
@@ -779,27 +1158,40 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
         frame->buff_Length > buffer_length - frame->buff_Offset) {
         return NORI_OK;
     }
-    // 即使 SDK 并发调用回调，序号状态更新与入队也必须保持相同顺序。
+    // 在复制前串行化 SDK 回调，避免不同帧大小造成后到帧先入队。
     std::lock_guard<std::mutex> timestamp_lock(timestamp_mutex_);
-    callback_capture_fps_meter_.record();
-
     const auto* source = static_cast<const uint8_t*>(frame->pBufAddr);
+    std::vector<uint8_t> bytes(source + frame->buff_Offset,
+                               source + frame->buff_Offset + frame->buff_Length);
+    return enqueue_encoded_frame(std::move(bytes), frame->PixFormat.u_Format,
+        frame->PixFormat.u_Width, frame->PixFormat.u_Height,
+        frame->buffer.sequence, frame->buffer.flags, frame->buffer.timestamp);
+}
+
+uint32_t NoriSdkCameraSource::enqueue_encoded_frame(
+    std::vector<uint8_t> bytes, uint32_t media_type, uint32_t width,
+    uint32_t height, uint32_t sequence, uint32_t flags, const timeval& timestamp) {
+    if (bytes.empty() || bytes.size() > kMaxCallbackFrameBytes ||
+        callback_context_->cancel_requested.load(std::memory_order_acquire)) {
+        return NORI_OK;
+    }
+    // 调用方已持有 timestamp_mutex_；两种采集后端共用首帧基准和队列契约。
+    callback_capture_fps_meter_.record();
     PendingFrame pending;
-    pending.bytes.assign(source + frame->buff_Offset,
-                         source + frame->buff_Offset + frame->buff_Length);
-    pending.media_type = frame->PixFormat.u_Format;
-    pending.width = frame->PixFormat.u_Width;
-    pending.height = frame->PixFormat.u_Height;
+    pending.bytes = std::move(bytes);
+    pending.media_type = media_type;
+    pending.width = width;
+    pending.height = height;
     const auto received_ns = runtime::monotonic_timestamp_ns();
     // DECXIN CAMERA（USB 1bcf:2d4f）非触发模式实测 10 帧：buffer.flags 均为
     // 0x00012001（MONOTONIC + SOE），buffer.timestamp 标记为曝光开始的单调时间；
     // 与物理曝光的误差及硬触发模式尚未验证，不能据此认定硬件同步精度。
     // Frame_Time 实测接近主机实时时钟，不能替代 buffer.timestamp；回调时间也不作锚点。
     const bool exposure_start_monotonic =
-        (frame->buffer.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
-        (frame->buffer.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK) == V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+        (flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
+        (flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK) == V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
     const auto exposure_start_ns = runtime::timeval_to_nanoseconds(
-        frame->buffer.timestamp.tv_sec, frame->buffer.timestamp.tv_usec);
+        timestamp.tv_sec, timestamp.tv_usec);
     if (!exposure_start_monotonic || !exposure_start_ns) {
         unavailable_timestamp_count_.fetch_add(1, std::memory_order_relaxed);
         if (!first_hw_frame_cnt_ && logger_ != nullptr) {
@@ -809,14 +1201,14 @@ uint32_t NoriSdkCameraSource::enqueue_frame(FRAME_BUFFER_DATA* frame) {
             std::snprintf(event.text.data(), event.text.size(),
                           "诊断: SDK首帧时间不可用，仅影响主机时间对照，设备序号同步继续 "
                           "device=%s seq=%u flags=0x%08x ts=%lld/%lld",
-                          config_.device.c_str(), frame->buffer.sequence, frame->buffer.flags,
-                          static_cast<long long>(frame->buffer.timestamp.tv_sec),
-                          static_cast<long long>(frame->buffer.timestamp.tv_usec));
+                          config_.device.c_str(), sequence, flags,
+                          static_cast<long long>(timestamp.tv_sec),
+                          static_cast<long long>(timestamp.tv_usec));
             logger_->try_submit(event);
         }
     }
     // 无论 SDK 时间是否可用，都保留真正的首帧号与图像，避免跳帧造成触发配对错位。
-    pending.trigger_event = {frame->buffer.sequence, false, sdk_configuration_.exposure_us,
+    pending.trigger_event = {sequence, false, sdk_configuration_.exposure_us,
                             static_cast<double>(received_ns) / 1e6,
                             exposure_start_monotonic && exposure_start_ns ? *exposure_start_ns : -1};
     if (!first_hw_frame_cnt_) {

@@ -33,8 +33,8 @@ class DeviceApplicationEntryTest(unittest.TestCase):
         with path.open("w") as output:
             config.write(output)
 
-    def run_app(self):
-        return subprocess.run([str(GUIDANCE_BINARY)], cwd=self.root,
+    def run_app(self, *arguments):
+        return subprocess.run([str(GUIDANCE_BINARY), *arguments], cwd=self.root,
                               capture_output=True, text=True, timeout=5)
 
     def test_missing_default_file(self):
@@ -76,6 +76,32 @@ class DeviceApplicationEntryTest(unittest.TestCase):
                 self.assertEqual(process.returncode, 2, process.stderr)
                 self.assertNotIn("打开共享下位机串口", process.stderr)
 
+    def test_explicit_configuration_and_invalid_arguments(self):
+        self.write_config()
+        selected = self.root / "selected 320.conf"
+        default = self.config_directory / GUIDANCE_CONFIG.name
+        default.rename(selected)
+        for path in [selected, Path(selected.name)]:
+            process = self.run_app("--config", str(path))
+            self.assertEqual(process.returncode, 1, process.stderr)
+            self.assertIn("打开共享下位机串口", process.stderr)
+            self.assertIn(str(selected), process.stdout)
+        original = selected.read_bytes()
+        default.write_text("invalid default configuration")
+        process = self.run_app("--config", str(selected))
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(selected.read_bytes(), original)
+        for arguments in [("--config",), ("--config", ""), ("--unknown",),
+                          ("--config", str(selected), "--config", str(selected)),
+                          ("--config", "missing.conf")]:
+            with self.subTest(arguments=arguments):
+                process = self.run_app(*arguments)
+                self.assertEqual(process.returncode, 2, process.stderr)
+                self.assertNotIn("打开共享下位机串口", process.stderr)
+        process = self.run_app("--help")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertIn("--config", process.stdout)
+
     def test_launcher(self):
         scripts = self.root / "scripts"
         scripts.mkdir()
@@ -85,7 +111,7 @@ class DeviceApplicationEntryTest(unittest.TestCase):
         self.write_config()
         script = scripts / "run_guidance.sh"
         shutil.copy2(SCRIPTS / script.name, script)
-        for obsolete in [["--config", "unused"], ["--", "--timing"]]:
+        for obsolete in [["--config"], ["--", "--timing"]]:
             process = subprocess.run([str(script), *obsolete], cwd=unrelated,
                                      capture_output=True, text=True, timeout=5)
             self.assertEqual(process.returncode, 2, process.stderr)
@@ -94,6 +120,16 @@ class DeviceApplicationEntryTest(unittest.TestCase):
                                  cwd=unrelated, capture_output=True, text=True, timeout=5)
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertIn("打开共享下位机串口", process.stderr)
+        selected = unrelated / "selected config.conf"
+        shutil.copy2(self.config_directory / GUIDANCE_CONFIG.name, selected)
+        (self.config_directory / GUIDANCE_CONFIG.name).unlink()
+        process = subprocess.run(
+            [str(script), "--skip-build", "--build-dir", build,
+             "--config", selected.name], cwd=unrelated,
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertIn("打开共享下位机串口", process.stderr)
+        self.assertIn(str(selected), process.stdout)
 
 if __name__ == "__main__":
     unittest.main()

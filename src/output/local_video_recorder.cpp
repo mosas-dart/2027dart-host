@@ -8,13 +8,16 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <csetjmp>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <opencv2/imgcodecs.hpp>
+#include <jpeglib.h>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 #include <system_error>
@@ -54,37 +57,139 @@ void write_fourcc(std::uint8_t* dst, const char (&tag)[5]) noexcept {
     std::memcpy(dst, tag, 4);
 }
 
-bool encode_jpeg_frame(const cv::Mat& image, std::vector<std::uint8_t>* output,
-                       std::string* error) {
-    if (output == nullptr || image.empty() || image.type() != CV_8UC3) {
-        if (error != nullptr) {
-            *error = "invalid frame for MJPEG encoding";
+/** @brief 对 BGR8 图像执行快速 180 度翻转，避免 OpenCV 通用路径的逐字节慢循环。 */
+void flip_180_bgr24(const cv::Mat& source, cv::Mat& dst) {
+    dst.create(source.rows, source.cols, CV_8UC3);
+    const int height = source.rows;
+    const int width = source.cols;
+    for (int y = 0; y < height; ++y) {
+        const std::uint8_t* src = source.ptr<std::uint8_t>(y);
+        std::uint8_t* out = dst.ptr<std::uint8_t>(height - 1 - y) + width * 3;
+        int x = 0;
+        for (; x + 4 <= width; x += 4, src += 12) {
+            out -= 12;
+            out[9] = src[0];
+            out[10] = src[1];
+            out[11] = src[2];
+            out[6] = src[3];
+            out[7] = src[4];
+            out[8] = src[5];
+            out[3] = src[6];
+            out[4] = src[7];
+            out[5] = src[8];
+            out[0] = src[9];
+            out[1] = src[10];
+            out[2] = src[11];
         }
-        return false;
-    }
-    // MJPEG 后端会截断奇数尺寸；仅对编码副本补边，保留传感器原始像素、
-    // 算法几何关系及起飞窗口缓冲区的容量统计。
-    cv::Mat padded;
-    const cv::Mat* encoded = &image;
-    if (image.cols % 2 || image.rows % 2) {
-        cv::copyMakeBorder(image, padded, 0, image.rows % 2, 0, image.cols % 2,
-                           cv::BORDER_REPLICATE);
-        encoded = &padded;
-    }
-    output->clear();
-    const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, kJpegQuality};
-    if (!cv::imencode(".jpg", *encoded, *output, params) || output->empty()) {
-        if (error != nullptr) {
-            *error = "cv::imencode MJPEG frame failed";
+        for (; x < width; ++x, src += 3) {
+            out -= 3;
+            out[0] = src[0];
+            out[1] = src[1];
+            out[2] = src[2];
         }
-        return false;
     }
-    return true;
 }
 
 }  // namespace
 
 namespace detail {
+
+/** @brief 复用 libjpeg-turbo 压缩上下文与目标缓冲区，降低逐帧 JPEG 编码开销。 */
+class JpegEncoder final {
+public:
+    JpegEncoder() {
+        cinfo_.err = jpeg_std_error(&error_.manager);
+        error_.manager.error_exit = [](j_common_ptr info) {
+            auto* failure = reinterpret_cast<Error*>(info->err);
+            info->err->format_message(info, failure->message);
+            std::longjmp(failure->jump, 1);
+        };
+        if (setjmp(error_.jump)) {
+            jpeg_destroy_compress(&cinfo_);
+            throw std::runtime_error(error_.message);
+        }
+        jpeg_create_compress(&cinfo_);
+    }
+
+    ~JpegEncoder() {
+        jpeg_destroy_compress(&cinfo_);
+        std::free(dest_buffer_);
+    }
+
+    JpegEncoder(const JpegEncoder&) = delete;
+    JpegEncoder& operator=(const JpegEncoder&) = delete;
+
+    bool encode(const cv::Mat& image, std::vector<std::uint8_t>* output,
+                std::string* error) {
+        if (output == nullptr || image.empty() || image.type() != CV_8UC3) {
+            if (error != nullptr) {
+                *error = "invalid frame for MJPEG encoding";
+            }
+            return false;
+        }
+        // MJPEG 后端会截断奇数尺寸；仅对编码副本补边，保留传感器原始像素、
+        // 算法几何关系及起飞窗口缓冲区的容量统计。
+        const cv::Mat* encoded = &image;
+        if (image.cols % 2 || image.rows % 2) {
+            cv::copyMakeBorder(image, padded_, 0, image.rows % 2, 0,
+                               image.cols % 2, cv::BORDER_REPLICATE);
+            encoded = &padded_;
+        }
+        return encode_aligned(*encoded, output, error);
+    }
+
+private:
+    bool encode_aligned(const cv::Mat& encoded,
+                        std::vector<std::uint8_t>* output,
+                        std::string* error) {
+        if (setjmp(error_.jump)) {
+            jpeg_abort_compress(&cinfo_);
+            if (error != nullptr) {
+                *error = error_.message[0] != '\0'
+                             ? error_.message
+                             : "libjpeg-turbo MJPEG encode failed";
+            }
+            return false;
+        }
+
+        unsigned long out_size = dest_capacity_;
+        jpeg_mem_dest(&cinfo_, &dest_buffer_, &out_size);
+        cinfo_.image_width = static_cast<JDIMENSION>(encoded.cols);
+        cinfo_.image_height = static_cast<JDIMENSION>(encoded.rows);
+        cinfo_.input_components = 3;
+        cinfo_.in_color_space = JCS_EXT_BGR;
+        jpeg_set_defaults(&cinfo_);
+        jpeg_set_quality(&cinfo_, kJpegQuality, TRUE);
+        jpeg_start_compress(&cinfo_, TRUE);
+        while (cinfo_.next_scanline < cinfo_.image_height) {
+            JSAMPROW row = const_cast<JSAMPROW>(
+                encoded.ptr<std::uint8_t>(static_cast<int>(cinfo_.next_scanline)));
+            jpeg_write_scanlines(&cinfo_, &row, 1);
+        }
+        jpeg_finish_compress(&cinfo_);
+        if (out_size > dest_capacity_) {
+            dest_capacity_ = out_size;
+        }
+        if (dest_buffer_ == nullptr || out_size == 0) {
+            if (error != nullptr) {
+                *error = "libjpeg-turbo MJPEG encode produced empty buffer";
+            }
+            return false;
+        }
+        output->assign(dest_buffer_, dest_buffer_ + out_size);
+        return true;
+    }
+
+    struct Error {
+        jpeg_error_mgr manager;
+        std::jmp_buf jump;
+        char message[JMSG_LENGTH_MAX];
+    } error_{};
+    jpeg_compress_struct cinfo_{};
+    cv::Mat padded_;
+    unsigned char* dest_buffer_ = nullptr;
+    unsigned long dest_capacity_ = 0;
+};
 
 /**
  * @brief 直接复用 libjpeg-turbo 编码后的 JPEG 字节流封装标准 RIFF AVI（MJPG + idx1）。
@@ -337,7 +442,8 @@ LocalVideoRecorder::LocalVideoRecorder(
     LocalVideoRecorderOptions options)
     : session_(std::move(session)),
       options_(std::move(options)),
-      recording_writer_(std::make_unique<detail::AviMjpegWriter>()) {
+      recording_writer_(std::make_unique<detail::AviMjpegWriter>()),
+      jpeg_encoder_(std::make_unique<detail::JpegEncoder>()) {
     if (session_ == nullptr) {
         set_error("local recording session is null");
     } else if (!session_->valid()) {
@@ -490,8 +596,12 @@ bool LocalVideoRecorder::prepare_recording_frame(
     }
 
     // 翻转仅发生在内录私有副本上；控制与其他输出继续使用原始图像。
-    cv::Mat rendered;
-    cv::flip(source, rendered, -1);
+    const auto& config = session_->config();
+    const bool exact_size =
+        source.cols == config.width && source.rows == config.height;
+    cv::Mat temp_rendered;
+    cv::Mat& rendered = exact_size ? *output : temp_rendered;
+    flip_180_bgr24(source, rendered);
     if (options_.draw_visualization) {
         auto detection = frame.vision_detection;
         detection.observation.center.u =
@@ -511,12 +621,9 @@ bool LocalVideoRecorder::prepare_recording_frame(
             detail::make_legacy_overlay(frame.overlay, frame.flight_state));
     }
 
-    const auto& config = session_->config();
-    if (rendered.cols != config.width || rendered.rows != config.height) {
+    if (!exact_size) {
         cv::resize(rendered, *output, cv::Size(config.width, config.height),
                    0.0, 0.0, cv::INTER_LINEAR);
-    } else {
-        *output = std::move(rendered);
     }
     if (output->empty() || output->type() != CV_8UC3 ||
         output->size() != cv::Size(config.width, config.height)) {
@@ -558,13 +665,14 @@ bool LocalVideoRecorder::open_recording(std::uint64_t generation) {
 }
 
 bool LocalVideoRecorder::write_recording_frame(const cv::Mat& image) {
-    if (recording_writer_ == nullptr || !recording_writer_->is_open()) {
+    if (recording_writer_ == nullptr || !recording_writer_->is_open() ||
+        jpeg_encoder_ == nullptr) {
         set_error("recording output is not open");
         return false;
     }
     std::vector<std::uint8_t> jpeg;
     std::string error;
-    if (!encode_jpeg_frame(image, &jpeg, &error) ||
+    if (!jpeg_encoder_->encode(image, &jpeg, &error) ||
         !recording_writer_->write_jpeg(jpeg.data(), jpeg.size(), &error)) {
         set_error(std::move(error));
         return false;
@@ -598,25 +706,44 @@ bool LocalVideoRecorder::finalize_recording(
                   paths.video.string());
         return false;
     }
-    std::uint64_t video_frame_count = 0;
-    cv::Mat decoded_frame;
     const auto& config = session_->config();
     const cv::Size encoded_size(config.width + config.width % 2,
                                 config.height + config.height % 2);
-    while (video.read(decoded_frame)) {
-        if (decoded_frame.size() != encoded_size) {
-            set_error("finalized recording AVI dimensions mismatch: " +
-                      paths.video.string());
-            return false;
-        }
-        ++video_frame_count;
+    const double prop_width = video.get(cv::CAP_PROP_FRAME_WIDTH);
+    const double prop_height = video.get(cv::CAP_PROP_FRAME_HEIGHT);
+    const double prop_count = video.get(cv::CAP_PROP_FRAME_COUNT);
+    if (std::llround(prop_width) != encoded_size.width ||
+        std::llround(prop_height) != encoded_size.height) {
+        set_error("finalized recording AVI dimensions mismatch: " +
+                  paths.video.string());
+        return false;
     }
-    video.release();
-    if (video_frame_count != expected_frame_count) {
+    if (prop_count < 0 ||
+        static_cast<std::uint64_t>(std::llround(prop_count)) !=
+            expected_frame_count) {
         set_error("finalized recording AVI frame count mismatch: " +
                   paths.video.string());
         return false;
     }
+    if (expected_frame_count > 0) {
+        cv::Mat decoded_frame;
+        if (!video.read(decoded_frame) || decoded_frame.size() != encoded_size) {
+            set_error("finalized recording AVI dimensions mismatch: " +
+                      paths.video.string());
+            return false;
+        }
+        if (expected_frame_count > 1) {
+            video.set(cv::CAP_PROP_POS_FRAMES,
+                      static_cast<double>(expected_frame_count - 1));
+            if (!video.read(decoded_frame) ||
+                decoded_frame.size() != encoded_size) {
+                set_error("finalized recording AVI frame count mismatch: " +
+                          paths.video.string());
+                return false;
+            }
+        }
+    }
+    video.release();
     return true;
 }
 
@@ -646,6 +773,7 @@ bool LocalVideoRecorder::persist_buffered_window(bool complete) {
     std::string encode_error;
 
     const auto encode_worker = [&]() {
+        detail::JpegEncoder encoder;
         while (true) {
             const std::size_t index =
                 next_index.fetch_add(1, std::memory_order_relaxed);
@@ -654,8 +782,8 @@ bool LocalVideoRecorder::persist_buffered_window(bool complete) {
                 return;
             }
             std::string local_error;
-            if (!encode_jpeg_frame(buffered_frames_[index],
-                                   &encoded_frames[index], &local_error)) {
+            if (!encoder.encode(buffered_frames_[index],
+                                &encoded_frames[index], &local_error)) {
                 encode_failed.store(true, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(encode_error_mutex);
                 if (encode_error.empty()) {
@@ -666,12 +794,13 @@ bool LocalVideoRecorder::persist_buffered_window(bool complete) {
         }
     };
 
+    // 保留部分 CPU 核心给 100 Hz 相机采集与视觉流水线，避免持久化期间丢帧。
     const std::size_t worker_count =
         frame_count >= 8
             ? std::min<std::size_t>(
                   frame_count,
-                  std::clamp<std::size_t>(std::thread::hardware_concurrency(),
-                                          1, 4))
+                  std::clamp<std::size_t>(
+                      std::thread::hardware_concurrency() / 2, 1, 2))
             : 1;
     if (worker_count > 1) {
         std::vector<std::thread> workers;

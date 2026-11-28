@@ -8,7 +8,7 @@
 namespace {
 
 constexpr VisionConfig kDefaultConfig{
-    {0, 0, 320, 240},
+    {0, 0, 800, 600},
     {35, 85, 80, 255, 100, 255},
     40,
     40,
@@ -135,23 +135,84 @@ bool VisionRecognizer::scan_coarse_pooled(const cv::Mat& frame,
     // 采用宽高各减半（像素总量为 1/4）进行整图池化粗筛
     const int pooled_width = frame.cols / 2;
     const int pooled_height = frame.rows / 2;
-    pooled_frame_.create(cv::Size(pooled_width, pooled_height), frame.type());
-    cv::resize(frame, pooled_frame_, cv::Size(pooled_width, pooled_height), 0,
-               0, cv::INTER_AREA);
+    pooled_mask_.create(cv::Size(pooled_width, pooled_height), CV_8UC1);
 
-    pooled_hsv_.create(pooled_frame_.size(), CV_8UC3);
-    pooled_mask_.create(pooled_frame_.size(), CV_8UC1);
-    cv::cvtColor(pooled_frame_, pooled_hsv_, cv::COLOR_BGR2HSV);
-    cv::inRange(
-        pooled_hsv_,
-        cv::Scalar(config_.threshold.h_min, config_.threshold.s_min,
-                   config_.threshold.v_min),
-        cv::Scalar(config_.threshold.h_max, config_.threshold.s_max,
-                   config_.threshold.v_max),
-        pooled_mask_);
+    if ((frame.cols & 1) == 0 && (frame.rows & 1) == 0) {
+        // 单线程融合 2x2 盒式均值、BGR->HSV 与阈值掩码，避免 4 线程 OpenCV 池与采集/输出争抢。
+        const int h_min = config_.threshold.h_min;
+        const int h_max = config_.threshold.h_max;
+        const int s_min = config_.threshold.s_min;
+        const int s_max = config_.threshold.s_max;
+        const int v_min = config_.threshold.v_min;
+        const int v_max = config_.threshold.v_max;
+        std::size_t non_zero = 0;
 
-    if (cv::countNonZero(pooled_mask_) == 0) {
-        return false;
+        for (int py = 0; py < pooled_height; ++py) {
+            const std::uint8_t* p0 = frame.ptr<std::uint8_t>(py * 2);
+            const std::uint8_t* p1 = frame.ptr<std::uint8_t>(py * 2 + 1);
+            std::uint8_t* dst = pooled_mask_.ptr<std::uint8_t>(py);
+            for (int px = 0; px < pooled_width; ++px, p0 += 6, p1 += 6) {
+                const int b = (p0[0] + p0[3] + p1[0] + p1[3] + 2) >> 2;
+                const int g = (p0[1] + p0[4] + p1[1] + p1[4] + 2) >> 2;
+                const int r = (p0[2] + p0[5] + p1[2] + p1[5] + 2) >> 2;
+                const int vmax = std::max(b, std::max(g, r));
+                if (vmax < v_min || vmax > v_max) {
+                    dst[px] = 0;
+                    continue;
+                }
+                const int vmin = std::min(b, std::min(g, r));
+                const int diff = vmax - vmin;
+                const int s = (vmax == 0 || diff == 0)
+                                  ? 0
+                                  : (diff * 255 + (vmax >> 1)) / vmax;
+                if (s < s_min || s > s_max) {
+                    dst[px] = 0;
+                    continue;
+                }
+                int h = 0;
+                if (diff != 0) {
+                    if (vmax == r) {
+                        h = (30 * (g - b) + (g >= b ? diff >> 1 : -(diff >> 1))) / diff;
+                    } else if (vmax == g) {
+                        h = 60 + (30 * (b - r) + (b >= r ? diff >> 1 : -(diff >> 1))) / diff;
+                    } else {
+                        h = 120 + (30 * (r - g) + (r >= g ? diff >> 1 : -(diff >> 1))) / diff;
+                    }
+                    if (h < 0) {
+                        h += 180;
+                    } else if (h >= 180) {
+                        h -= 180;
+                    }
+                }
+                if (h >= h_min && h <= h_max) {
+                    dst[px] = 255;
+                    ++non_zero;
+                } else {
+                    dst[px] = 0;
+                }
+            }
+        }
+        if (non_zero == 0) {
+            return false;
+        }
+    } else {
+        pooled_frame_.create(cv::Size(pooled_width, pooled_height), frame.type());
+        cv::resize(frame, pooled_frame_, cv::Size(pooled_width, pooled_height), 0,
+                   0, cv::INTER_AREA);
+
+        pooled_hsv_.create(pooled_frame_.size(), CV_8UC3);
+        cv::cvtColor(pooled_frame_, pooled_hsv_, cv::COLOR_BGR2HSV);
+        cv::inRange(
+            pooled_hsv_,
+            cv::Scalar(config_.threshold.h_min, config_.threshold.s_min,
+                       config_.threshold.v_min),
+            cv::Scalar(config_.threshold.h_max, config_.threshold.s_max,
+                       config_.threshold.v_max),
+            pooled_mask_);
+
+        if (cv::countNonZero(pooled_mask_) == 0) {
+            return false;
+        }
     }
 
     const int label_count = cv::connectedComponentsWithStats(
@@ -229,8 +290,11 @@ VisionResult VisionRecognizer::process(const cv::Mat& frame) {
                 scan_roi(frame, tracking_roi, detected_blob)) {
                 found = true;
             }
+        } else if (frame.cols <= 320 && frame.rows <= 240) {
+            // QVGA 及以下保留每个目标像素；初始搜索和重捕获仅扫描配置 ROI。
+            found = scan_roi(frame, config_.initial_roi, detected_blob);
         } else {
-            // 全局搜索态：
+            // VGA/SVGA 等较大画幅保留既有链路：先池化粗筛，再以原像素精检。
             // 1. 先用原画幅 1/4 像素量（宽高各 1/2）进行整图池化粗筛
             VisionRoi coarse_roi{};
             if (scan_coarse_pooled(frame, coarse_roi)) {

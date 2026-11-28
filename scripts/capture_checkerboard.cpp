@@ -31,8 +31,8 @@ struct Options {
   std::string camera = "0";
   int columns = 0;
   int rows = 0;
-  int width = 640;
-  int height = 480;
+  int width = 800;
+  int height = 600;
   int target_count = 20;
   double save_interval_seconds = 2.0;
   fs::path output_dir = "calibration_images";
@@ -46,13 +46,13 @@ void printUsage(const char* program) {
   std::cout
       << "用法：" << program
       << " --columns N --rows N [选项]\n"
-      << "无屏幕采集棋盘格标定图片；检测到完整棋盘格后自动保存。\n\n"
+      << "无屏幕采集棋盘格标定图片；检测到完整棋盘格后直接保存未旋转的原图。\n\n"
       << "选项：\n"
       << "  --camera SOURCE        摄像头编号或设备路径，默认 0\n"
       << "  --columns N            棋盘格内角点列数（至少 3）\n"
       << "  --rows N               棋盘格内角点行数（至少 3）\n"
-      << "  --width N              请求采集宽度，默认 640\n"
-      << "  --height N             请求采集高度，默认 480\n"
+      << "  --width N              请求采集宽度，默认 800\n"
+      << "  --height N             请求采集高度，默认 600\n"
       << "  --target-count N       采集张数，默认 20\n"
       << "  --save-interval SEC    两次保存的最小间隔秒数，默认 2\n"
       << "  --output-dir PATH      图片目录根路径，默认 calibration_images\n"
@@ -229,6 +229,11 @@ fs::path imagePath(const fs::path& directory, int image_number) {
   return directory / filename.str();
 }
 
+/**
+ * @brief 在原始图像上检测棋盘并保存未旋转的 PNG，供离线标定使用。
+ * @param options 摄像头、棋盘尺寸及图片保存配置。
+ * @return 正常结束或手动中断返回 0，采集或保存失败返回 1。
+ */
 int runCapture(const Options& options) {
   cv::VideoCapture capture;
   if (isCameraIndex(options.camera)) {
@@ -268,16 +273,13 @@ int runCapture(const Options& options) {
   int saved_count = 0;
 
   while (saved_count < options.target_count && !g_stop_requested) {
-    cv::Mat oriented_frame;
-    cv::rotate(frame, oriented_frame, cv::ROTATE_180);
-
     std::vector<cv::Point2f> corners;
-    const bool found = detectCheckerboard(oriented_frame, pattern_size, corners);
+    const bool found = detectCheckerboard(frame, pattern_size, corners);
     const auto current_time = Clock::now();
 
     if (found && current_time >= next_save_time) {
       const fs::path path = imagePath(session_directory, saved_count + 1);
-      if (!cv::imwrite(path.string(), oriented_frame)) {
+      if (!cv::imwrite(path.string(), frame)) {
         std::cerr << "保存图片失败：" << path.string() << '\n';
         return 1;
       }

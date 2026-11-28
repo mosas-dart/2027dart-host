@@ -39,7 +39,7 @@ int main() {
         return app::SimulationConfigLoader::load(fixture.write(text), &cfg, &error);
     };
     CHECK(load(base));
-    CHECK(cfg.app.camera.width == 640 && cfg.app.camera.height == 480);
+    CHECK(cfg.app.camera.width == 800 && cfg.app.camera.height == 600);
     CHECK(cfg.app.camera.fps == 120);
     CHECK(cfg.app.algorithms.attitude.launch_speed_mps == 16);
     CHECK(cfg.app.algorithms.attitude.launch_detection_mode == runtime::LaunchDetectionMode::two_stage);
@@ -78,8 +78,8 @@ int main() {
     const auto mapped=algorithms.command_mapper->map(command.command.overload_g,context);
     CHECK(mapped.command.valid);
     CHECK_NEAR(mapped.trace.command_overload.value,0.3,1e-12);
-    CHECK(cfg.app.algorithms.vision_config.initial_roi.width == 640);
-    CHECK(cfg.app.algorithms.vision_config.initial_roi.height == 480);
+    CHECK(cfg.app.algorithms.vision_config.initial_roi.width == 800);
+    CHECK(cfg.app.algorithms.vision_config.initial_roi.height == 600);
     CHECK(cfg.app.algorithms.vision_config.min_blob_area == 1);
     CHECK(cfg.app.algorithms.vision_config.threshold.h_max == 85);
     CHECK(cfg.app.output.mode == output::OutputMode::match);

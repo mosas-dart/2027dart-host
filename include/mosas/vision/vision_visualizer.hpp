@@ -21,7 +21,9 @@ public:
     static void draw_result(cv::Mat& frame, const VisionResult& result);
 
     /**
-     * @brief 在左上角绘制白色引导数据，并按 roll 在画面中心绘制姿态十字。
+     * @brief 绘制白色引导、姿态及状态文字，不绘制中心姿态十字。
+     * @note 宽不超过 320 且高不超过 240 时使用上下分区紧凑标签，
+     *       文字按行宽适配；较大画幅保持原有左上角布局。
      * @param frame 原地绘制的 BGR 图像；无效图像保持不变。
      * @param data 当前帧的引导、姿态和杆臂补偿距离快照；距离单位 m，显示两位小数或 N/A。
      */

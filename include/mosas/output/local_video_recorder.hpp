@@ -25,6 +25,7 @@ namespace mosas::output {
 
 namespace detail {
 class AviMjpegWriter;
+class JpegEncoder;
 }  // namespace detail
 
 struct LocalVideoRecorderOptions {
@@ -86,6 +87,7 @@ private:
     LocalVideoRecorderOptions options_;
     cv::Mat recording_bgr_frame_;
     std::unique_ptr<detail::AviMjpegWriter> recording_writer_;
+    std::unique_ptr<detail::JpegEncoder> jpeg_encoder_;
     std::vector<cv::Mat> buffered_frames_;
     std::size_t buffered_pixel_bytes_ = 0;
     std::uint64_t recording_frame_index_ = 0;

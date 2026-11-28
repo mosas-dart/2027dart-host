@@ -2,6 +2,7 @@
 #include <mosas/app/app_config.hpp>
 #include <mosas/guidance/inertial_angle_los_filter.hpp>
 #include <mosas/guidance/pinhole_los_estimator.hpp>
+#include <mosas/output/local_recording_session.hpp>
 #include <mosas/runtime/flight_state_estimator.hpp>
 #include "command_output_test_support.hpp"
 #include "test_support.hpp"
@@ -40,9 +41,51 @@ mosas::domain::CommandOutputContext output_context() {
 }
 int main() {
     using namespace mosas;
+    const app::AppConfig defaults;
+    CHECK(defaults.camera.width == 800 && defaults.camera.height == 600);
+    CHECK(defaults.algorithms.vision_config.initial_roi.width == 800);
+    CHECK(defaults.algorithms.vision_config.initial_roi.height == 600);
+    CHECK(defaults.wireless.width == 800 && defaults.wireless.height == 600);
+    const output::LocalRecordingConfig recording_defaults;
+    CHECK(recording_defaults.width == 800 && recording_defaults.height == 600);
     Fixture file;app::AppConfig config;std::string error;
     const auto root=std::filesystem::path(MOSAS_SOURCE_DIR)/"config";
+    app::AppConfig qvga;
+    CHECK(app::AppConfigLoader::load(root/"mosas_guidance_qvga.conf",&qvga,&error));
+    CHECK(qvga.camera.width == 320 && qvga.camera.height == 240);
+    CHECK(qvga.camera.fps == 120 && qvga.camera.pixel_format == "YUYV");
+    CHECK(qvga.algorithms.vision_config.initial_roi.width == 320);
+    CHECK(qvga.algorithms.vision_config.initial_roi.height == 240);
+    CHECK(qvga.algorithms.vision_config.found_range_x == 40);
+    CHECK(qvga.algorithms.vision_config.found_range_y == 40);
+    CHECK(qvga.wireless.width == 320 && qvga.wireless.height == 240);
+    CHECK(qvga.output.draw_visualization);
+    CHECK(qvga.hard_sync.trig_div == 10);
     CHECK(app::AppConfigLoader::load(root/"mosas_guidance.conf",&config,&error));
+    CHECK(config.camera.width == 800 && config.camera.height == 600);
+    CHECK(config.camera.pixel_format == "MJPEG");
+    CHECK(config.wireless.width == 800 && config.wireless.height == 600);
+    CHECK_NEAR(qvga.guidance.camera_intrinsics.fx, config.guidance.camera_intrinsics.fx * 0.4, 1e-9);
+    CHECK_NEAR(qvga.guidance.camera_intrinsics.fy, config.guidance.camera_intrinsics.fy * 0.4, 1e-9);
+    CHECK_NEAR(qvga.guidance.camera_intrinsics.cx, config.guidance.camera_intrinsics.cx * 0.4, 1e-9);
+    CHECK_NEAR(qvga.guidance.camera_intrinsics.cy, config.guidance.camera_intrinsics.cy * 0.4, 1e-9);
+    CHECK(qvga.guidance.camera_intrinsics.distortion == config.guidance.camera_intrinsics.distortion);
+    CHECK(output::match_window_fits_memory(800, 600, 120, 6400));
+    CHECK(!output::match_window_fits_memory(800, 600, 120, 6401));
+    // 同视场比例缩放像素和内参后，去畸变的机体系视线保持不变。
+    guidance::PinholeLosEstimator estimator;
+    domain::VisionDetection detection;
+    detection.observation.valid = true;
+    detection.observation.center = {750, 550};
+    const auto svga_los = estimator.estimate(detection, config.guidance.camera_intrinsics,
+                                            config.guidance.dart_from_camera);
+    detection.observation.center = {300, 220};
+    const auto qvga_los = estimator.estimate(detection, qvga.guidance.camera_intrinsics,
+                                            qvga.guidance.dart_from_camera);
+    CHECK(svga_los.valid && qvga_los.valid);
+    CHECK_NEAR(svga_los.direction.x, qvga_los.direction.x, 1e-12);
+    CHECK_NEAR(svga_los.direction.y, qvga_los.direction.y, 1e-12);
+    CHECK_NEAR(svga_los.direction.z, qvga_los.direction.z, 1e-12);
     CHECK(!config.enable_timing_statistics);
     CHECK_NEAR(config.algorithms.attitude.gyro_stationary_threshold_rad_s,0.05,1e-12);
     CHECK_NEAR(config.algorithms.attitude.accel_filter_alpha,0.02,1e-12);
@@ -63,13 +106,14 @@ int main() {
     CHECK(config.guidance.imu_stream_timeout_ms==500 && config.guidance.camera_stream_timeout_ms==1000);
     CHECK(file.load("imu_stream_timeout_ms=250\ncamera_stream_timeout_ms=750\n",config,error));
     CHECK(config.guidance.imu_stream_timeout_ms==250 && config.guidance.camera_stream_timeout_ms==750);
-    CHECK(config.algorithms.vision_config.initial_roi.width==640);
-    CHECK_NEAR(config.guidance.camera_intrinsics.fx,486.244430986463,1e-9);
-    CHECK_NEAR(config.guidance.camera_intrinsics.fy,486.544705399672,1e-9);
-    CHECK_NEAR(config.guidance.camera_intrinsics.cx,307.810501121211,1e-9);
-    CHECK_NEAR(config.guidance.camera_intrinsics.cy,243.693205492819,1e-9);
+    CHECK(config.algorithms.vision_config.initial_roi.width==800);
+    CHECK(config.algorithms.vision_config.initial_roi.height==600);
+    CHECK_NEAR(config.guidance.camera_intrinsics.fx,599.4809,1e-9);
+    CHECK_NEAR(config.guidance.camera_intrinsics.fy,599.2263,1e-9);
+    CHECK_NEAR(config.guidance.camera_intrinsics.cx,429.6670,1e-9);
+    CHECK_NEAR(config.guidance.camera_intrinsics.cy,305.4388,1e-9);
     CHECK(config.guidance.camera_intrinsics.distortion ==
-          (std::array<double,5>{0.1770,-0.1950,0,0,0}));
+          (std::array<double,5>{0.174841,-0.204474,0,0,0}));
     CHECK(config.guidance.dart_from_camera.matrix() ==
           (std::array<double,9>{1,0,0,0,-1,0,0,0,-1}));
     CHECK(file.load("distortion_k1=-0.24\ndistortion_k2=0.08\ndistortion_p1=0.003\n"

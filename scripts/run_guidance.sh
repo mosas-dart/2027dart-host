@@ -7,17 +7,19 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${PROJECT_ROOT}/build/guidance-app"
 BUILD_DIR_SPECIFIED=0
 SKIP_BUILD=0
+APP_ARGUMENTS=()
 
 usage() {
     cat <<'EOF'
-用法：run_guidance.sh [构建选项]
+用法：run_guidance.sh [构建选项] [--config PATH]
 
 选项：
+  --config PATH     选择配置文件；相对路径基于调用目录，不复制或覆盖文件
   --build-dir PATH   构建目录，默认 build/guidance-app
   --skip-build       跳过 CMake 配置和编译
   -h, --help         显示帮助
 
-场上程序无命令行参数；源码版读取 config/mosas_guidance.conf，
+不指定 --config 时，源码版读取 config/mosas_guidance.conf，
 安装版读取安装配置目录中的 mosas_guidance.conf（默认 <prefix>/etc/mosas/）。
 设备、算法、输出和耗时统计开关均在对应文件中修改；构建选项仅用于源码树。
 EOF
@@ -25,6 +27,18 @@ EOF
 
 while (($# > 0)); do
     case "$1" in
+        --config)
+            [[ $# -ge 2 && -n "$2" && ${#APP_ARGUMENTS[@]} -eq 0 ]] || {
+                echo "--config 需要一个非空路径，且只能指定一次" >&2; exit 2;
+            }
+            CONFIG_PATH="$2"
+            [[ "${CONFIG_PATH}" = /* ]] || CONFIG_PATH="${PWD}/${CONFIG_PATH}"
+            [[ -f "${CONFIG_PATH}" ]] || {
+                echo "配置文件不存在：${CONFIG_PATH}" >&2; exit 2;
+            }
+            APP_ARGUMENTS=(--config "${CONFIG_PATH}")
+            shift 2
+            ;;
         --build-dir)
             [[ $# -ge 2 ]] || { echo "--build-dir 缺少值" >&2; exit 2; }
             BUILD_DIR="$2"
@@ -40,7 +54,7 @@ while (($# > 0)); do
             exit 0
             ;;
         *)
-            echo "未知参数：$1；运行参数请修改 config/mosas_guidance.conf" >&2
+            echo "未知参数：$1；使用 --config PATH 选择配置文件" >&2
             usage >&2
             exit 2
             ;;
@@ -68,4 +82,4 @@ if [[ ! -x "${APP}" ]]; then
 fi
 
 cd "${PROJECT_ROOT}"
-exec "${APP}"
+exec "${APP}" "${APP_ARGUMENTS[@]}"

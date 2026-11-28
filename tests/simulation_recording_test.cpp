@@ -73,7 +73,7 @@ ServerSnapshot metadata(const app::AppConfig& original,std::uint64_t id) {
     camera.camera_hz=original.camera.fps;camera.imu_hz=200;
     const auto& k=original.guidance.camera_intrinsics;
     camera.fx=k.fx;camera.fy=k.fy;camera.cx=k.cx;camera.cy=k.cy;
-    camera.R_S_from_C={1,0,0,0,1,0,0,0,1};
+    camera.R_S_from_C={1,0,0,0,-1,0,0,0,-1}; // 与默认绕光轴倒装配置一致。
     Session session{0,Phase::ready,3};session.g0_mps2=standard_gravity;
     session.world_gravity_mps2={0,0,-standard_gravity};
     return {id,0,session,camera};
@@ -138,10 +138,10 @@ int match_partial_windows_survive_two_sessions(const app::AppConfig& original) {
         CHECK(video.filename().string().find("mosas_guidance_")==0);
         cv::VideoCapture capture(video.string());cv::Mat decoded;
         CHECK_NEAR(capture.get(cv::CAP_PROP_FPS),120,0.001);
-        CHECK(capture.read(decoded));CHECK(decoded.cols==640 && decoded.rows==480);
+        CHECK(capture.read(decoded));CHECK(decoded.cols==800 && decoded.rows==600);
         CHECK(decoded.at<cv::Vec3b>(100,500)[0]>200);
         const auto first_pixel=decoded.at<cv::Vec3b>(100,500)[0];
-        CHECK(capture.read(decoded));CHECK(decoded.cols==640 && decoded.rows==480);
+        CHECK(capture.read(decoded));CHECK(decoded.cols==800 && decoded.rows==600);
         CHECK(decoded.at<cv::Vec3b>(100,500)[0]>first_pixel+10);
         CHECK(!capture.read(decoded));capture.release();
         auto telemetry=video;telemetry.replace_extension(".csv");
@@ -201,7 +201,7 @@ int prelaunch_and_debug_follow_original_policy(const app::AppConfig& original) {
         CHECK(imu_files==1);
         if(debug) {
             cv::VideoCapture capture(videos[0].string());cv::Mat frame;
-            CHECK(capture.read(frame));CHECK(frame.cols==640 && frame.rows==480);
+            CHECK(capture.read(frame));CHECK(frame.cols==800 && frame.rows==600);
             CHECK_NEAR(capture.get(cv::CAP_PROP_FPS),120,0.001);CHECK(!capture.read(frame));
             auto telemetry=videos[0];telemetry.replace_extension(".csv");
             const auto rows=lines_in(telemetry);CHECK(rows.size()==2);

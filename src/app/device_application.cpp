@@ -133,7 +133,8 @@ void print_camera_timing(const NoriCameraTiming& timing) {
     print_timing_stage_ns("camera_callback_queue_delay", timing.callback_queue_delay);
     print_timing_stage_ns("camera_decode_convert", timing.decode_convert);
     std::cout << "[QUEUE] sdk_callback_dropped=" << timing.callback_queue_dropped
-              << " sdk_timestamp_unavailable=" << timing.timestamp_unavailable << '\n';
+              << " sdk_timestamp_unavailable=" << timing.timestamp_unavailable
+              << " sdk_buffers_drained=" << timing.sdk_buffers_drained << '\n';
 }
 
 void print_serial_imu_interval_statistics(const SerialImuIntervalStatistics& statistics) {
@@ -159,8 +160,15 @@ void print_serial_imu_interval_statistics(const SerialImuIntervalStatistics& sta
  * @return 成功为 0，配置错误为 2，并向标准错误流报告原因。
  */
 int load_device_configuration(const std::string& path, AppConfig& config) {
+    std::error_code path_error;
+    const auto absolute_path = std::filesystem::absolute(path, path_error).lexically_normal();
+    if (path_error) {
+        std::cerr << "配置路径无效: " << path << ": " << path_error.message() << '\n';
+        return 2;
+    }
+    std::cout << "[CONFIG] " << absolute_path.string() << '\n';
     std::string error;
-    if (!AppConfigLoader::load(path, &config, &error)) {
+    if (!AppConfigLoader::load(absolute_path, &config, &error)) {
         std::cerr << "加载配置失败: " << error << '\n';
         return 2;
     }
@@ -286,10 +294,19 @@ void print_device_startup(const DeviceApplicationComponents& components) {
     std::cout << "统一制导程序已启动\n";
     const auto camera = components.camera_source_status->sdk_configuration();
     std::ostringstream output;
-    output << "[CAMERA] SDK启动读回: " << camera.width << "x" << camera.height
+    output << "[CAMERA] SDK所选视频模式: "
+           << static_cast<char>(camera.media_type & 0xff)
+           << static_cast<char>((camera.media_type >> 8) & 0xff)
+           << static_cast<char>((camera.media_type >> 16) & 0xff)
+           << static_cast<char>((camera.media_type >> 24) & 0xff)
+           << ' ' << camera.width << "x" << camera.height
            << " @ " << std::fixed << std::setprecision(2) << camera.fps
-           << " FPS, 曝光=" << camera.exposure_us << " us, 增益=" << camera.gain << "倍";
+           << " FPS（标称）, 硬触发, 曝光读回=" << camera.exposure_us
+           << " us, 增益读回=" << camera.gain << "倍";
     std::cout << output.str() << '\n';
+    std::cout << "[CAMERA] 初始化清理完成: SDK归还旧缓冲="
+              << components.camera_source_status->camera_timing().sdk_buffers_drained
+              << ", 应用队列及首帧基准已重置；正式触发帧不做盲丢弃\n";
 }
 
 /**
@@ -321,10 +338,26 @@ int stop_and_report_device_runtime(DeviceApplicationComponents& components,
 
 }  // namespace
 
-int run_device_application() {
+int run_device_application(int argc, const char* const argv[]) {
+    const auto print_usage = [] {
+        std::cout << "用法: mosas_guidance_app [--config PATH]\n"
+                     "  --config PATH  选择配置文件，不覆盖默认文件；相对调用目录解析\n"
+                     "  --help         显示帮助\n";
+    };
+    if (argc == 2 && std::string(argv[1]) == "--help") {
+        print_usage();
+        return 0;
+    }
+    const bool explicit_config = argc == 3 && std::string(argv[1]) == "--config" &&
+                                 argv[2][0] != '\0';
+    if (argc != 1 && !explicit_config) {
+        std::cerr << "启动参数无效，使用 --config PATH 或 --help\n";
+        return 2;
+    }
     AppConfig config;
-    const int configuration_result =
-        load_default_device_configuration("mosas_guidance.conf", config);
+    const int configuration_result = explicit_config
+        ? load_device_configuration(argv[2], config)
+        : load_default_device_configuration("mosas_guidance.conf", config);
     if (configuration_result != 0) {
         return configuration_result;
     }

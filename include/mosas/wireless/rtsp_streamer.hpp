@@ -18,8 +18,8 @@ struct RtspStreamConfig {
     std::string rtsp_url = "rtsp://127.0.0.1:8554/mosas";
     // 使用 TCP 承载 RTP 可以减少接收端防火墙丢包；部分服务端也支持 udp。
     std::string rtsp_transport = "tcp";
-    int width = 640;
-    int height = 480;
+    int width = 800;
+    int height = 600;
     int fps = 30;
     int bitrate = 2'000'000;
     int gop_size = 30;
