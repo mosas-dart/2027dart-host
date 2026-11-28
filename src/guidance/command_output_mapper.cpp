@@ -112,19 +112,20 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
     };
     if (c.generation != c.active_generation) {
         command.launched = command.target_found = false;
-        return reject(Reason::stale_input);
+        return reject(Reason::generation_mismatch);
     }
     if (c.latest_state && (c.latest_state->launch.generation != c.active_generation ||
         c.latest_state->launch.phase != domain::LaunchPhase::launched)) {
         command.launched = command.target_found = false;
-        return reject(Reason::launch_not_confirmed);
+        return reject(c.latest_state->launch.generation != c.active_generation
+                          ? Reason::generation_mismatch : Reason::launch_not_confirmed);
     }
     if (!command.launched) {
         command.launched = command.target_found = false;
         return reject(Reason::launch_not_confirmed);
     }
-    if (!c.output_enabled) return reject(Reason::stale_input);
-    if (!valid()) return reject(Reason::algorithm_rejected);
+    if (!c.output_enabled) return reject(Reason::output_disabled);
+    if (!valid()) return reject(Reason::invalid_configuration);
 
     // ==========================================
     // 调试模式分支（发射后延时或识别后发送固定指令）
@@ -174,7 +175,7 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
         if (!triggered) {
             // 延迟等待不受视觉影响；识别模式触发后保留原有识别锁存语义。
             command.target_found = first_target_detected_time_ns_.has_value();
-            return reject(Reason::none);
+            return reject(Reason::debug_inactive);
         }
 
         // 定时触发或识别触发时，识别标志位置 1，确保下位机正确执行指令

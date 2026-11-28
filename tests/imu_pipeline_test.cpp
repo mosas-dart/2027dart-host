@@ -191,6 +191,7 @@ int main() {
             for (std::size_t i = 0; i < recorded.size(); ++i) {
                 CHECK(recorded[i].time.monotonic_ns == static_cast<std::int64_t>(i) * 1'000'000);
                 CHECK(recorded[i].time.source_domain == domain::ClockDomain::device_sequence);
+                CHECK(recorded[i].generation == generation_coordinator.current());
                 CHECK_NEAR(recorded[i].angular_velocity.z, 0.01, 1e-12);
             }
         }
@@ -225,6 +226,11 @@ int main() {
         {
             std::unique_lock<std::mutex> lock(fault_mutex);
             CHECK(fault_condition.wait_for(lock, 1s, [&] { return recorded.size() == 2 * samples.size(); }));
+            for (std::size_t i = samples.size(); i < recorded.size(); ++i) {
+                CHECK(recorded[i].generation == next_generation);
+                CHECK(recorded[i].time.monotonic_ns ==
+                      static_cast<std::int64_t>(i - samples.size()) * 1'000'000);
+            }
         }
         CHECK(launch_pipeline.latest_state()->launch.generation == next_generation);
         CHECK(launch_pipeline.latest_state()->launch.phase == domain::LaunchPhase::launched);

@@ -306,14 +306,15 @@ int quantized_output() {
     for (const auto& emitted : emissions) {
         CHECK(std::getline(csv, row));
         const auto columns = csv_columns(row);
-        CHECK(columns.size() == 38);
+        CHECK(columns.size() == 39);
+        CHECK(columns[38] == std::to_string(emitted.mapping.command.generation));
         CHECK(columns[35].empty());
         CHECK_NEAR(std::stod(columns[36]), emitted.mapping.trace.unlimited_body_overload->y, 1e-6);
         CHECK_NEAR(std::stod(columns[37]), emitted.mapping.trace.unlimited_body_overload->z, 1e-6);
         CHECK_NEAR(std::stod(columns[24]), emitted.mapping.command.overload_g.y, 1e-12);
         CHECK_NEAR(std::stod(columns[25]), emitted.mapping.command.overload_g.z, 1e-12);
         CHECK_NEAR(std::stod(columns[26]), emitted.mapping.trace.command_overload.value, 1e-6);
-        CHECK(columns[29] == "1" && columns[30] == "1");
+        CHECK(columns[29] == "1" && columns[30] == "0");
     }
     CHECK(!std::getline(csv, row));
     return 0;

@@ -122,18 +122,18 @@ int main() {
     CHECK(snapshots.size() == 12);
     const std::array<int, 12> frame_times{10,20,30,40,50,150,160,170,180,190,200,210};
     const std::array<domain::GuidanceInvalidReason, 12> reasons{
-        domain::GuidanceInvalidReason::invalid_rate,
+        domain::GuidanceInvalidReason::los_initializing,
         domain::GuidanceInvalidReason::none,
         domain::GuidanceInvalidReason::no_target,
-        domain::GuidanceInvalidReason::invalid_rate,
+        domain::GuidanceInvalidReason::los_initializing,
         domain::GuidanceInvalidReason::none,
-        domain::GuidanceInvalidReason::invalid_rate,
+        domain::GuidanceInvalidReason::los_gap,
         domain::GuidanceInvalidReason::none,
         domain::GuidanceInvalidReason::no_target,
-        domain::GuidanceInvalidReason::invalid_rate,
-        domain::GuidanceInvalidReason::invalid_rate,
+        domain::GuidanceInvalidReason::los_pole,
+        domain::GuidanceInvalidReason::los_pole,
         domain::GuidanceInvalidReason::invalid_los,
-        domain::GuidanceInvalidReason::stale_input};
+        domain::GuidanceInvalidReason::invalid_frame};
     for (std::size_t i = 0; i < snapshots.size(); ++i) {
         const auto& snapshot = snapshots[i];
         const auto timestamp = frame_times[i] * 1'000'000LL;
@@ -149,7 +149,7 @@ int main() {
         CHECK(snapshot.overlay.line_of_sight_rate_valid == snapshot.guidance.valid);
         if (reasons[i] == domain::GuidanceInvalidReason::no_target ||
             reasons[i] == domain::GuidanceInvalidReason::invalid_los ||
-            reasons[i] == domain::GuidanceInvalidReason::stale_input) {
+            reasons[i] == domain::GuidanceInvalidReason::invalid_frame) {
             CHECK(!snapshot.overlay.line_of_sight_valid);
             CHECK(!snapshot.guidance.diagnostics.compensated_pitch_rate.has_value());
         }
@@ -165,8 +165,12 @@ int main() {
         if (!valid) CHECK(requests[i].overload_g.y == 0 && requests[i].overload_g.z == 0);
         else CHECK(requests[i].overload_g.y > 0);
     }
-    CHECK(requests[7].invalid_reason == domain::GuidanceInvalidReason::invalid_rate);
+    CHECK(requests[0].invalid_reason == domain::GuidanceInvalidReason::los_initializing);
+    CHECK(requests[2].invalid_reason == domain::GuidanceInvalidReason::los_initializing);
+    CHECK(requests[4].invalid_reason == domain::GuidanceInvalidReason::los_gap);
+    CHECK(requests[6].invalid_reason == domain::GuidanceInvalidReason::los_pole);
+    CHECK(requests[7].invalid_reason == domain::GuidanceInvalidReason::los_pole);
     CHECK(requests[8].invalid_reason == domain::GuidanceInvalidReason::invalid_los);
-    CHECK(requests[9].invalid_reason == domain::GuidanceInvalidReason::stale_input);
+    CHECK(requests[9].invalid_reason == domain::GuidanceInvalidReason::invalid_frame);
     return 0;
 }

@@ -157,6 +157,8 @@ int device_time_imu_csv_without_camera() {
         runtime::ImuAngularVelocitySample sample{-1,
             {i <= 200 ? 0.0 : 40.0, i <= 200 ? 9.80665 : 0.0, 0}, {0, 0, 0.01}};
         sample.imu_index = 5000 + i;
+        sample.received_timestamp_ns = 9'000'000'000 + i * 1'000'100LL;
+        sample.last_trig_seq = static_cast<std::uint16_t>(i / 10);
         samples.push_back(sample);
     }
     auto source = std::make_unique<test::FakeImuSource>(samples);
@@ -198,10 +200,48 @@ int device_time_imu_csv_without_camera() {
     CHECK(lines.size() == samples.size() + 1);
     for (std::size_t i = 0; i < samples.size(); ++i) {
         const auto columns = split_csv(lines[i + 1]);
-        CHECK(columns.size() == 15);
+        CHECK(columns.size() == 17);
+        CHECK(columns[16] == "0");
         CHECK(std::stoll(columns[1]) == static_cast<std::int64_t>(i) * 1'000'000);
         CHECK(std::stoul(columns[12]) == 5000 + i);
+        CHECK(std::stoul(columns[14]) == i / 10);
+        CHECK(std::stoll(columns[15]) == samples[i].received_timestamp_ns);
         CHECK_NEAR(std::stod(columns[7]), 0.01, 1e-12); // 原始角速度含零偏，不被去偏姿态替换。
+    }
+    return 0;
+}
+
+/** @return 跨轮 IMU 行保留独立设备时间、接收时间及代际，缺失接收时间不补零时为 0。 */
+int imu_csv_round_metadata() {
+    using namespace mosas;
+    TemporaryDirectory directory;
+    output::ImuCsvRecorder recorder((directory.path() / "rounds.avi").string());
+    CHECK(recorder.start());
+    for (std::uint64_t i = 0; i < 6; ++i) {
+        domain::ImuKinematicSample sample;
+        sample.time = domain::make_device_sequence_time((i % 3) * 1'000'000);
+        sample.generation = i / 3;
+        sample.imu_index = static_cast<std::uint32_t>(i + 100);
+        sample.trigger_flag = 255; // uint8 元数据不是布尔有效位。
+        if (i != 5) sample.received_timestamp_ns = 9'000'000'000'000 + i * 1'000'001;
+        CHECK(recorder.try_record(sample));
+    }
+    recorder.stop();
+    CHECK(recorder.diagnostics().healthy);
+    const auto files = find_extension(directory.path(), ".csv");
+    CHECK(files.size() == 1);
+    const auto rows = read_lines(files.front());
+    CHECK(rows.size() == 7);
+    CHECK(split_csv(rows[0]).back() == "generation");
+    for (std::uint64_t i = 0; i < 6; ++i) {
+        const auto columns = split_csv(rows[i + 1]);
+        CHECK(columns.size() == 17);
+        CHECK(std::stoull(columns[0]) == i);
+        CHECK(std::stoull(columns[1]) == (i % 3) * 1'000'000);
+        CHECK(columns[13] == "255");
+        CHECK(std::stoull(columns[16]) == i / 3);
+        if (i == 5) CHECK(columns[15].empty());
+        else CHECK(std::stoull(columns[15]) == 9'000'000'000'000 + i * 1'000'001);
     }
     return 0;
 }
@@ -305,8 +345,17 @@ int two_complete_windows() {
         CHECK(count_video_frames(path) == 2);
         auto csv = path;
         csv.replace_extension(".csv");
-        CHECK(read_lines(csv).size() == 3);
+        const auto rows = read_lines(csv);
+        CHECK(rows.size() == 3);
+        CHECK(split_csv(rows[0]).back() == "generation");
+        const auto first = split_csv(rows[1]);
+        const auto second = split_csv(rows[2]);
+        CHECK(first.size() == 39 && second.size() == 39);
+        CHECK(first.back() == second.back());
+        CHECK(first.back() == "0" || first.back() == "1");
     }
+    CHECK(split_csv(read_lines(csvs[0])[1]).back() !=
+          split_csv(read_lines(csvs[1])[1]).back());
     return 0;
 }
 }  // namespace
@@ -314,6 +363,7 @@ int two_complete_windows() {
 int main() {
     using namespace mosas;
     CHECK(device_time_imu_csv_without_camera() == 0);
+    CHECK(imu_csv_round_metadata() == 0);
     CHECK(native_resolution_recording() == 0);
     CHECK(two_complete_windows() == 0);
     CHECK(failed_window_does_not_notify() == 0);
@@ -347,11 +397,12 @@ int main() {
         CHECK(lines[0].find("frame_index,frame_timestamp_ns,") == 0);
         CHECK(lines[0].find("command_phase_rad,source_frame_id,output_present") !=
               std::string::npos);
-        CHECK(lines[0].substr(lines[0].rfind(',') + 1) == "body_overload_z_unlimited_g");
+        CHECK(lines[0].substr(lines[0].rfind(',') + 1) == "generation");
         const auto cols1 = split_csv(lines[1]);
         const auto cols2 = split_csv(lines[2]);
-        CHECK(cols1.size() == 38);
-        CHECK(cols2.size() == 38);
+        CHECK(cols1.size() == 39);
+        CHECK(cols2.size() == 39);
+        CHECK(cols1[38] == "0" && cols2[38] == "0");
         CHECK(cols1[35].empty() && cols2[35].empty());
         CHECK(cols1[36].empty() && cols1[37].empty());
         CHECK(cols2[36].empty() && cols2[37].empty());
@@ -361,8 +412,9 @@ int main() {
         CHECK(cols2[29] == "0");
         // 无姿态或尚未输出时对应列留空，不能伪装成有效零值。
         CHECK(cols1[11].empty() && cols1[12].empty() && cols1[13].empty());
-        CHECK(cols1[14] == "0");
-        for (const auto index : {23, 24, 25, 26, 27, 30, 31, 32, 33, 34}) {
+        CHECK(cols1[14] == "8" && cols1[16] == "8" && cols1[19] == "8");
+        CHECK(cols1[30] == "17");
+        for (const auto index : {23, 24, 25, 26, 27, 31, 32, 33, 34}) {
             CHECK(cols1[index].empty());
         }
     }
@@ -410,8 +462,9 @@ int main() {
         CHECK(lines.size() == 3);
         const auto cols1 = split_csv(lines[1]);
         const auto cols2 = split_csv(lines[2]);
-        CHECK(cols1.size() == 38);
-        CHECK(cols2.size() == 38);
+        CHECK(cols1.size() == 39);
+        CHECK(cols2.size() == 39);
+        CHECK(cols1[38] == "7" && cols2[38] == "7");
         CHECK(cols1[28] == "201");
         CHECK(cols2[28] == "202");
     }
@@ -589,7 +642,8 @@ int main() {
         CHECK(lines.size() == 3);
         const auto header = split_csv(lines[0]);
         const auto cols = split_csv(lines[1]);
-        CHECK(cols.size() == 38);
+        CHECK(cols.size() == 39);
+        CHECK(header[38] == "generation" && cols[38] == "0");
         CHECK(header[35] == "png_compensated_pitch_rate_rad_s");
         CHECK(header[36] == "body_overload_y_unlimited_g");
         CHECK(header[37] == "body_overload_z_unlimited_g");
@@ -601,12 +655,18 @@ int main() {
         CHECK(header[11] == "imu_roll_rad");
         CHECK(header[12] == "imu_pitch_rad");
         CHECK(header[13] == "imu_yaw_rad");
+        CHECK(header[14] == "imu_attitude_status_code");
+        CHECK(header[16] == "los_inertial_status_code");
+        CHECK(header[19] == "los_inertial_rate_status_code");
+        CHECK(header[22] == "guidance_status_code");
+        CHECK(header[30] == "output_status_code");
+        CHECK(lines[0].find("_valid") == std::string::npos);
         CHECK(header[17] == "los_inertial_q_y_rad");
         CHECK(header[18] == "los_inertial_q_z_rad");
         CHECK(header[20] == "los_inertial_rate_q_y_rad_s");
         CHECK(header[21] == "los_inertial_rate_q_z_rad_s");
         CHECK(cols[1] == "5000000");
-        CHECK(cols[14] == "1");
+        CHECK(cols[14] == "0" && cols[16] == "0" && cols[19] == "0");
         const auto displayed = output::detail::make_legacy_overlay(frame.overlay, frame.flight_state);
         CHECK_NEAR(std::stod(cols[11]), displayed.attitude_roll_rad, 1e-6);
         CHECK_NEAR(std::stod(cols[12]), displayed.attitude_pitch_rad, 1e-6);
@@ -620,7 +680,7 @@ int main() {
         CHECK(cols[25] == "-0.35");
         CHECK(cols[28] == "501");
         CHECK(cols[29] == "1");
-        CHECK(cols[30] == "1");
+        CHECK(cols[30] == "0");
         CHECK(cols[31] == "7");
         CHECK(cols[32] == std::to_string(static_cast<int>(domain::CommandEmissionDisposition::serial_written)));
         CHECK(cols[33] == "5000000");
@@ -658,7 +718,7 @@ int main() {
         const auto valid = split_csv(lines[1]);
         const auto invalid = split_csv(lines[2]);
         const auto zero = split_csv(lines[3]);
-        CHECK(valid.size() == 38 && invalid.size() == 38 && zero.size() == 38);
+        CHECK(valid.size() == 39 && invalid.size() == 39 && zero.size() == 39);
         CHECK(valid[29] == "0");
         CHECK(valid[35] == "-0.125");
         CHECK(invalid[35].empty());
@@ -688,7 +748,7 @@ int main() {
         callbacks.record_published_frame = [&] { ++published_count; };
         runtime::OutputDispatcher dispatcher(
             nullptr, std::make_unique<output::TelemetryCsvRecorder>(session),
-            nullptr, nullptr, 4, std::move(callbacks));
+            nullptr, nullptr, 8, std::move(callbacks));
         dispatcher.reset();
         dispatcher.start();
 
@@ -732,43 +792,100 @@ int main() {
         CHECK(dispatcher.enqueue(neutral));
         emission = {};
         emission.attempt_id = 19;
+        emission.mapping.command.invalid_reason = domain::GuidanceInvalidReason::los_initializing;
         emission.mapping.command.source_frame_id = request.source_frame_id;
         emission.mapping.command.source_time = request.source_time;
         emission.mapping.trace.attitude.time.monotonic_ns = 6'200'100;
         emission.mapping.trace.emit_time_ns = 6'200'200;
         processor.complete(emission, domain::CommandEmissionDisposition::serial_written);
+
+        auto replaced = make_frame(604, 6'300'000);
+        request.source_frame_id = replaced.frame.source_frame_id;
+        request.source_time.monotonic_ns = replaced.frame.time.monotonic_ns;
+        replaced.pending_command_emission = processor.track_emission(request, std::chrono::seconds(1));
+        emission.mapping.command.source_frame_id = 605;
+        emission.mapping.command.source_time.monotonic_ns = 6'400'000;
+        processor.complete(emission, domain::CommandEmissionDisposition::serial_written);
+        CHECK(dispatcher.enqueue(replaced));
+
+        runtime::CommandOutputProcessor timeout_processor;
+        auto timed_out = make_frame(606, 6'500'000);
+        request.source_frame_id = timed_out.frame.source_frame_id;
+        request.source_time.monotonic_ns = timed_out.frame.time.monotonic_ns;
+        timed_out.pending_command_emission = timeout_processor.track_emission(request, std::chrono::seconds(0));
+        CHECK(dispatcher.enqueue(timed_out));
+
+        auto invalidated = make_frame(607, 6'600'000);
+        request.source_frame_id = invalidated.frame.source_frame_id;
+        request.source_time.monotonic_ns = invalidated.frame.time.monotonic_ns;
+        invalidated.pending_command_emission = processor.track_emission(request, std::chrono::seconds(1));
+        processor.invalidate();
+        CHECK(dispatcher.enqueue(invalidated));
+
+        auto mismatched = make_frame(608, 6'700'000);
+        request.source_frame_id = 609;
+        request.source_time.monotonic_ns = 6'800'000;
+        mismatched.pending_command_emission = processor.track_emission(request, std::chrono::seconds(1));
+        emission.mapping.command.source_frame_id = request.source_frame_id;
+        emission.mapping.command.source_time = request.source_time;
+        processor.complete(emission, domain::CommandEmissionDisposition::serial_written);
+        CHECK(dispatcher.enqueue(mismatched));
+
+        auto io_rejected = make_frame(610, 6'900'000);
+        request.source_frame_id = io_rejected.frame.source_frame_id;
+        request.source_time.monotonic_ns = io_rejected.frame.time.monotonic_ns;
+        io_rejected.pending_command_emission = processor.track_emission(request, std::chrono::seconds(1));
+        emission.mapping.command.source_frame_id = request.source_frame_id;
+        emission.mapping.command.source_time = request.source_time;
+        emission.mapping.command.valid = true;
+        processor.complete(emission, domain::CommandEmissionDisposition::io_rejected);
+        CHECK(dispatcher.enqueue(io_rejected));
+
         dispatcher.close_queue();
         dispatcher.join();
         CHECK(dispatcher.stop_sink().empty());
-        CHECK(published_count == 3);
+        CHECK(published_count == 8);
 
         const auto csv_files = find_extension(temporary_directory.path(), ".csv");
         CHECK(csv_files.size() == 1);
         const auto lines = read_lines(csv_files[0]);
-        CHECK(lines.size() == 4);
+        CHECK(lines.size() == 9);
         const auto sent = split_csv(lines[1]);
         const auto missing = split_csv(lines[2]);
         const auto zero = split_csv(lines[3]);
-        CHECK(sent.size() == 38 && missing.size() == 38 && zero.size() == 38);
-        CHECK(sent[22] == "1");
+        CHECK(sent.size() == 39 && missing.size() == 39 && zero.size() == 39);
+        CHECK(sent[22] == "0");
         CHECK(sent[23] == "0" && sent[24] == "0.25" && sent[25] == "-0.5");
         CHECK(sent[26] == "0.56" && sent[27] == "-1.1");
-        CHECK(sent[28] == "601" && sent[29] == "1" && sent[30] == "1");
+        CHECK(sent[28] == "601" && sent[29] == "1" && sent[30] == "0");
         CHECK(sent[31] == "17");
         CHECK(sent[32] == std::to_string(static_cast<int>(domain::CommandEmissionDisposition::serial_written)));
         CHECK(sent[33] == "6000100" && sent[34] == "6000200");
         CHECK(sent[36] == "3" && sent[37] == "-4");
-        CHECK(missing[28] == "602" && missing[29] == "0");
-        for (const auto index : {23, 24, 25, 26, 27, 30, 31, 32, 33, 34, 36, 37}) {
+        CHECK(missing[28] == "602" && missing[29] == "0" && missing[30] == "17");
+        for (const auto index : {23, 24, 25, 26, 27, 31, 32, 33, 34, 36, 37}) {
             CHECK(missing[index].empty());
         }
-        CHECK(zero[28] == "603" && zero[29] == "1" && zero[30] == "0");
+        CHECK(zero[28] == "603" && zero[29] == "1" && zero[30] == "14");
         for (std::size_t index = 23; index <= 27; ++index) {
             CHECK(zero[index] == "0");
         }
         CHECK(zero[31] == "19");
         CHECK(zero[33] == "6200100" && zero[34] == "6200200");
         CHECK(zero[36].empty() && zero[37].empty());
+        const std::vector<std::string> missing_codes{"18", "19", "20", "23"};
+        for (std::size_t i = 0; i < missing_codes.size(); ++i) {
+            const auto columns = split_csv(lines[i + 4]);
+            CHECK(columns.size() == 39);
+            CHECK(columns[29] == "0" && columns[30] == missing_codes[i]);
+            for (const auto index : {23, 24, 25, 26, 27, 31, 32, 33, 34, 36, 37}) {
+                CHECK(columns[index].empty());
+            }
+        }
+        const auto rejected = split_csv(lines[8]);
+        CHECK(rejected.size() == 39);
+        CHECK(rejected[29] == "1" && rejected[30] == "24");
+        CHECK(rejected[32] == "5");
     }
 
     return 0;

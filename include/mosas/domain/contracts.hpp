@@ -36,6 +36,10 @@ struct ImuKinematicSample {
     std::uint16_t last_trig_seq = 0;
     /** @brief 原始触发标志，仅供记录，不参与同步。 */
     std::uint8_t trigger_flag = 0;
+    /** @brief 主机单调接收时间，仅供诊断，不参与设备时间轴；未提供或仿真时为 -1。 */
+    std::int64_t received_timestamp_ns = -1;
+    /** @brief 同步引擎接受该样本时的发射代际；与逐帧 CSV 的 generation 共同关联设备时间。 */
+    std::uint64_t generation = 0;
 };
 
 struct TargetObservation {
@@ -76,15 +80,47 @@ struct FlightStateSnapshot {
     Quantity<MetersPerSecond> speed_mps{};
 };
 
+/** @brief 制导链路及 CSV 共用的稳定原因码；0 表示有效，非零包括失败、等待及未执行。 */
 enum class GuidanceInvalidReason {
-    none,
-    launch_not_confirmed,
-    stale_input,
-    no_target,
-    invalid_los,
-    invalid_rate,
-    invalid_attitude,
-    algorithm_rejected,
+    none = 0,
+    launch_not_confirmed = 1,
+    stale_input = 2,
+    no_target = 3,
+    invalid_los = 4,
+    invalid_rate = 5,
+    invalid_attitude = 6,
+    algorithm_rejected = 7,
+    not_evaluated = 8,
+    imu_initializing = 9,
+    imu_history_unavailable = 10,
+    imu_history_too_old = 11,
+    attitude_history_unavailable = 12,
+    non_increasing_timestamp = 13,
+    los_initializing = 14,
+    los_gap = 15,
+    invalid_timestep = 16,
+    output_not_submitted = 17,
+    output_replaced = 18,
+    output_wait_timeout = 19,
+    output_invalidated = 20,
+    output_cancelled = 21,
+    generation_mismatch = 22,
+    output_receipt_mismatch = 23,
+    io_rejected = 24,
+    debug_inactive = 25,
+    output_disabled = 26,
+    command_expired = 27,
+    invalid_source_time = 28,
+    future_source_time = 29,
+    source_too_old = 30,
+    invalid_attitude_time = 31,
+    attitude_too_old = 32,
+    invalid_configuration = 33,
+    state_source_failed = 34,
+    los_pole = 35,
+    invalid_speed = 36,
+    filter_rejected = 37,
+    invalid_frame = 38,
 };
 
 struct GuidanceCommand {

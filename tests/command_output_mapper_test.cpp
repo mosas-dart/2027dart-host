@@ -355,7 +355,8 @@ int launch_delay_uses_device_time() {
     c.emit_time_ns = 99'000'000'000;
     CHECK(!mapper.map({}, c).command.valid);
     c.emit_time_ns += 10'000'000'000;
-    CHECK(!mapper.map({}, c).command.valid); // IMU 不推进时，主机等待不能消耗延迟。
+    const auto waiting = mapper.map({}, c).command;
+    CHECK(!waiting.valid && waiting.invalid_reason == domain::GuidanceInvalidReason::debug_inactive); // IMU 不推进时，主机等待不能消耗延迟。
     c.latest_state->time = test::command_test_time(200'000'000);
     CHECK(mapper.map({}, c).command.valid);
     c.emit_time_ns = 0;
@@ -391,6 +392,16 @@ int main() {
         if (bad == 6) c.latest_state->attitude.navigation_from_dart = domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>({-1,0,0,0,1,0,0,0,1});
         const auto result = mapper.map({0, 4, 2}, c);
         CHECK(!result.command.valid);
+        const domain::GuidanceInvalidReason reasons[]{
+            domain::GuidanceInvalidReason::launch_not_confirmed,
+            domain::GuidanceInvalidReason::invalid_attitude,
+            domain::GuidanceInvalidReason::generation_mismatch,
+            domain::GuidanceInvalidReason::generation_mismatch,
+            domain::GuidanceInvalidReason::launch_not_confirmed,
+            domain::GuidanceInvalidReason::output_disabled,
+            domain::GuidanceInvalidReason::invalid_attitude,
+        };
+        CHECK(result.command.invalid_reason == reasons[bad]);
         CHECK(result.command.overload_g.y == 0 && result.command.overload_g.z == 0);
     }
     c = context();

@@ -44,6 +44,14 @@ public:
         return deadline_;
     }
 
+    /**
+     * @return 空回执的实际原因，区分被更新请求覆盖与会话/代际重置。
+     * @pre result() 已就绪且为空；future 的就绪同步保证原因在读取前已发布。
+     */
+    domain::GuidanceInvalidReason missing_reason() const noexcept {
+        return missing_reason_;
+    }
+
 private:
     friend class CommandOutputProcessor;
 
@@ -57,6 +65,7 @@ private:
     std::promise<std::optional<domain::CommandEmissionSnapshot>> completion_;
     std::shared_future<std::optional<domain::CommandEmissionSnapshot>> result_;
     std::chrono::steady_clock::time_point deadline_;
+    domain::GuidanceInvalidReason missing_reason_ = domain::GuidanceInvalidReason::output_not_submitted;
 };
 
 /**

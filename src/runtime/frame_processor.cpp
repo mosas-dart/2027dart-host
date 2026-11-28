@@ -55,24 +55,29 @@ std::string format_imu_source_diagnostics(
  * @brief 将导航系 LOS 方向投影成 CSV 与画面共用的仰角、方位角。
  * @param direction 曝光时刻的导航系观测或滤波方向，不能传入镖体系方向。
  * @param overlay 写入角度和有效位；无效方向或仰角极点不伪造方位角。
+ * @return 本次角度投影的有效性原因码。
  */
-void set_inertial_los_overlay(const domain::DirectionNavigationUnit& direction,
+domain::GuidanceInvalidReason set_inertial_los_overlay(const domain::DirectionNavigationUnit& direction,
                              domain::GuidanceOverlay& overlay) noexcept {
     overlay.line_of_sight_valid = false;
     overlay.line_of_sight_q_y = {};
     overlay.line_of_sight_q_z = {};
     if (!std::isfinite(direction.x) || !std::isfinite(direction.y) ||
         !std::isfinite(direction.z)) {
-        return;
+        return domain::GuidanceInvalidReason::invalid_los;
     }
     const double horizontal = std::hypot(direction.x, direction.z);
     const double norm = std::hypot(horizontal, direction.y);
-    if (!std::isfinite(norm) || norm < 1e-12 || horizontal < 1e-6 * norm) {
-        return;
+    if (!std::isfinite(norm) || norm < 1e-12) {
+        return domain::GuidanceInvalidReason::invalid_los;
+    }
+    if (horizontal < 1e-6 * norm) {
+        return domain::GuidanceInvalidReason::los_pole;
     }
     overlay.line_of_sight_valid = true;
     overlay.line_of_sight_q_y.value = std::atan2(direction.y, horizontal);
     overlay.line_of_sight_q_z.value = std::atan2(direction.z, direction.x);
+    return domain::GuidanceInvalidReason::none;
 }
 
 /**
@@ -102,7 +107,7 @@ void initialize_frame_snapshot(ProcessedFrame& result) {
     result.flight_state.imu_sample.time = frame.time;
     result.guidance.command.source_frame_id = frame.source_frame_id;
     result.guidance.command.source_time = frame.time;
-    mark_guidance_invalid(result, domain::GuidanceInvalidReason::stale_input);
+    mark_guidance_invalid(result, domain::GuidanceInvalidReason::not_evaluated);
 }
 
 }  // namespace
@@ -241,6 +246,7 @@ FrameProcessor::FrameAction FrameProcessor::check_alignment(
                 << ", previous_camera_timestamp_ns="
                 << state_.previous_frame_timestamp_ns;
         log_output_diagnostic("相机帧时间戳不递增", details.str());
+        mark_guidance_invalid(result, domain::GuidanceInvalidReason::non_increasing_timestamp);
         reset_rate_segment();
         return FrameAction::publish_neutral;
     }
@@ -257,11 +263,18 @@ FrameProcessor::FrameAction FrameProcessor::check_alignment(
                 "camera_timestamp_ns=" + std::to_string(timestamp_ns));
         }
         reset_rate_segment();
-        mark_guidance_invalid(result, domain::GuidanceInvalidReason::invalid_attitude);
+        result.attitude_invalid_reason = latest && latest->attitude.valid
+            ? domain::GuidanceInvalidReason::attitude_history_unavailable
+            : domain::GuidanceInvalidReason::imu_initializing;
+        mark_guidance_invalid(result, result.attitude_invalid_reason);
         return FrameAction::publish_neutral;
     }
     if (aligned.status != hard_sync::AlignStatus::ok) {
         const auto latest = imu_pipeline_.latest_state();
+        result.attitude_invalid_reason = latest && latest->time.monotonic_ns > timestamp_ns
+            ? domain::GuidanceInvalidReason::attitude_history_unavailable
+            : domain::GuidanceInvalidReason::imu_history_unavailable;
+        mark_guidance_invalid(result, result.attitude_invalid_reason);
         if (latest.has_value() && latest->time.monotonic_ns > timestamp_ns) {
             log_output_diagnostic(
                 "姿态历史无法匹配相机曝光时刻",
@@ -320,6 +333,7 @@ void FrameProcessor::update_flight_state(
     flight.attitude.roll_rad.value = roll_rad;
     flight.attitude.corrected_angular_velocity = flight.imu_sample.angular_velocity;
     flight.attitude.valid = true;
+    result.attitude_invalid_reason = domain::GuidanceInvalidReason::invalid_attitude;
     flight.speed_mps.value = aligned.speed_mps;
     flight.launch.phase = is_launched ? domain::LaunchPhase::launched
                                      : domain::LaunchPhase::pre_launch;
@@ -349,7 +363,9 @@ FrameProcessor::FrameAction FrameProcessor::process_observation(
                                       domain::ObservationReason::not_found;
         mark_guidance_invalid(result, target_not_found
                                           ? domain::GuidanceInvalidReason::no_target
-                                          : domain::GuidanceInvalidReason::stale_input);
+                                          : result.vision_detection.observation.reason == domain::ObservationReason::invalid_frame
+                                              ? domain::GuidanceInvalidReason::invalid_frame
+                                              : domain::GuidanceInvalidReason::stale_input);
         reset_rate_segment();
         // 健康未检出不刷新邮箱；图像/观测异常仍必须覆盖旧控制量。
         return !target_not_found && is_launched ? FrameAction::publish_neutral
@@ -362,7 +378,8 @@ FrameProcessor::FrameAction FrameProcessor::process_observation(
     record_timing(TimingStage::line_of_sight,
                   std::chrono::steady_clock::now() - line_of_sight_started);
     if (!line_of_sight.valid) {
-        mark_guidance_invalid(result, domain::GuidanceInvalidReason::invalid_los);
+        result.los_invalid_reason = domain::GuidanceInvalidReason::invalid_los;
+        mark_guidance_invalid(result, result.los_invalid_reason);
         log_output_diagnostic("视线向量计算无效",
                               "camera_timestamp_ns=" +
                                   std::to_string(result.frame.time.monotonic_ns));
@@ -370,12 +387,13 @@ FrameProcessor::FrameAction FrameProcessor::process_observation(
         return is_launched ? FrameAction::publish_neutral : FrameAction::publish;
     }
     // 触发前及建基准帧直接旋转观测向量，仅在显示端提取导航系角度。
-    set_inertial_los_overlay(
+    result.los_invalid_reason = set_inertial_los_overlay(
         result.flight_state.attitude.navigation_from_dart.apply(line_of_sight.direction),
         result.overlay);
     if (!is_launched) {
         // 触发前图像仍可识别目标，但不建立飞行滤波状态或计算制导。
-        mark_guidance_invalid(result, domain::GuidanceInvalidReason::launch_not_confirmed);
+        result.los_rate_invalid_reason = domain::GuidanceInvalidReason::launch_not_confirmed;
+        mark_guidance_invalid(result, result.los_rate_invalid_reason);
         reset_rate_segment();
         return FrameAction::publish;
     }
@@ -391,7 +409,9 @@ domain::LosRateEstimate FrameProcessor::update_los_rate(
         const auto initial_rate = los_rate_filter_->update(
             {line_of_sight, flight.attitude, 1.0,
              flight.launch.generation, flight.speed_mps});
-        mark_guidance_invalid(result, domain::GuidanceInvalidReason::invalid_rate);
+        result.los_rate_invalid_reason = initial_rate.valid
+            ? domain::GuidanceInvalidReason::los_initializing : initial_rate.invalid_reason;
+        mark_guidance_invalid(result, result.los_rate_invalid_reason);
         if (!initial_rate.valid) {
             std::ostringstream details;
             details << "camera_timestamp_ns=" << timestamp_ns << ", dt_seconds=1.0";
@@ -406,7 +426,8 @@ domain::LosRateEstimate FrameProcessor::update_los_rate(
     const double dt_seconds =
         static_cast<double>(timestamp_ns - previous_timestamp_ns) * 1e-9;
     if (!std::isfinite(dt_seconds) || dt_seconds <= 0.0) {
-        mark_guidance_invalid(result, domain::GuidanceInvalidReason::invalid_rate);
+        result.los_rate_invalid_reason = domain::GuidanceInvalidReason::invalid_timestep;
+        mark_guidance_invalid(result, result.los_rate_invalid_reason);
         std::ostringstream details;
         details << "camera_timestamp_ns=" << timestamp_ns
                 << ", previous_camera_timestamp_ns=" << previous_timestamp_ns
@@ -420,7 +441,8 @@ domain::LosRateEstimate FrameProcessor::update_los_rate(
         {line_of_sight, flight.attitude, dt_seconds,
          flight.launch.generation, flight.speed_mps});
     if (!rate.valid) {
-        mark_guidance_invalid(result, domain::GuidanceInvalidReason::invalid_rate);
+        result.los_rate_invalid_reason = rate.invalid_reason;
+        mark_guidance_invalid(result, result.los_rate_invalid_reason);
         std::ostringstream details;
         details << "camera_timestamp_ns=" << timestamp_ns
                 << ", dt_seconds=" << dt_seconds;
@@ -437,10 +459,11 @@ void FrameProcessor::calculate_guidance(
         return;
     }
     // 有效滤波帧的角度与角速率来自同一状态，保留杆臂修正，不显示原始机体角。
-    set_inertial_los_overlay(
+    result.los_invalid_reason = set_inertial_los_overlay(
         rate.vector.valid ? rate.vector.direction : domain::DirectionNavigationUnit{},
         result.overlay);
     result.overlay.line_of_sight_rate_valid = rate.angular_velocity.valid;
+    result.los_rate_invalid_reason = domain::GuidanceInvalidReason::invalid_rate;
     result.overlay.line_of_sight_rate_q_y = rate.angular_velocity.q_y;
     result.overlay.line_of_sight_rate_q_z = rate.angular_velocity.q_z;
 
@@ -524,6 +547,9 @@ bool FrameProcessor::submit_neutral_command(
             sent = command_sink_.try_submit(neutral);
         }
     });
+    if (!generation_is_current) {
+        result.output_missing_reason = domain::GuidanceInvalidReason::generation_mismatch;
+    }
     if (generation_is_current && !sent) {
         report_fault("guidance command submit failed");
         return false;
@@ -548,6 +574,9 @@ bool FrameProcessor::submit_guidance_command(ProcessedFrame& result) {
     });
     record_timing(TimingStage::command,
                   std::chrono::steady_clock::now() - command_started);
+    if (!generation_is_current) {
+        result.output_missing_reason = domain::GuidanceInvalidReason::generation_mismatch;
+    }
     if (generation_is_current && !sent) {
         report_fault("guidance command submit failed");
         return false;

@@ -43,6 +43,8 @@ public:
      * @brief 非阻塞提交原始 IMU 样本及上行元数据到后台 CSV 队列。
      * @param sample 外环 Y/P 单位为 rad/s，按三位小数落盘；设备 IMU、trigger 序号及独立触发标志原样记录。
      * @return 记录器正在接收且队列未满时为 true；否则丢弃并计入诊断。
+     * @note received_timestamp_ns 原样记录主机接收时间，缺失时留空；不替代设备采样时间。
+     * @note generation 原样记录同步代际，区分 match 多轮复位后重复的设备时间。
      */
     bool try_record(
         const domain::ImuKinematicSample& sample) noexcept override;

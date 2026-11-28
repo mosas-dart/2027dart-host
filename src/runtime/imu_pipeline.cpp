@@ -44,6 +44,7 @@ domain::ImuKinematicSample to_domain_sample(
     domain_sample.imu_index = sample.imu_index;
     domain_sample.last_trig_seq = sample.last_trig_seq;
     domain_sample.trigger_flag = sample.trigger_flag;
+    domain_sample.received_timestamp_ns = sample.received_timestamp_ns;
     return domain_sample;
 }
 
@@ -260,6 +261,7 @@ bool ImuPipeline::process_sample(const ImuAngularVelocitySample& sample,
         // 接受样本后引擎必须提供有效采样时间；姿态尚未初始化不影响记录原始数据。
         const auto pose = hard_sync_engine_->latest_imu_pose().value();
         domain_sample.time = pose.time;
+        domain_sample.generation = active_generation;
         snapshot = build_flight_snapshot(domain_sample, pose, estimator_generation);
         // 状态发布也属于代际屏障，禁止切代后才写回上一轮已发射快照。
         std::lock_guard<std::mutex> lock(state_mutex_);

@@ -166,7 +166,10 @@ int main() {
         CHECK(diagnostics.queue_depth == 0);
         CHECK(diagnostics.queue_capacity > 0);
         CHECK(diagnostics.last_error.empty());
-        CHECK(recorder.try_record(make_imu_sample(100)));
+        auto serial_sample = make_imu_sample(100);
+        serial_sample.time = domain::make_device_sequence_time(100);
+        serial_sample.received_timestamp_ns = 9'000'000'125;
+        CHECK(recorder.try_record(serial_sample));
         CHECK(recorder.diagnostics().accepted_count == 1);
         recorder.stop();
         diagnostics = recorder.diagnostics();
@@ -184,8 +187,9 @@ int main() {
         CHECK(header.find("sample_index,timestamp_ns,") == 0);
         CHECK(row.find("0,100,") == 0);
         CHECK(header.find(
-            "outer_loop_y_rad_s,outer_loop_p_rad_s,imu_index,trigger_flag,last_trig_seq") != std::string::npos);
-        CHECK(row.find(",0.25,-0.25,-1.234,2.345,4294967295,1,52719") != std::string::npos);
+            "outer_loop_y_rad_s,outer_loop_p_rad_s,imu_index,trigger_flag,last_trig_seq,received_timestamp_ns") != std::string::npos);
+        CHECK(row.find(",0.25,-0.25,-1.234,2.345,4294967295,1,52719,9000000125,0") != std::string::npos);
+        CHECK(std::count(row.begin(), row.end(), ',') == 16);
 
         CHECK(recorder.start());
         diagnostics = recorder.diagnostics();
@@ -194,12 +198,14 @@ int main() {
         CHECK(diagnostics.dropped_count == 0);
         CHECK(diagnostics.failure_count == 0);
         auto simulated = make_imu_sample(200);
+        simulated.time = domain::make_simulation_time(200);
         simulated.imu_index = 0;
         simulated.last_trig_seq = 0;
         simulated.trigger_flag = 0;
         CHECK(recorder.try_record(simulated));
+        CHECK(recorder.try_record(make_imu_sample(300)));
         recorder.stop();
-        CHECK(recorder.diagnostics().accepted_count == 1);
+        CHECK(recorder.diagnostics().accepted_count == 2);
         CHECK(recorder.diagnostics().healthy);
         const auto restarted_files = find_csv_files(temporary_directory.path());
         CHECK(restarted_files.size() == 2);
@@ -208,7 +214,12 @@ int main() {
         std::ifstream restarted_csv(restarted_path);
         CHECK(std::getline(restarted_csv, header));
         CHECK(std::getline(restarted_csv, row));
-        CHECK(row.find(",-1.234,2.345,0,0,0") != std::string::npos);
+        CHECK(row.find(",-1.234,2.345,0,0,0,,0") != std::string::npos);
+        CHECK(std::count(row.begin(), row.end(), ',') == 16);
+        CHECK(std::getline(restarted_csv, row));
+        CHECK(row.find("1,300,") == 0);
+        CHECK(row.substr(row.size() - 3) == ",,0");
+        CHECK(std::count(row.begin(), row.end(), ',') == 16);
     }
 
     {
