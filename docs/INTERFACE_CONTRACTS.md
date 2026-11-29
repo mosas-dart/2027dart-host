@@ -504,7 +504,7 @@ V_k = V_(k-1) + (ax_imu_k - gravity_mps2 * sin(pitch_k)) * dt
 | `acceleration`（默认） | X 轴相对静止基线增量达到阈值，并连续满足确认时长 | 原单阶段加速判据确认，不保证实际离架 |
 | `two_stage` | 加速确认后，再连续满足低比力离架判据 | 两阶段判据均确认 |
 
-两种模式共用当前的静止标定、触发前非静止姿态冻结、异常保护及触发后积分。开关仅切换触发判据/时刻，不回滚旧版本的整套姿态传播或滤波实现。`LaunchPhase::launched`、串口发射标志和 match 录像窗口均跟随所选判据；`transition_time` 是该判据的确认帧时间，`LaunchReason::threshold_confirmed` 表示所选判据已满足。
+两种模式共用当前的静止标定、触发前非静止姿态冻结、异常保护及触发后积分。开关仅切换触发判据/时刻，不回滚旧版本的整套姿态传播或滤波实现。`LaunchPhase::launched`、串口发射标志和 match 录像窗口均跟随所选判据；`transition_time` 是该判据的确认帧时间，`LaunchReason::threshold_confirmed` 表示所选判据已满足。发射确认时锁定完整 `SensorTime`，后续样本不得改写其来源时间、时钟域或质量。估计器拒绝旧样本或无效输入时，姿态保留最近接受估计的完整时间元数据；外层状态及原始 IMU 输入仍携带本次输入时间，不将旧姿态时间值与新样本元数据拼接。
 
 1. 待加速阶段要求比力模长接近重力、原始角速度模长不超过 `attitude_gyro_stationary_threshold_rad_s`（默认 0.05 rad/s），并连续满足 `attitude_stationary_confirm_ms`（默认且至少 200 ms）。确认前首次姿态无效；确认后用该连续段的重力矢量 EMA（`attitude_accel_filter_alpha`，默认 0.02，范围 (0, 1]）求解姿态并更新 X 轴基线。初始陀螺零偏独立取连续静止 1 s 内原始角速度的算术均值，完成前禁止启动发射检测；完成后冻结，后续静止、扰动、无效样本、断流和离架超时均不重估，仅完整 reset 后重新标定。扰动立即清除静止计时、EMA 和未完成的零偏候选；重新满足完整窗口之前保持已锁姿态，不进行陀螺传播。无效样本、断流和离架超时同样清除静止候选，并要求重新确认基线，但不覆写已锁姿态；完整 reset 清除全部标定。
 2. 两种模式共用 `launch_ax_threshold_mps2`（默认 14.709975 m/s²）和 `launch_confirm_ms`（默认 20 ms）。加速确认后，`acceleration` 立即触发并锁存；`two_stage` 仅进入待离架状态，冻结校准结果但不启用制导。
@@ -598,6 +598,8 @@ GuidanceLaw::calculate() → GuidanceOutput / GuidanceCommand（曝光时刻的�
 ```
 
 串口端每次周期发送及重发都重新映射最新请求，不重发缓存的旧 body 指令；仿真端在收到新请求时执行映射。输出映射不得执行 I/O，协议适配器不得重新执行制导律、坐标转换或物理限幅。
+
+所有模式（包括 `launch_delay`）的 `MappedGuidanceCommand::source_frame_id/source_time` 均原样保留请求来源，完整时间元数据不因调试计时、最新 IMU 或实际映射时刻而改变。空视觉邮箱的来源时间保持无效，不伪造为 IMU 时间。`launch_delay` 仍只用最新 IMU 时间减锁定的发射时刻计时；映射姿态时间和发送端时钟分别位于 `CommandMappingTrace::attitude.time/emit_time_ns`。三类时间用途独立，改写来源时间会破坏同帧回执匹配，并使观测 worker 等待超时、淘汰队列中的中间帧。
 
 观测输出使用 `RuntimeOutputPorts` 中的窄接口，帧输出消费不可变的 `ProcessedFrame`（包含共享图像所有权、时间戳和 `source_frame_id`）：
 

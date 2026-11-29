@@ -266,7 +266,54 @@ int verify_estimator_and_integration() {
     return 0;
 }
 
-/** @brief 被拒输入保留估计时间，同时仍携带本次输入及其时钟元数据。 @return 通过时为 0。 */
+/** @brief 发射时刻保留确认帧的完整时间元数据，不随飞行样本或被拒输入改变。 @return 通过时为 0。 */
+int verify_launch_time_metadata() {
+    using namespace mosas::domain;
+    for (const auto mode : {LaunchDetectionMode::acceleration, LaunchDetectionMode::two_stage}) {
+        for (const bool simulation : {false, true}) {
+            FlightStateEstimatorConfig config;
+            config.launch_detection_mode = mode;
+            FlightStateEstimator estimator(config);
+            SensorTime confirmed_time;
+            bool launched = false;
+            for (TimestampNs ms = 0; ms <= 1080; ++ms) {
+                ImuKinematicSample sample;
+                sample.time = simulation ? make_simulation_time(ms * kMs)
+                                         : make_device_sequence_time(ms * kMs);
+                sample.time.uncertainty_ns = ms;
+                sample.acceleration = ms <= 1000 ? gravity_at(0.0)
+                    : ms <= 1021 ? AccelerationDartMps2{40, kGravity, 0}
+                                 : AccelerationDartMps2{};
+                const auto state = estimator.update(sample);
+                if (state.launch.phase != LaunchPhase::launched) continue;
+                if (!launched) {
+                    confirmed_time = sample.time;
+                    launched = true;
+                }
+                const auto& time = state.launch.transition_time;
+                CHECK(time.monotonic_ns == confirmed_time.monotonic_ns);
+                CHECK(time.source_time_ns == confirmed_time.source_time_ns);
+                CHECK(time.uncertainty_ns == confirmed_time.uncertainty_ns);
+                CHECK(time.source_domain == confirmed_time.source_domain);
+                CHECK(time.source == confirmed_time.source);
+                CHECK(time.quality == confirmed_time.quality);
+            }
+            CHECK(launched);
+            ImuKinematicSample invalid;
+            invalid.time = make_simulation_time(1090 * kMs);
+            invalid.acceleration.x = std::numeric_limits<double>::quiet_NaN();
+            const auto rejected = estimator.update(invalid);
+            CHECK(rejected.launch.transition_time.source_time_ns == confirmed_time.source_time_ns);
+            CHECK(rejected.launch.transition_time.source_domain == confirmed_time.source_domain);
+            CHECK(rejected.launch.transition_time.uncertainty_ns == confirmed_time.uncertainty_ns);
+            estimator.reset();
+            CHECK(!estimator.update({}).launch.transition_time.is_valid());
+        }
+    }
+    return 0;
+}
+
+/** @brief 被拒输入保留完整姿态时间，同时仍携带本次输入及其时钟元数据。 @return 通过时为 0。 */
 int verify_rejected_sample_contract() {
     using namespace mosas::domain;
     FlightStateEstimator estimator;
@@ -282,7 +329,7 @@ int verify_rejected_sample_contract() {
     CHECK_NEAR(accepted.imu_sample.angular_velocity.z, 0.0, 1e-12);
     CHECK_NEAR(accepted.attitude.corrected_angular_velocity.z, 0.0, 1e-12);
     for (const TimestampNs timestamp_ns : {990 * kMs, 1000 * kMs, TimestampNs{-1}, 1005 * kMs}) {
-        sample.time = make_simulation_time(timestamp_ns);
+        sample.time = make_device_sequence_time(timestamp_ns);
         sample.acceleration.x = std::numeric_limits<double>::quiet_NaN();
         sample.imu_index = 123;
         sample.servo_control_p_normalized = 0.25;
@@ -294,8 +341,10 @@ int verify_rejected_sample_contract() {
         CHECK(std::isnan(rejected.imu_sample.acceleration.x));
         CHECK(rejected.attitude.time.monotonic_ns == 1000 * kMs);
         CHECK(rejected.attitude.time.source == TimestampSource::simulation);
-        CHECK(rejected.attitude.time.source_time_ns == timestamp_ns);
-        CHECK(rejected.attitude.time.quality == sample.time.quality);
+        CHECK(rejected.attitude.time.source_time_ns == accepted.attitude.time.source_time_ns);
+        CHECK(rejected.attitude.time.source_domain == accepted.attitude.time.source_domain);
+        CHECK(rejected.attitude.time.uncertainty_ns == accepted.attitude.time.uncertainty_ns);
+        CHECK(rejected.attitude.time.quality == accepted.attitude.time.quality);
         CHECK(rejected.attitude.valid);
         CHECK(rejected.attitude.navigation_from_dart.matrix() ==
               accepted.attitude.navigation_from_dart.matrix());
@@ -309,6 +358,8 @@ int verify_rejected_sample_contract() {
     const auto reset = estimator.update(sample);
     CHECK(!reset.attitude.valid);
     CHECK(reset.attitude.time.monotonic_ns == -1);
+    CHECK(reset.attitude.time.source_time_ns == -1);
+    CHECK(reset.attitude.time.source_domain == ClockDomain::unknown);
     CHECK(reset.launch.phase == LaunchPhase::pre_launch);
     CHECK_NEAR(reset.speed_mps.value, FlightStateEstimatorConfig{}.launch_speed_mps, 1e-12);
     return 0;
@@ -325,5 +376,6 @@ int main() {
     CHECK(verify_calibration_config() == 0);
     CHECK(verify_estimator_and_integration() == 0);
     CHECK(verify_rejected_sample_contract() == 0);
+    CHECK(verify_launch_time_metadata() == 0);
     return 0;
 }

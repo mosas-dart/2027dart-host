@@ -244,6 +244,7 @@ int quantized_output() {
         {0.006, 0.006, 0.009, 9.80665},
         {0.2, 0.1, 0, 9.80665},
         {0.299, 0.024, 0.3, 9.80665, guidance::GuidanceDebugMode::target_detected},
+        {0.299, 0.024, 0.3, 9.80665, guidance::GuidanceDebugMode::launch_delay},
     };
     std::size_t index = 0;
     std::vector<domain::CommandEmissionSnapshot> emissions;
@@ -261,7 +262,11 @@ int quantized_output() {
         mapping.debug.pitch_overload_g = test.y;
         mapping.debug.yaw_overload_g = test.z;
         app::SerialCommandSink sink(serial.port, config, errors);
-        CHECK(bind_live_output(sink, state, mapping));
+        CHECK(bind_test_output(sink, [&state] {
+            auto snapshot = state.snapshot();
+            snapshot->launch.transition_time = command_test_time(0);
+            return snapshot;
+        }, [] { return runtime::monotonic_timestamp_ns(); }, mapping));
         CHECK(sink.start());
         auto request = fresh_command(test.y, test.z);
         request.source_frame_id = ++index;
@@ -276,6 +281,9 @@ int quantized_output() {
         const auto emitted = receipt->result().get();
         CHECK(emitted && emitted->mapping.command.valid);
         CHECK(emitted->disposition == domain::CommandEmissionDisposition::serial_written);
+        CHECK(emitted->mapping.command.source_time.monotonic_ns == request.source_time.monotonic_ns);
+        CHECK(emitted->mapping.command.source_time.source_time_ns == request.source_time.source_time_ns);
+        CHECK(emitted->mapping.command.source_time.source_domain == request.source_time.source_domain);
         ControlFrame wire;
         const auto wire_deadline = SerialClock::now() + 500ms;
         do {
@@ -307,6 +315,9 @@ int quantized_output() {
         CHECK(std::getline(csv, row));
         const auto columns = csv_columns(row);
         CHECK(columns.size() == 39);
+        CHECK(columns[1] == std::to_string(emitted.mapping.command.source_time.monotonic_ns));
+        CHECK(columns[33] == std::to_string(emitted.mapping.trace.attitude.time.monotonic_ns));
+        CHECK(columns[34] == std::to_string(emitted.mapping.trace.emit_time_ns));
         CHECK(columns[38] == std::to_string(emitted.mapping.command.generation));
         CHECK(columns[35].empty());
         CHECK_NEAR(std::stod(columns[36]), emitted.mapping.trace.unlimited_body_overload->y, 1e-6);

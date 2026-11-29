@@ -73,11 +73,12 @@ public:
      * @brief 映射正常制导请求，或在固定模式触发后生成镖体系调试指令。
      * @param request 弹道系 Y/Z 请求；固定模式不使用其过载值。
      * @param context 本次发送状态；所有模式的发射位均使用当前代际最新 IMU 状态，不依赖视觉请求。
-     *        正常模式仅接受曝光到发送总年龄不超限的发射后视觉请求；
+     *        所有模式原样保留来源帧及完整来源时间，最新姿态和映射时间仅写入 trace；
+     *        正常模式使用有效的发射后视觉请求，不以主机时间校验输入年龄；
      *        launch_delay 按最新 IMU 时间减发射确认时间计时，主机发送时钟不参与；
      *        target_detected 由发射后识别触发，持续时间仍按发送时钟计时，不按主机时间校验输入年龄。
      *        overload_step_g 为正时，在两级限幅后量化并向内修正，最终诊断与命令共用同一值。
-     * @return 满足物理上限及输出精度的 body 命令；正常模式无新鲜视觉请求或固定模式未触发时，
+     * @return 满足物理上限及输出精度的 body 命令；正常模式无有效视觉请求或固定模式未触发时，
      *         发送零过载和零识别位，发射位跟随 IMU。
      */
     domain::CommandMappingResult map(const domain::BallisticOverloadG& request,

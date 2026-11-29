@@ -241,7 +241,9 @@ int launch_delay_without_visual_request() {
     result = mapper.map({}, c);
     CHECK(result.command.valid && result.command.launched && result.command.target_found);
     CHECK_NEAR(result.command.overload_g.z, 0.5, 1e-12);
-    CHECK(result.command.source_time.monotonic_ns == c.latest_state->time.monotonic_ns);
+    CHECK(!result.command.source_time.is_valid());
+    CHECK(result.command.source_time.source_time_ns == -1);
+    CHECK(result.command.source_time.source_domain == domain::ClockDomain::unknown);
     for (int invalid = 0; invalid < 7; ++invalid) {
         auto rejected = c;
         if (invalid == 0) rejected.latest_state.reset();
@@ -340,6 +342,43 @@ int target_trigger_state_boundaries() {
 }
 }
 
+/** @return 所有映射模式和拒绝路径均保留来源帧完整时间，不借用最新 IMU 或发送时间时返回 0。 */
+int mapping_preserves_source_time() {
+    using namespace mosas;
+    for (const auto mode : {guidance::GuidanceDebugMode::disabled,
+                           guidance::GuidanceDebugMode::launch_delay,
+                           guidance::GuidanceDebugMode::target_detected}) {
+        guidance::CommandMappingConfig config;
+        config.debug.mode = mode;
+        guidance::CommandOutputMapper mapper(config);
+        for (const auto source_time : {test::command_test_time(1'000'000'000),
+                                      domain::make_device_sequence_time(1'000'000'000),
+                                      domain::make_simulation_time(1'000'000'000)}) {
+            auto c = context();
+            c.source_time = source_time;
+            c.latest_state->time = source_time;
+            c.latest_state->time.monotonic_ns += 50'000'000;
+            c.latest_state->time.source_time_ns += 50'000'000;
+            c.latest_state->attitude.time = c.latest_state->time;
+            c.latest_state->launch.transition_time = source_time;
+            c.emit_time_ns = 99'000'000'000;
+            for (const bool enabled : {true, false}) {
+                c.output_enabled = enabled;
+                const auto result = mapper.map({0, 0.2, 0}, c);
+                const auto& time = result.command.source_time;
+                CHECK(result.command.source_frame_id == c.source_frame_id);
+                CHECK(time.monotonic_ns == source_time.monotonic_ns);
+                CHECK(time.source_time_ns == source_time.source_time_ns);
+                CHECK(time.uncertainty_ns == source_time.uncertainty_ns);
+                CHECK(time.source_domain == source_time.source_domain);
+                CHECK(time.source == source_time.source);
+                CHECK(time.quality == source_time.quality);
+            }
+        }
+    }
+    return 0;
+}
+
 /** @return 发射延迟和持续时间只随最新 IMU 时间推进，不随主机发送时钟跳变时返回 0。 */
 int launch_delay_uses_device_time() {
     using namespace mosas;
@@ -368,6 +407,7 @@ int launch_delay_uses_device_time() {
 
 int main() {
     using namespace mosas;
+    CHECK(mapping_preserves_source_time() == 0);
     CHECK(launch_delay_uses_device_time() == 0);
     CHECK(host_time_does_not_gate_output() == 0);
     CHECK(unlimited_body_diagnostics() == 0);

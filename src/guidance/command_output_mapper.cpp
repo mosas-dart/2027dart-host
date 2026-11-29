@@ -88,9 +88,10 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
     auto& trace = result.trace;
     command.source_frame_id = c.source_frame_id;
     command.generation = c.generation;
+    // 来源时间属于回执匹配键；调试计时只读取最新 IMU，不能改写图像来源。
+    command.source_time = c.source_time;
     const bool debug = config_.debug.mode != GuidanceDebugMode::disabled;
     const bool launch_delay = config_.debug.mode == GuidanceDebugMode::launch_delay;
-    command.source_time = launch_delay && c.latest_state ? c.latest_state->time : c.source_time;
     // 发射位独立于视觉邮箱；正常模式的识别和过载仍须来自发射后图像。
     command.launched = c.latest_state &&
         c.latest_state->launch.phase == domain::LaunchPhase::launched &&

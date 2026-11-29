@@ -109,7 +109,7 @@ double FlightStateEstimator::roll_from_matrix(
 
 domain::FlightStateSnapshot FlightStateEstimator::make_snapshot(
     const domain::ImuKinematicSample& sample,
-    TimestampNs timestamp_ns, bool valid) const noexcept {
+    const domain::SensorTime& attitude_time, bool valid) const noexcept {
     const RotationMatrix3 matrix = to_matrix(orientation_);
     domain::FlightStateSnapshot snapshot{};
     snapshot.time = sample.time;
@@ -118,8 +118,7 @@ domain::FlightStateSnapshot FlightStateEstimator::make_snapshot(
         corrected_angular_velocity_.x, corrected_angular_velocity_.y,
         corrected_angular_velocity_.z};
 
-    snapshot.attitude.time = sample.time;
-    snapshot.attitude.time.monotonic_ns = timestamp_ns;
+    snapshot.attitude.time = attitude_time;
     snapshot.attitude.navigation_from_dart =
         domain::Rotation3<domain::NavigationFrameTag, domain::DartFrameTag>(
             {matrix.m00, matrix.m01, matrix.m02,
@@ -137,13 +136,7 @@ domain::FlightStateSnapshot FlightStateEstimator::make_snapshot(
                                     : domain::LaunchPhase::pre_launch;
     snapshot.launch.reason = launched ? domain::LaunchReason::threshold_confirmed
                                      : domain::LaunchReason::not_started;
-    if (launch_timestamp_ns_ >= 0) {
-        snapshot.launch.transition_time = sample.time;
-        snapshot.launch.transition_time.monotonic_ns = launch_timestamp_ns_;
-        if (sample.time.source == domain::TimestampSource::simulation) {
-            snapshot.launch.transition_time.source_time_ns = launch_timestamp_ns_;
-        }
-    }
+    snapshot.launch.transition_time = launch_time_;
     return snapshot;
 }
 
@@ -208,7 +201,8 @@ void FlightStateEstimator::reset_launch_detection() noexcept {
 
 void FlightStateEstimator::update_launch_state(
     double current_ax, double acceleration_norm,
-    TimestampNs timestamp_ns) noexcept {
+    const domain::SensorTime& time) noexcept {
+    const auto timestamp_ns = time.monotonic_ns;
     if (launch_stage_ == LaunchStage::awaiting_release &&
         timestamp_ns - acceleration_confirmed_ns_ >
             config_.launch_release_timeout_ns) {
@@ -244,7 +238,7 @@ void FlightStateEstimator::update_launch_state(
         acceleration_confirmed_ns_ = timestamp_ns;
     } else {
         launch_stage_ = LaunchStage::triggered;
-        launch_timestamp_ns_ = timestamp_ns;
+        launch_time_ = time;
     }
 }
 
@@ -260,7 +254,7 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
     // 旧样本不属于当前连续段，即使载荷损坏也不能撤销当前检测证据。
     if (timestamp_ns >= 0 && timestamp_ns <= last_timestamp_ns_) {
         return make_snapshot(
-            sample, last_timestamp_ns_, last_state_.attitude.valid);
+            sample, last_state_.attitude.time, last_state_.attitude.valid);
     }
 
     const double acceleration_norm = vector_norm(acceleration);
@@ -272,7 +266,7 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
         }
         has_timestamp_ = false;
         return make_snapshot(
-            sample, last_timestamp_ns_, last_state_.attitude.valid);
+            sample, last_state_.attitude.time, last_state_.attitude.valid);
     }
 
     // 断流只撤销触发前的校准证据；触发后保持发射状态，但不跨段积分。
@@ -325,7 +319,7 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
         angular_velocity.z - gyro_bias_.z};
 
     if (!was_launched && has_launch_baseline_ && has_gyro_bias_ && attitude_valid) {
-        update_launch_state(acceleration.x, acceleration_norm, timestamp_ns);
+        update_launch_state(acceleration.x, acceleration_norm, sample.time);
     }
 
     // 只从触发确认的下一连续帧开始积分；不回补所选判据的确认窗口。
@@ -344,7 +338,7 @@ domain::FlightStateSnapshot FlightStateEstimator::update(
     // 只有接受的新样本才推进估计时间和积分连续性。
     last_timestamp_ns_ = timestamp_ns;
     has_timestamp_ = true;
-    last_state_ = make_snapshot(sample, timestamp_ns, attitude_valid);
+    last_state_ = make_snapshot(sample, sample.time, attitude_valid);
     return last_state_;
 }
 
@@ -362,9 +356,9 @@ void FlightStateEstimator::reset() noexcept {
     last_timestamp_ns_ = -1;
     has_gyro_bias_ = false;
     has_timestamp_ = false;
-    launch_timestamp_ns_ = -1;
+    launch_time_ = {};
 
-    last_state_ = make_snapshot({}, -1, false);
+    last_state_ = make_snapshot({}, {}, false);
 }
 
 }  // namespace mosas::runtime

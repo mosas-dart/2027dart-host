@@ -81,8 +81,8 @@ public:
     /**
      * @brief 根据单次 IMU 输入更新姿态、纵向速度和发射状态。
      * @param sample 镖体系 IMU 样本；加速度为比力，单位 m/s²，角速度单位 rad/s。
-     * @return 领域快照；被拒样本保留上一估计及姿态时间，
-     *         外层时间和输入元数据来自本次输入。
+     * @return 领域快照；被拒样本保留上一估计及完整姿态时间，
+     *         外层时间和输入元数据来自本次输入；发射时刻固定为确认帧完整时间。
      *
      * @par 校准阶段
      * 连续静止确认后用 EMA 重力矢量校准姿态；首次确认前姿态无效且禁止触发。
@@ -134,15 +134,15 @@ private:
         const common::math::RotationMatrix3& matrix) noexcept;
 
     /**
-     * @brief 以当前计算状态构建领域快照，并保留输入的时钟元数据。
+     * @brief 以当前计算状态构建快照，区分原始输入、姿态和发射确认的时间。
      * @param sample 本次输入；其时间不一定是已接受的估计时间。
-     * @param timestamp_ns 最近接受的估计时间；未接受过输入时为 -1。
+     * @param attitude_time 最近接受姿态的完整时间；未接受过输入时无效。
      * @param valid 当前姿态是否已完成静止确认。
-     * @return 飞行状态；IMU 角速度为零偏修正后的值。
+     * @return 飞行状态；IMU 角速度为零偏修正后的值，时间元数据不跨样本拼接。
      */
     domain::FlightStateSnapshot make_snapshot(
         const domain::ImuKinematicSample& sample,
-        TimestampNs timestamp_ns, bool valid) const noexcept;
+        const domain::SensorTime& attitude_time, bool valid) const noexcept;
 
     /**
      * @brief 用比力模长和原始角速度判断静止，不使用零偏修正后的角速度。
@@ -174,10 +174,10 @@ private:
      * @brief 累计连续证据；按所选模式在加速确认或随后离架确认时触发。
      * @param current_ax 当前 X 轴比力，单位 m/s²。
      * @param acceleration_norm 当前比力模长，单位 m/s²。
-     * @param timestamp_ns 当前连续有效样本的时间，单位 ns。
+     * @param time 当前连续有效样本的完整时间；确认时原样锁定为发射时刻。
      */
     void update_launch_state(double current_ax, double acceleration_norm,
-                             TimestampNs timestamp_ns) noexcept;
+                             const domain::SensorTime& time) noexcept;
 
     /** @brief 清除触发证据与静止候选并要求重校准；不改变已锁姿态和零偏。 */
     void reset_launch_detection() noexcept;
@@ -204,7 +204,7 @@ private:
     bool has_timestamp_ = false;
 
     LaunchStage launch_stage_ = LaunchStage::awaiting_acceleration;
-    TimestampNs launch_timestamp_ns_ = -1;
+    domain::SensorTime launch_time_{};
 
     domain::FlightStateSnapshot last_state_{};
 };
