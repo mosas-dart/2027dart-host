@@ -320,10 +320,12 @@ int target_trigger_state_boundaries() {
     config.debug.yaw_overload_g = 0.5;
     guidance::CommandOutputMapper mapper(config);
     auto c = context();
-    c.emit_time_ns = 0;
+    c.latest_state->time = test::command_test_time(0);
+    c.emit_time_ns = 5'000'000'000;
     CHECK(mapper.map({}, c).command.valid);
     c.target_found = false;
-    c.emit_time_ns = 50'000'000;
+    c.latest_state->time = test::command_test_time(50'000'000);
+    c.emit_time_ns = 15'000'000'000; // 主机发送等待不消耗持续时间。
     CHECK(mapper.map({}, c).command.valid);
     mapper.reset();
     mapper.reset();
@@ -332,11 +334,28 @@ int target_trigger_state_boundaries() {
     c.target_found = true;
     CHECK(mapper.map({}, c).command.valid);
     c.target_found = false;
-    c.emit_time_ns = 49'000'000;
-    CHECK(mapper.map({}, c).command.valid); // 不再单独拒绝主机时钟回退。
-    c.emit_time_ns = 149'000'000;
+    c.emit_time_ns = 0; // 主机时钟回退不影响 IMU 计时。
     CHECK(mapper.map({}, c).command.valid);
-    c.emit_time_ns = 150'000'000;
+    c.latest_state->time = test::command_test_time(149'000'000);
+    c.emit_time_ns = 99'000'000'000;
+    CHECK(mapper.map({}, c).command.valid);
+    c.latest_state->time = test::command_test_time(150'000'000);
+    const auto expired = mapper.map({}, c).command;
+    CHECK(!expired.valid && expired.target_found);
+    CHECK(expired.invalid_reason == domain::GuidanceInvalidReason::debug_inactive);
+
+    mapper.reset();
+    c.latest_state->time = {};
+    c.target_found = true;
+    const auto missing_time = mapper.map({}, c).command;
+    CHECK(!missing_time.valid && !missing_time.target_found);
+    CHECK(missing_time.invalid_reason == domain::GuidanceInvalidReason::launch_not_confirmed);
+    c.latest_state->time = test::command_test_time(1'000'000'000, domain::ClockDomain::simulation);
+    CHECK(mapper.map({}, c).command.valid);
+    c.target_found = false;
+    c.latest_state->time = test::command_test_time(1'099'000'000, domain::ClockDomain::simulation);
+    CHECK(mapper.map({}, c).command.valid);
+    c.latest_state->time = test::command_test_time(1'100'000'000, domain::ClockDomain::simulation);
     CHECK(!mapper.map({}, c).command.valid);
     return 0;
 }
@@ -379,7 +398,7 @@ int mapping_preserves_source_time() {
     return 0;
 }
 
-/** @return 发射延迟和持续时间只随最新 IMU 时间推进，不随主机发送时钟跳变时返回 0。 */
+/** @return 发射延迟、识别触发与持续时间均只随最新 IMU 时间推进，不随主机发送时钟跳变时返回 0。 */
 int launch_delay_uses_device_time() {
     using namespace mosas;
     guidance::CommandMappingConfig config;
@@ -402,6 +421,26 @@ int launch_delay_uses_device_time() {
     CHECK(mapper.map({}, c).command.valid); // 主机回退也不改变设备计时。
     c.latest_state->time = test::command_test_time(300'000'000);
     CHECK(!mapper.map({}, c).command.valid);
+
+    guidance::CommandMappingConfig target_cfg;
+    target_cfg.debug.mode = guidance::GuidanceDebugMode::target_detected;
+    target_cfg.debug.duration_ms = 100;
+    target_cfg.debug.yaw_overload_g = 0.5;
+    guidance::CommandOutputMapper target_mapper(target_cfg);
+    auto tc = context();
+    tc.latest_state->time = test::command_test_time(1'000'000'000);
+    tc.emit_time_ns = 50'000'000'000;
+    CHECK(target_mapper.map({}, tc).command.valid);
+    tc.target_found = false;
+    tc.emit_time_ns += 10'000'000'000; // 主机发送等待 10 秒而 IMU 未推进时，不应结束窗口。
+    CHECK(target_mapper.map({}, tc).command.valid);
+    tc.emit_time_ns = -1; // 主机时钟缺失或回退不影响持续时间。
+    tc.latest_state->time = test::command_test_time(1'099'000'000);
+    CHECK(target_mapper.map({}, tc).command.valid);
+    tc.latest_state->time = test::command_test_time(1'100'000'000);
+    const auto target_expired = target_mapper.map({}, tc).command;
+    CHECK(!target_expired.valid && target_expired.target_found);
+    CHECK(target_expired.invalid_reason == domain::GuidanceInvalidReason::debug_inactive);
     return 0;
 }
 

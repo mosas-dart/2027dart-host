@@ -14,6 +14,7 @@ int debug_session_lifecycle() {
     config.debug.duration_ms = 100;
     auto now = std::int64_t{1'000'000'000};
     domain::FlightStateSnapshot state;
+    state.time = domain::make_device_sequence_time(0);
     state.launch.phase = domain::LaunchPhase::launched;
     runtime::CommandOutputBinding binding;
     binding.mapper = std::make_unique<guidance::CommandOutputMapper>(config);
@@ -28,7 +29,8 @@ int debug_session_lifecycle() {
     CHECK(attempt.mapping.command.valid);
     processor.complete(attempt, domain::CommandEmissionDisposition::serial_written);
     request.target_found = false;
-    now += 20'000'000;
+    now += 500'000'000; // 主机发送等待超过 duration_ms，但 IMU 时间仅前进 20 ms。
+    state.time.monotonic_ns += 20'000'000;
     CHECK(processor.prepare(request, 0).mapping.command.valid);
 
     processor.reset();
@@ -40,7 +42,7 @@ int debug_session_lifecycle() {
     CHECK(!attempt.mapping.command.valid && !attempt.mapping.command.target_found);
     CHECK(attempt.mapping.command.overload_g.z == 0);
 
-    now += 200'000'000;
+    state.time.monotonic_ns += 200'000'000;
     request.target_found = true;
     attempt = processor.prepare(request, 0);
     CHECK(attempt.mapping.command.valid); // A new session starts a new duration, not the old expired one.

@@ -138,10 +138,15 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
             last_generation_ = c.generation;
         }
 
+        if (!c.latest_state->time.is_valid()) {
+            command.target_found = !launch_delay && first_target_detected_time_ns_.has_value();
+            return reject(Reason::launch_not_confirmed);
+        }
+
         bool triggered = false;
         if (launch_delay) {
             const auto& launch_time = c.latest_state->launch.transition_time;
-            if (!launch_time.is_valid() || !c.latest_state->time.is_valid())
+            if (!launch_time.is_valid())
                 return reject(Reason::launch_not_confirmed);
             const int64_t delay_ns = static_cast<int64_t>(config_.debug.trigger_delay_ms) * 1'000'000LL;
             const int64_t elapsed_ns = c.latest_state->time.monotonic_ns - launch_time.monotonic_ns;
@@ -154,17 +159,19 @@ domain::CommandMappingResult CommandOutputMapper::map(const domain::BallisticOve
                 }
             }
         } else if (config_.debug.mode == GuidanceDebugMode::target_detected) {
-            // 识别须来自发射后图像；首帧速率无效不影响识别触发。
+            // 识别须来自发射后图像；首帧速率无效不影响识别触发，起点和持续时间均沿用最新 IMU 时间。
             if (c.launched && c.target_found && !first_target_detected_time_ns_) {
-                first_target_detected_time_ns_ = c.emit_time_ns;
+                first_target_detected_time_ns_ = c.latest_state->time.monotonic_ns;
             }
             if (first_target_detected_time_ns_) {
-                const int64_t elapsed_ns = c.emit_time_ns - *first_target_detected_time_ns_;
-                if (config_.debug.duration_ms > 0) {
-                    const int64_t duration_ns = static_cast<int64_t>(config_.debug.duration_ms) * 1'000'000LL;
-                    triggered = (elapsed_ns < duration_ns);
-                } else {
-                    triggered = true;
+                const int64_t elapsed_ns = c.latest_state->time.monotonic_ns - *first_target_detected_time_ns_;
+                if (elapsed_ns >= 0) {
+                    if (config_.debug.duration_ms > 0) {
+                        const int64_t duration_ns = static_cast<int64_t>(config_.debug.duration_ms) * 1'000'000LL;
+                        triggered = (elapsed_ns < duration_ns);
+                    } else {
+                        triggered = true;
+                    }
                 }
             }
         }
