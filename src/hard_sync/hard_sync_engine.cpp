@@ -139,12 +139,47 @@ public:
         last_raw_ = 0;
         unwrapped_ = 0;
         first_active_trig_ = 0;
+        last_edge_time_ns_.reset();
         first_host_ms_ = 0.0;
         ++generation_;
     }
 
+    /** @brief 校验触发计数推进是否满足合法回绕及单调触发沿约束，不修改内部状态。 */
+    bool validate(const ImuSyncPacket& packet, std::int64_t sequence_time_ns,
+                  const HardSyncConfig& cfg) const noexcept {
+        if (!observed_) {
+            return true;
+        }
+        const auto raw = packet.last_trig_seq;
+        if (raw == last_raw_) {
+            return true;
+        }
+        const auto advance = static_cast<std::uint16_t>(raw - last_raw_);
+        if (advance >= 0x8000u ||
+            unwrapped_ > std::numeric_limits<std::uint64_t>::max() - advance) {
+            return false;
+        }
+        const std::uint32_t phase = packet.imu_seq % cfg.trig_div;
+        const std::int64_t period_ns = static_cast<std::int64_t>(cfg.trig_div) * kImuPeriodNs;
+        const std::int64_t edge_time_ns =
+            sequence_time_ns - static_cast<std::int64_t>(phase) * kImuPeriodNs;
+        if (static_cast<std::uint64_t>(advance - 1) >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / period_ns)) {
+            return false;
+        }
+        const std::int64_t span_ns = static_cast<std::int64_t>(advance - 1) * period_ns;
+        if (edge_time_ns < span_ns) {
+            return false;
+        }
+        const std::int64_t earliest_edge_time_ns = edge_time_ns - span_ns;
+        if (last_edge_time_ns_ && earliest_edge_time_ns <= *last_edge_time_ns_) {
+            return false;
+        }
+        return true;
+    }
+
     /** @brief 首包只建立基线，后续按 uint16 回绕差值生成真实触发映射。
-     * @param packet 当前 IMU 包，触发计数在 0..65535 循环，0 不代表复位。
+     * @param packet 当前 IMU 包，触发计数在 0..65535 循环，0 不代表复位；调用前须通过 validate()。
      * @param sequence_time_ns 当前包的设备相对采样时间。
      * @param cfg 分频、回填上限和延迟统计配置。
      * @param diag 累计触发回填诊断。
@@ -164,10 +199,12 @@ public:
         }
         const std::uint32_t phase = packet.imu_seq % cfg.trig_div;
         const auto advance = static_cast<std::uint16_t>(raw - last_raw_);
+        const std::uint64_t first_jump_trig = unwrapped_ + 1;
         unwrapped_ += advance;
         last_raw_ = raw;
         if (!active()) {
-            first_active_trig_ = unwrapped_;
+            // 首批触发包丢失时仍锚定本次跳变的首脉冲，不能偏移到最新计数。
+            first_active_trig_ = first_jump_trig;
             if (cfg.enable_latency_profiling) {
                 // 延迟参考仍以展开序号 1 为原点，不能在非零基线回绕时使用 raw。
                 first_host_ms_ = packet.host_rx_ms -
@@ -176,7 +213,9 @@ public:
             }
         }
         const std::uint32_t edge = packet.imu_seq - phase;
-        const auto count = std::min<std::uint64_t>(advance, cfg.max_trig_backfill);
+        last_edge_time_ns_ = sequence_time_ns - static_cast<std::int64_t>(phase) * kImuPeriodNs;
+        const auto count = std::min<std::uint64_t>(
+            {advance, cfg.max_trig_backfill, records_.size()});
         for (auto remaining = count; remaining != 0; --remaining) {
             const auto j = remaining - 1;
             const auto trig = unwrapped_ - j;
@@ -217,6 +256,7 @@ private:
     std::uint16_t last_raw_ = 0;
     std::uint64_t unwrapped_ = 0;
     std::uint64_t first_active_trig_ = 0;
+    std::optional<std::int64_t> last_edge_time_ns_;
     std::uint64_t generation_ = 0;
     double first_host_ms_ = 0.0;
 };
@@ -238,6 +278,8 @@ public:
     void reset_round(HardSyncDiagnostics& diag) noexcept {
         diag.sync_locked = false;
         diag.seq_offset = 0;
+        hw_count_ = 0;
+        locked_16bit_ = false;
         latency_count_ = 0;
     }
 
@@ -247,32 +289,50 @@ public:
         auto& pose = update.pose;
         const double offset = (event.exposure_us * 500.0 + cfg_.dt_cal_ms * 1e6) / kImuPeriodNs;
         const double whole = std::floor(offset);
-        if (whole < std::numeric_limits<std::int32_t>::min() ||
+        if (!std::isfinite(offset) ||
+            whole < std::numeric_limits<std::int32_t>::min() ||
             whole > std::numeric_limits<std::int32_t>::max()) {
+            pose.status = AlignStatus::invalid_input;
             return update;
         }
         const auto whole_samples = static_cast<std::int32_t>(whole);
         const double fraction = offset - whole;
-        const auto raw = event.hw_frame_cnt_is_16bit ? event.hw_frame_cnt & 0xffffU : event.hw_frame_cnt;
+        const std::uint32_t mask = event.hw_frame_cnt_is_16bit ? 0xffffU : 0xffffffffU;
+        const std::uint32_t half_space = event.hw_frame_cnt_is_16bit ? 0x8000U : 0x80000000U;
+        const std::uint32_t raw = event.hw_frame_cnt & mask;
 
         if (!diag.sync_locked) {
             if (!trigs.active()) {
                 pose.status = AlignStatus::discarded_pre_trigger_dirty_frame;
                 return update;
             }
-            const auto first_raw = event.hw_frame_cnt_is_16bit
-                ? event.first_hw_frame_cnt & 0xffffU : event.first_hw_frame_cnt;
+            const std::uint32_t first_raw = event.first_hw_frame_cnt & mask;
+            const std::uint32_t missed = (raw - first_raw) & mask;
+            if (missed >= half_space) {
+                pose.status = AlignStatus::invalid_input;
+                return update;
+            }
             // 部分 UVC/ISP 管线在 STREAMON 后会吞掉首批触发脉冲，首帧需跳过 initial_trig_skip 个脉冲再配对。
-            diag.seq_offset = static_cast<std::int64_t>(trigs.first_active_trig() + cfg_.initial_trig_skip) -
-                              static_cast<std::int64_t>(first_raw);
-            const std::uint32_t delta = raw - first_raw;
-            const auto missed = event.hw_frame_cnt_is_16bit ? delta & 0xffffU : delta;
+            const std::int64_t seq_offset =
+                static_cast<std::int64_t>(trigs.first_active_trig() + cfg_.initial_trig_skip) -
+                static_cast<std::int64_t>(first_raw);
+            locked_16bit_ = event.hw_frame_cnt_is_16bit;
+            diag.seq_offset = seq_offset;
             hw_count_ = static_cast<std::uint64_t>(first_raw) + missed;
             diag.camera_dropped_frames += missed;
             diag.sync_locked = true;
         } else {
-            const std::uint32_t delta = raw - static_cast<std::uint32_t>(hw_count_);
-            const std::uint32_t advance = event.hw_frame_cnt_is_16bit ? delta & 0xffffU : delta;
+            if (event.hw_frame_cnt_is_16bit != locked_16bit_) {
+                pose.status = AlignStatus::invalid_input;
+                return update;
+            }
+            const std::uint32_t prev_raw = static_cast<std::uint32_t>(hw_count_) & mask;
+            const std::uint32_t advance = (raw - prev_raw) & mask;
+            if (advance == 0 || advance >= half_space ||
+                hw_count_ > std::numeric_limits<std::uint64_t>::max() - advance) {
+                pose.status = AlignStatus::invalid_input;
+                return update;
+            }
             hw_count_ += advance;
             if (advance > 1) {
                 update.dropped = advance - 1;
@@ -379,6 +439,7 @@ private:
 
     const HardSyncConfig& cfg_;
     std::uint64_t hw_count_ = 0;
+    bool locked_16bit_ = false;
     std::array<double, 50> latency_{};
     std::size_t latency_count_ = 0;
 };
@@ -405,12 +466,17 @@ public:
             const std::lock_guard<std::mutex> lock(mutex_);
             ++diag_.imu_packets_total;
             if (!finite(gyro) || !finite(acc)) return false;
-            const auto sequence = imu_sequence_.push(packet.imu_seq);
-            if (!sequence || *sequence > static_cast<std::uint64_t>(
+            const auto candidate_sequence = imu_sequence_.peek(packet.imu_seq);
+            if (!candidate_sequence || *candidate_sequence > static_cast<std::uint64_t>(
                     std::numeric_limits<std::int64_t>::max() / kImuPeriodNs)) {
                 ++diag_.imu_gap_warnings;
                 return false;
             }
+            const auto sequence_time_ns = static_cast<std::int64_t>(*candidate_sequence) * kImuPeriodNs;
+            if (!trigs_.validate(packet, sequence_time_ns, cfg_)) {
+                return false;
+            }
+            const auto sequence = imu_sequence_.push(packet.imu_seq);
             gap = last_sequence_ && *sequence - *last_sequence_ > cfg_.max_seq_gap;
             last_sequence_ = *sequence;
             saturation = std::max({std::abs(gyro.x), std::abs(gyro.y), std::abs(gyro.z)}) >

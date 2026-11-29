@@ -12,13 +12,20 @@ class AcquisitionSequence final {
 public:
     /** @brief 清除当前采集分段。 */
     void reset() noexcept { initialized_ = false; unwrapped_ = 0; }
-    /** @param raw 原始设备计数。 @return 从首个设备计数起展开的槽位；顺序无效时为空。 */
-    std::optional<std::uint64_t> push(std::uint32_t raw) noexcept {
-        if (!initialized_) { initialized_ = true; previous_ = raw; return unwrapped_; }
+    /** @param raw 原始设备计数。 @return 若接受本次计数将展开的槽位；顺序无效时为空，不修改状态。 */
+    std::optional<std::uint64_t> peek(std::uint32_t raw) const noexcept {
+        if (!initialized_) return unwrapped_;
         const std::uint32_t delta = raw - previous_;
         if (delta == 0 || delta >= 0x80000000u || unwrapped_ > UINT64_MAX - delta) return std::nullopt;
+        return unwrapped_ + delta;
+    }
+    /** @param raw 原始设备计数。 @return 从首个设备计数起展开的槽位；顺序无效时为空。 */
+    std::optional<std::uint64_t> push(std::uint32_t raw) noexcept {
+        const auto next = peek(raw);
+        if (!next) return std::nullopt;
+        initialized_ = true;
         previous_ = raw;
-        unwrapped_ += delta;
+        unwrapped_ = *next;
         return unwrapped_;
     }
 private:
